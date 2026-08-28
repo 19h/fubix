@@ -1,0 +1,222 @@
+/*
+ * Drives a real headless browser over the DevTools protocol.
+ *
+ * The parts of the browser client that a Rust test cannot reach are the ones
+ * most likely to be quietly wrong: whether the page loads under its own
+ * Content-Security-Policy, whether the engine compiles at all, whether the
+ * interface paints, and whether the URL fragment is actually scrubbed. This
+ * checks all four against a running service, and fails on any console error.
+ *
+ * Usage:
+ *
+ *     ./scripts/build-web.sh
+ *     fubixd --config fubixd.toml run       # with [shell] directory = "./web"
+ *     node scripts/browser-test.mjs [origin]
+ */
+import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const ORIGIN = process.argv[2] ?? "http://127.0.0.1:8788";
+const PORT = Number(process.env.FUBIX_CDP_PORT ?? 9333);
+
+const chrome = spawn(
+  process.env.FUBIX_CHROME ?? "google-chrome",
+  [
+    "--headless",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--no-first-run",
+    `--user-data-dir=${process.env.FUBIX_CHROME_PROFILE ?? "/tmp/fubix-browser-test"}`,
+    `--remote-debugging-port=${PORT}`,
+    "about:blank",
+  ],
+  { stdio: ["ignore", "ignore", "pipe"] },
+);
+const chromeErrors = [];
+chrome.stderr.on("data", (chunk) => chromeErrors.push(String(chunk)));
+
+async function targets() {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+      const list = await response.json();
+      const page = list.find((item) => item.type === "page");
+      if (page) return page;
+    } catch {
+      /* not up yet */
+    }
+    await sleep(250);
+  }
+  throw new Error("chrome did not start");
+}
+
+const page = await targets();
+const socket = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => {
+  socket.addEventListener("open", resolve, { once: true });
+  socket.addEventListener("error", reject, { once: true });
+});
+
+let nextId = 1;
+const waiting = new Map();
+const events = [];
+socket.addEventListener("message", (event) => {
+  const message = JSON.parse(event.data);
+  if (message.id && waiting.has(message.id)) {
+    const { resolve, reject } = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (message.error) reject(new Error(message.error.message));
+    else resolve(message.result);
+  } else if (message.method) {
+    events.push(message);
+  }
+});
+
+const send = (method, params = {}) =>
+  new Promise((resolve, reject) => {
+    const id = nextId;
+    nextId += 1;
+    waiting.set(id, { resolve, reject });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+
+const evaluate = async (expression) => {
+  const result = await send("Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (result.exceptionDetails) {
+    throw new Error(result.exceptionDetails.exception?.description ?? "evaluation failed");
+  }
+  return result.result.value;
+};
+
+await send("Network.enable");
+await send("Network.setCacheDisabled", { cacheDisabled: true });
+await send("Runtime.enable");
+await send("Log.enable");
+await send("Page.enable");
+await send("Page.addScriptToEvaluateOnNewDocument", {
+  source: `
+    window.__errors = [];
+    window.addEventListener("error", (e) => window.__errors.push("error: " + (e.message || e)));
+    window.addEventListener("unhandledrejection", (e) =>
+      window.__errors.push("rejection: " + (e.reason && (e.reason.stack || e.reason.message) || e.reason)),
+    );
+  `,
+});
+await send("Page.navigate", { url: `${ORIGIN}/` });
+
+/* Wait for the document to arrive and the engine to boot and paint. */
+for (let attempt = 0; attempt < 120; attempt += 1) {
+  const where = await evaluate("location.href").catch(() => "");
+  const ready = await evaluate(
+    "document.querySelector('.frame') !== null",
+  ).catch(() => false);
+  if (where.startsWith(ORIGIN) && ready) break;
+  await sleep(250);
+}
+
+const report = {};
+report.painted = await evaluate("document.querySelector('.frame') !== null");
+report.barVisible = await evaluate("!document.getElementById('bar').hidden");
+report.tagline = await evaluate("document.querySelector('.tagline').textContent");
+report.honesty = await evaluate("document.getElementById('honesty-text').textContent.slice(0, 60)");
+report.editorLabel = await evaluate("document.querySelector('.label').textContent");
+report.trustedTypes = await evaluate("typeof window.trustedTypes !== 'undefined'");
+
+/* Create a Drop through the page's own code path. */
+await evaluate(`
+  (async () => {
+    const area = document.querySelector('textarea.body');
+    area.value = '# from a real browser\\n\\n- created through the page\\n';
+    area.dispatchEvent(new Event('input'));
+    document.querySelector('select').value = '1';
+    document.querySelector('select').dispatchEvent(new Event('change'));
+  })()
+`);
+await evaluate(`
+  (async () => {
+    const buttons = [...document.querySelectorAll('.frame-foot .action')];
+    buttons.find((b) => b.textContent.includes('drop')).click();
+  })()
+`);
+
+for (let attempt = 0; attempt < 200; attempt += 1) {
+  const open = await evaluate("!document.getElementById('overlay').hidden");
+  if (open) break;
+  await sleep(250);
+}
+
+report.shareSheetTitle = await evaluate("document.getElementById('sheet-title').textContent");
+report.shareFields = await evaluate(
+  "[...document.querySelectorAll('#sheet-body .field-label')].map((n) => n.textContent)",
+);
+report.residualRisk = await evaluate(
+  "document.querySelector('#sheet-body .note.warn').textContent.slice(0, 70)",
+);
+report.link = await evaluate(
+  "document.querySelectorAll('#sheet-body .field-value')[0].textContent.slice(0, 48)",
+);
+report.locationHash = await evaluate("location.hash");
+
+/* Close the sheet and read the Drop the page is now showing. */
+await evaluate("document.getElementById('sheet-close').click()");
+await sleep(300);
+report.readBack = await evaluate("document.querySelector('.read').textContent.trim().slice(0, 60)");
+report.revisionCount = await evaluate("document.querySelectorAll('.revision').length");
+report.shelfCount = await evaluate("document.getElementById('shelf-count').textContent");
+
+/* R-URL-01, §10.3: opening a capability link must scrub the fragment at once. */
+const fullLink = await evaluate(
+  "document.querySelectorAll('#sheet-body .field-value')[0].textContent",
+).catch(() => report.link);
+await evaluate("document.getElementById('sheet-close').click()");
+
+await send("Page.navigate", { url: fullLink });
+for (let attempt = 0; attempt < 200; attempt += 1) {
+  const ready = await evaluate("document.querySelector('.read') !== null").catch(() => false);
+  if (ready) break;
+  await sleep(250);
+}
+report.fragmentAfterOpen = await evaluate("location.hash");
+report.fragmentCarriesKey = await evaluate("location.href.includes('v5/')");
+report.openedContent = await evaluate(
+  "document.querySelector('.read').textContent.trim().slice(0, 40)",
+);
+report.openedTier = await evaluate(
+  "document.querySelector('.frame-head .label')?.textContent ?? '(none)'",
+);
+report.afterOpenBody = await evaluate("document.body.innerText.slice(0, 200)");
+report.afterOpenErrors = await evaluate("JSON.stringify(window.__errors ?? [])");
+
+const consoleErrors = events
+  .filter((event) => event.method === "Log.entryAdded" && event.params.entry.level === "error")
+  .map((event) => event.params.entry.text)
+  .concat(
+    events
+      .filter((event) => event.method === "Runtime.exceptionThrown")
+      .map((event) => event.params.exceptionDetails.exception?.description ?? "exception"),
+  );
+
+console.log(JSON.stringify(report, null, 2));
+console.log("console errors:", consoleErrors.length === 0 ? "none" : consoleErrors);
+
+socket.close();
+chrome.kill();
+
+const failures = [];
+if (!report.painted) failures.push("the interface did not paint");
+if (!report.link.startsWith(`${ORIGIN}/#v5/`)) failures.push("no capability link was produced");
+if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
+if (report.locationHash === "" && report.link === "") failures.push("no route");
+if (consoleErrors.length > 0) failures.push("console errors");
+if (report.fragmentAfterOpen !== "#/drop") failures.push("the fragment was not scrubbed");
+if (report.fragmentCarriesKey) failures.push("the capability is still in the visible URL");
+if (!report.openedContent.includes("from a real browser")) failures.push("the link did not open");
+if (failures.length > 0) {
+  console.error("FAILURES:", failures);
+  process.exit(1);
+}
+console.log("\nOK");

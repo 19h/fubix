@@ -1,0 +1,32 @@
+[package]
+name = "fubix-cli"
+description = "The fubix command-line client: a native client with unverified release provenance."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "fubix"
+path = "src/main.rs"
+
+[dependencies]
+fubix-proto.workspace = true
+fubix-client.workspace = true
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "wrap_help", "env"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "time"] }
+thiserror.workspace = true
+humantime.workspace = true
+rpassword.workspace = true
+dirs.workspace = true
+serde.workspace = true
+toml.workspace = true
+data-encoding.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

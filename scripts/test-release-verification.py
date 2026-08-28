@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Regression tests for offline threshold and monotonic release verification."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent.parent
+REQUIRED = (
+    "fubix",
+    "fubixd",
+    "web/app.css",
+    "web/app.js",
+    "web/favicon.svg",
+    "web/fubix_web.wasm",
+    "web/index.html",
+    "web/security-headers.txt",
+)
+
+
+class ReleaseVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.dist = self.directory / "dist"
+        self.dist.mkdir()
+        for relative in REQUIRED:
+            path = self.dist / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((relative + "\n").encode())
+        self.keys: list[tuple[Path, Path]] = []
+        for index in range(2):
+            private = self.directory / f"operator-{index}.private.pem"
+            public = self.directory / f"operator-{index}.public.pem"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "ED25519", "-out", private],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["openssl", "pkey", "-in", private, "-pubout", "-out", public],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.keys.append((private, public))
+        self.policy = self.directory / "policy.json"
+        self.state = self.directory / "state.json"
+        self.write_policy()
+        self.write_manifest()
+        self.sign()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def write_policy(self, duplicate_key: bool = False) -> None:
+        second_public = self.keys[0][1] if duplicate_key else self.keys[1][1]
+        policy = {
+            "policy_version": 1,
+            "threshold": 2,
+            "keys": [
+                {
+                    "id": "one",
+                    "operator": "Operator One",
+                    "public_key": self.keys[0][1].name,
+                },
+                {
+                    "id": "two",
+                    "operator": "Operator Two",
+                    "public_key": second_public.name,
+                },
+            ],
+        }
+        self.policy.write_text(json.dumps(policy), encoding="ascii")
+
+    def write_manifest(self, version: str = "0.5.0") -> None:
+        assets = []
+        for relative in REQUIRED:
+            path = self.dist / relative
+            if not path.is_file():
+                continue
+            payload = path.read_bytes()
+            assets.append(
+                {
+                    "path": relative,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size": len(payload),
+                }
+            )
+        manifest = {
+            "assets": assets,
+            "linker": "test-linker",
+            "manifest_version": 1,
+            "package_version": version,
+            "protocol_version": 5,
+            "rustc": "test-rustc",
+            "source_date_epoch": 1_700_000_000,
+            "source_revision": "a" * 40,
+        }
+        encoded = json.dumps(
+            manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        (self.dist / "release-manifest.json").write_text(
+            encoded + "\n", encoding="ascii", newline="\n"
+        )
+
+    def sign(self) -> None:
+        for identity, (private, _) in zip(("one", "two"), self.keys, strict=True):
+            subprocess.run(
+                [
+                    ROOT / "scripts/sign-release.sh",
+                    "sign",
+                    private,
+                    self.dist,
+                    identity,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def verify(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                ROOT / "scripts/verify-trusted-release.py",
+                self.dist,
+                self.policy,
+                self.state,
+            ],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+    def test_distinct_threshold_signatures_are_accepted(self) -> None:
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.state.is_file())
+
+    def test_one_key_cannot_be_counted_as_two_operators(self) -> None:
+        self.write_policy(duplicate_key=True)
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("same public key", result.stdout)
+
+    def test_same_version_cannot_be_replaced_by_another_manifest(self) -> None:
+        first = self.verify()
+        self.assertEqual(first.returncode, 0, first.stdout)
+        (self.dist / "fubix").write_bytes(b"different signed binary\n")
+        self.write_manifest()
+        self.sign()
+        second = self.verify()
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("same-version", second.stdout)
+
+    def test_incomplete_release_tree_is_rejected(self) -> None:
+        (self.dist / "fubixd").unlink()
+        self.write_manifest()
+        self.sign()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing required assets", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

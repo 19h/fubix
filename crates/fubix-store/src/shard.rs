@@ -1,0 +1,513 @@
+//! One storage shard: a database, a writer thread, and a batching commit loop.
+//!
+//! # Why a writer thread and not a lock
+//!
+//! redb permits one writer and many concurrent readers. The naive way to expose
+//! that from async code is a mutex around `begin_write`, which serialises every
+//! mutation *and* parks an async task on a blocking lock. §6.2.25 records the
+//! shape of that failure in the reviewed prototype: one process-wide mutex around
+//! reads, writes, deletes, and collection, so unrelated Drops queued behind each
+//! other and collection latency became API latency.
+//!
+//! Instead, each shard owns a dedicated OS thread that drains its queue and
+//! applies **a batch of mutations inside one transaction, with one fsync**. This
+//! is strictly better than a lock on three axes:
+//!
+//! * *Throughput.* The durable commit is the expensive part, and its cost is
+//!   amortised across everything that arrived while the previous commit was in
+//!   flight. Under load the batch grows on its own, so the system gets more
+//!   efficient exactly when it needs to.
+//! * *Latency isolation.* Collection is a queued job like any other, bounded by a
+//!   budget, so it cannot monopolise the writer.
+//! * *Async hygiene.* No async task ever blocks on a lock or on disk; it awaits a
+//!   oneshot channel.
+//!
+//! Sharding by locator prefix multiplies all of this by the shard count, and
+//! because locators are uniformly random the distribution needs no tuning.
+//!
+//! # Durability
+//!
+//! Replies are sent **after** the transaction commits, never before. A client
+//! that receives `Accepted` has a durable write, which is what makes the client's
+//! transaction journal (and therefore its crash recovery) sound.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fubix_proto::time::Timestamp;
+use redb::{Database, Durability};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::command::{CasCommand, CreateCommand, PurgeCommand};
+use crate::engine::{
+    self, AuthorizedPurge, ChildPermit, CollectReport, ConsistencyReport, PurgeExecution,
+};
+use crate::error::{Result, StoreError};
+use crate::record::{Burial, Outcome};
+
+/// Counters exposed for operational visibility.
+///
+/// §16.4 forbids dynamic labels containing locators in metrics or traces, so
+/// every counter here is a plain scalar. There is deliberately no per-object,
+/// per-Drop, or per-client dimension: a metric with a locator in it is a metric
+/// that reconstructs an access log.
+#[derive(Debug, Default)]
+pub struct Counters {
+    /// Fetches served.
+    pub fetches: AtomicU64,
+    /// Fetches that found a live object.
+    pub fetch_hits: AtomicU64,
+    /// Mutations applied.
+    pub mutations: AtomicU64,
+    /// Mutations that produced [`Outcome::Unavailable`].
+    pub unavailable: AtomicU64,
+    /// Mutations rejected with a specific code.
+    pub rejected: AtomicU64,
+    /// Write transactions committed.
+    pub commits: AtomicU64,
+    /// Jobs applied across all commits, for computing mean batch size.
+    pub batched_jobs: AtomicU64,
+    /// Objects reclaimed by the collector.
+    pub collected: AtomicU64,
+}
+
+impl Counters {
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add(counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn record(&self, outcome: &Outcome) {
+        Self::bump(&self.mutations);
+        match outcome {
+            Outcome::Accepted { .. } => {}
+            Outcome::Unavailable => Self::bump(&self.unavailable),
+            Outcome::Rejected(_) => Self::bump(&self.rejected),
+        }
+    }
+}
+
+/// A unit of work for a shard's writer.
+enum Job {
+    Create(Box<CreateCommand>, oneshot::Sender<Result<Outcome>>),
+    AuthorizeChild(
+        Box<CreateCommand>,
+        oneshot::Sender<Result<Option<ChildPermit>>>,
+    ),
+    CreateAuthorizedChild(
+        Box<CreateCommand>,
+        ChildPermit,
+        oneshot::Sender<Result<Outcome>>,
+    ),
+    Cas(Box<CasCommand>, oneshot::Sender<Result<Outcome>>),
+    AuthorizePurge(Box<PurgeCommand>, oneshot::Sender<Result<AuthorizedPurge>>),
+    PurgeTargets {
+        anchor: fubix_proto::ids::Locator,
+        targets: Vec<fubix_proto::ids::Locator>,
+        now: Timestamp,
+        cause: Burial,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    FinalizeDelete {
+        execution: PurgeExecution,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CompletePurgeBatch {
+        execution: PurgeExecution,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    FinishPurge {
+        execution: PurgeExecution,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    Collect {
+        now: Timestamp,
+        budget: usize,
+        reply: oneshot::Sender<Result<CollectReport>>,
+    },
+    Check {
+        repair: bool,
+        reply: oneshot::Sender<Result<ConsistencyReport>>,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
+/// A reply that has been computed but not yet released to its caller.
+enum Pending {
+    Outcome(oneshot::Sender<Result<Outcome>>, Outcome),
+    Permit(
+        oneshot::Sender<Result<Option<ChildPermit>>>,
+        Option<ChildPermit>,
+    ),
+    AuthorizedPurge(oneshot::Sender<Result<AuthorizedPurge>>, AuthorizedPurge),
+    Collect(oneshot::Sender<Result<CollectReport>>, CollectReport),
+    Check(
+        oneshot::Sender<Result<ConsistencyReport>>,
+        ConsistencyReport,
+    ),
+    Bool(oneshot::Sender<Result<bool>>, bool),
+    Flush(oneshot::Sender<()>),
+}
+
+impl Pending {
+    /// Releases the reply after a successful commit.
+    fn release(self) {
+        match self {
+            Self::Outcome(reply, outcome) => drop(reply.send(Ok(outcome))),
+            Self::Permit(reply, permit) => drop(reply.send(Ok(permit))),
+            Self::AuthorizedPurge(reply, authorization) => {
+                drop(reply.send(Ok(authorization)));
+            }
+            Self::Collect(reply, report) => drop(reply.send(Ok(report))),
+            Self::Check(reply, report) => drop(reply.send(Ok(report))),
+            Self::Bool(reply, value) => drop(reply.send(Ok(value))),
+            Self::Flush(reply) => drop(reply.send(())),
+        }
+    }
+
+    /// Fails the reply when the batch could not be committed.
+    fn fail(self, error: &StoreError) {
+        let message = error.to_string();
+        match self {
+            Self::Outcome(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::Permit(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::AuthorizedPurge(reply, _) => {
+                drop(reply.send(Err(StoreError::Engine(message))));
+            }
+            Self::Collect(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::Check(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::Bool(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::Flush(reply) => drop(reply.send(())),
+        }
+    }
+}
+
+/// One shard of the store.
+#[derive(Debug)]
+pub(crate) struct Shard {
+    database: Arc<Database>,
+    writer: mpsc::Sender<Job>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How a shard's writer is configured.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardConfig {
+    pub(crate) queue_depth: usize,
+    pub(crate) max_batch: usize,
+    pub(crate) durable: bool,
+    pub(crate) cache_bytes: usize,
+}
+
+impl Shard {
+    /// Opens a shard, starting its writer thread.
+    pub(crate) fn open(
+        index: usize,
+        path: &Path,
+        config: ShardConfig,
+        counters: &Arc<Counters>,
+    ) -> Result<Self> {
+        let mut builder = Database::builder();
+        builder.set_cache_size(config.cache_bytes);
+        let database = Arc::new(builder.create(path)?);
+
+        {
+            let txn = database.begin_write()?;
+            engine::initialize(&txn)?;
+            txn.commit()?;
+        }
+
+        let (writer, receiver) = mpsc::channel(config.queue_depth.max(1));
+        let thread_database = Arc::clone(&database);
+        let thread_counters = Arc::clone(counters);
+        let thread = std::thread::Builder::new()
+            .name(format!("fubix-store-{index}"))
+            .spawn(move || run_writer(&thread_database, receiver, config, &thread_counters))
+            .map_err(|source| StoreError::Open {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        Ok(Self {
+            database,
+            writer,
+            thread: Some(thread),
+        })
+    }
+
+    /// A clone of the database handle, for read work on a blocking thread.
+    pub(crate) fn database(&self) -> Arc<Database> {
+        Arc::clone(&self.database)
+    }
+
+    async fn submit<T>(&self, make: impl FnOnce(oneshot::Sender<Result<T>>) -> Job) -> Result<T> {
+        let (reply, wait) = oneshot::channel();
+        self.writer
+            .send(make(reply))
+            .await
+            .map_err(|_| StoreError::WriterUnavailable)?;
+        wait.await.map_err(|_| StoreError::WriterUnavailable)?
+    }
+
+    pub(crate) async fn create(&self, command: CreateCommand) -> Result<Outcome> {
+        self.submit(|reply| Job::Create(Box::new(command), reply))
+            .await
+    }
+
+    pub(crate) async fn authorize_child(
+        &self,
+        command: CreateCommand,
+    ) -> Result<Option<ChildPermit>> {
+        self.submit(|reply| Job::AuthorizeChild(Box::new(command), reply))
+            .await
+    }
+
+    pub(crate) async fn create_authorized_child(
+        &self,
+        command: CreateCommand,
+        permit: ChildPermit,
+    ) -> Result<Outcome> {
+        self.submit(|reply| Job::CreateAuthorizedChild(Box::new(command), permit, reply))
+            .await
+    }
+
+    pub(crate) async fn compare_and_swap(&self, command: CasCommand) -> Result<Outcome> {
+        self.submit(|reply| Job::Cas(Box::new(command), reply))
+            .await
+    }
+
+    pub(crate) async fn authorize_purge(&self, command: PurgeCommand) -> Result<AuthorizedPurge> {
+        self.submit(|reply| Job::AuthorizePurge(Box::new(command), reply))
+            .await
+    }
+
+    pub(crate) async fn purge_targets(
+        &self,
+        anchor: fubix_proto::ids::Locator,
+        targets: Vec<fubix_proto::ids::Locator>,
+        now: Timestamp,
+        cause: Burial,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::PurgeTargets {
+            anchor,
+            targets,
+            now,
+            cause,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn finalize_delete(&self, execution: PurgeExecution) -> Result<bool> {
+        self.submit(|reply| Job::FinalizeDelete { execution, reply })
+            .await
+    }
+
+    pub(crate) async fn complete_purge_batch(&self, execution: PurgeExecution) -> Result<bool> {
+        self.submit(|reply| Job::CompletePurgeBatch { execution, reply })
+            .await
+    }
+
+    pub(crate) async fn finish_purge(&self, execution: PurgeExecution) -> Result<bool> {
+        self.submit(|reply| Job::FinishPurge { execution, reply })
+            .await
+    }
+
+    pub(crate) async fn collect(&self, now: Timestamp, budget: usize) -> Result<CollectReport> {
+        self.submit(|reply| Job::Collect { now, budget, reply })
+            .await
+    }
+
+    pub(crate) async fn check(&self, repair: bool) -> Result<ConsistencyReport> {
+        self.submit(|reply| Job::Check { repair, reply }).await
+    }
+
+    /// Waits until every mutation queued before this call has been committed.
+    pub(crate) async fn flush(&self) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.writer
+            .send(Job::Flush(reply))
+            .await
+            .map_err(|_| StoreError::WriterUnavailable)?;
+        wait.await.map_err(|_| StoreError::WriterUnavailable)
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        // Dropping the sender closes the queue; the writer drains what it has and
+        // exits, and joining here guarantees the final commit has landed before
+        // the database handle is released.
+        if let Some(thread) = self.thread.take() {
+            let (writer, _) = mpsc::channel(1);
+            drop(core::mem::replace(&mut self.writer, writer));
+            drop(thread.join());
+        }
+    }
+}
+
+/// The writer loop: drain, apply as one transaction, commit once, then reply.
+fn run_writer(
+    database: &Database,
+    mut queue: mpsc::Receiver<Job>,
+    config: ShardConfig,
+    counters: &Counters,
+) {
+    while let Some(first) = queue.blocking_recv() {
+        let mut batch = Vec::with_capacity(config.max_batch);
+        batch.push(first);
+        while batch.len() < config.max_batch {
+            match queue.try_recv() {
+                Ok(job) => batch.push(job),
+                Err(_) => break,
+            }
+        }
+
+        let batched = batch.len() as u64;
+        match apply_batch(database, batch, config, counters) {
+            Ok(()) => {
+                Counters::bump(&counters.commits);
+                Counters::add(&counters.batched_jobs, batched);
+            }
+            Err(error) => {
+                // A commit failure is a storage fault, not a client error. The
+                // batch is reported failed in full; nothing partial is released.
+                tracing::error!(error = %error, "shard write batch failed");
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the shard worker dispatches one atomic transaction across all protocol operations"
+)]
+fn apply_batch(
+    database: &Database,
+    batch: Vec<Job>,
+    config: ShardConfig,
+    counters: &Counters,
+) -> Result<()> {
+    let mut txn = database.begin_write()?;
+    txn.set_durability(if config.durable {
+        Durability::Immediate
+    } else {
+        Durability::None
+    })?;
+
+    let mut pending = Vec::with_capacity(batch.len());
+    let mut failure: Option<StoreError> = None;
+
+    for job in batch {
+        if failure.is_some() {
+            // Once the transaction is doomed, later jobs are not applied; they
+            // are failed alongside it so that no caller sees a partial result.
+            pending.push(match job {
+                Job::Create(_, reply)
+                | Job::CreateAuthorizedChild(_, _, reply)
+                | Job::Cas(_, reply) => Pending::Outcome(reply, Outcome::Unavailable),
+                Job::AuthorizePurge(_, reply) => Pending::AuthorizedPurge(
+                    reply,
+                    AuthorizedPurge {
+                        outcome: Outcome::Unavailable,
+                        execution: None,
+                    },
+                ),
+                Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
+                Job::PurgeTargets { reply, .. }
+                | Job::FinalizeDelete { reply, .. }
+                | Job::CompletePurgeBatch { reply, .. }
+                | Job::FinishPurge { reply, .. } => Pending::Bool(reply, false),
+                Job::Collect { reply, .. } => Pending::Collect(reply, CollectReport::default()),
+                Job::Check { reply, .. } => Pending::Check(reply, ConsistencyReport::default()),
+                Job::Flush(reply) => Pending::Flush(reply),
+            });
+            continue;
+        }
+
+        let applied = match job {
+            Job::Create(command, reply) => engine::create(&txn, &command).map(|outcome| {
+                counters.record(&outcome);
+                Pending::Outcome(reply, outcome)
+            }),
+            Job::AuthorizeChild(command, reply) => {
+                engine::authorize_child(&txn, &command).map(|permit| Pending::Permit(reply, permit))
+            }
+            Job::CreateAuthorizedChild(command, permit, reply) => {
+                engine::create_authorized_child(&txn, &command, permit).map(|outcome| {
+                    counters.record(&outcome);
+                    Pending::Outcome(reply, outcome)
+                })
+            }
+            Job::Cas(command, reply) => engine::compare_and_swap(&txn, &command).map(|outcome| {
+                counters.record(&outcome);
+                Pending::Outcome(reply, outcome)
+            }),
+            Job::AuthorizePurge(command, reply) => {
+                engine::authorize_purge(&txn, &command).map(|authorization| {
+                    counters.record(&authorization.outcome);
+                    Pending::AuthorizedPurge(reply, authorization)
+                })
+            }
+            Job::PurgeTargets {
+                anchor,
+                targets,
+                now,
+                cause,
+                reply,
+            } => engine::purge_targets(&txn, anchor, &targets, now, cause)
+                .map(|accounted| Pending::Bool(reply, accounted)),
+            Job::FinalizeDelete { execution, reply } => engine::finalize_delete(&txn, &execution)
+                .map(|deleted| Pending::Bool(reply, deleted)),
+            Job::CompletePurgeBatch { execution, reply } => {
+                engine::complete_purge_batch(&txn, &execution)
+                    .map(|completed| Pending::Bool(reply, completed))
+            }
+            Job::FinishPurge { execution, reply } => engine::finish_purge(&txn, &execution)
+                .map(|finished| Pending::Bool(reply, finished)),
+            Job::Collect { now, budget, reply } => {
+                engine::collect(&txn, now, budget).map(|report| {
+                    Counters::add(&counters.collected, report.objects_expired as u64);
+                    Pending::Collect(reply, report)
+                })
+            }
+            Job::Check { repair, reply } => {
+                engine::check(&txn, repair).map(|report| Pending::Check(reply, report))
+            }
+            Job::Flush(reply) => Ok(Pending::Flush(reply)),
+        };
+
+        match applied {
+            Ok(item) => pending.push(item),
+            Err(error) => failure = Some(error),
+        }
+    }
+
+    if let Some(error) = failure {
+        txn.abort()?;
+        for item in pending {
+            item.fail(&error);
+        }
+        return Err(error);
+    }
+
+    match txn.commit() {
+        Ok(()) => {
+            for item in pending {
+                item.release();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let error = StoreError::from(error);
+            for item in pending {
+                item.fail(&error);
+            }
+            Err(error)
+        }
+    }
+}

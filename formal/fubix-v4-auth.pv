@@ -1,0 +1,51 @@
+(* Symbolic correspondence model for v4 child authorization and audit Persona binding. *)
+
+type key.
+type pubkey.
+type bitstring.
+
+fun pk(key): pubkey.
+fun sign(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; checksign(sign(m, k), pk(k)) = m.
+
+fun manifest(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun childreq(bitstring, bitstring, bitstring, pubkey, bitstring): bitstring.
+fun revision(bitstring, pubkey, bitstring): bitstring.
+
+event HeadCurrent(bitstring, bitstring).
+event GrantCurrent(bitstring, pubkey, pubkey).
+event ChildAuthorized(bitstring, bitstring, pubkey).
+event ChildStored(bitstring, bitstring, pubkey).
+event RevisionAccepted(bitstring, pubkey).
+
+free net: channel.
+free server_state: channel [private].
+free scope: bitstring.
+free root_api: key [private].
+free root_persona: key [private].
+
+let Server =
+  in(server_state, (current_manifest: bitstring, grant_id: bitstring,
+                    api: pubkey, persona: pubkey));
+  event HeadCurrent(scope, current_manifest);
+  event GrantCurrent(grant_id, api, persona);
+  in(net, (body: bitstring, signature: bitstring));
+  let (=childreq(scope, current_manifest, grant_id, api, body)) = checksign(signature, api) in
+  event ChildAuthorized(body, current_manifest, api);
+  event ChildStored(body, current_manifest, api);
+  in(net, (revision_body: bitstring, revision_signature: bitstring));
+  let (=revision(grant_id, persona, revision_body)) = checksign(revision_signature, persona) in
+  event RevisionAccepted(grant_id, persona).
+
+let Honest =
+  new current_manifest: bitstring;
+  new grant_id: bitstring;
+  out(server_state, (current_manifest, grant_id, pk(root_api), pk(root_persona)));
+  out(net, current_manifest)
+
+query body: bitstring, m: bitstring, api: pubkey;
+  event(ChildStored(body, m, api)) ==> event(ChildAuthorized(body, m, api)).
+query grant_id: bitstring, persona: pubkey;
+  event(RevisionAccepted(grant_id, persona)) ==> event(GrantCurrent(grant_id, pk(root_api), persona)).
+
+process (!Server | Honest)

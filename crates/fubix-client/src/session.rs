@@ -1,0 +1,430 @@
+//! The object-level client: one exchange per protocol operation.
+//!
+//! This layer knows about locators, sealed objects, and signed requests. It does
+//! not know what a Drop is. Everything above it — revisions, Heads, Grants, the
+//! Shelf — is built from these five calls, which keeps the surface that touches
+//! the network small enough to audit in one sitting.
+//!
+//! It also owns the admission handshake. §21 makes anonymous admission a
+//! structural requirement, and the resulting two-round-trip flow — attempt,
+//! receive a challenge, solve it, re-attempt — is mechanical, so it is handled
+//! here rather than in every caller.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fubix_proto::crypto::{Digest, SigningKey, pow};
+use fubix_proto::ids::{GrantId, Locator, RequestNonce};
+use fubix_proto::objects::{ObjectKind, SealedObject};
+use fubix_proto::suite::PROTOCOL_VERSION;
+use fubix_proto::time::Timestamp;
+use fubix_proto::wire::{
+    Admission, CasRequest, CreateRequest, FetchRequest, MAX_PURGE_TARGETS, Operation,
+    PurgeManifest, PurgeRequest, QuotaRequest, QuotaResponse, RejectionCode, RequestContext,
+    ResponseKind, ServerAuthority, StoredObject, authority_set_hash, body_hash, endpoint,
+    purge_body, purge_target_set_hash,
+};
+
+use crate::error::{ClientError, Result};
+use crate::transport::{NetworkProfile, Transport, call, exchange};
+
+/// Where the client's notion of "now" comes from.
+///
+/// Assumption `A-08`: device time is untrusted. It is used to *request* an
+/// expiry and to stamp a revision the author admits to writing; the service
+/// clamps the first against its own clock, and the second is labelled as
+/// client-asserted wherever it is displayed.
+#[derive(Debug, Clone)]
+pub enum Clock {
+    /// The system clock.
+    System,
+    /// A fixed instant, for tests.
+    Fixed(Timestamp),
+}
+
+impl Clock {
+    /// The current time.
+    pub fn now(&self) -> Timestamp {
+        match self {
+            Self::System => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(Timestamp::EPOCH, |elapsed| {
+                    Timestamp::from_secs(elapsed.as_secs())
+                }),
+            Self::Fixed(instant) => *instant,
+        }
+    }
+}
+
+/// How much work this client will do to be admitted.
+///
+/// A bound rather than a loop: a service under load can raise its difficulty, and
+/// a client that solves whatever it is asked will burn a phone battery without
+/// ever telling its user why. Exceeding the budget is a reported error.
+pub const DEFAULT_ADMISSION_BUDGET: u64 = 1 << 22;
+
+/// A connection to one service.
+#[derive(Debug, Clone)]
+pub struct Session {
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    admission_budget: u64,
+}
+
+impl Session {
+    /// Opens a session over `transport`.
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            transport,
+            clock: Clock::System,
+            admission_budget: DEFAULT_ADMISSION_BUDGET,
+        }
+    }
+
+    /// Replaces the clock, for tests.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Sets the admission work budget.
+    #[must_use]
+    pub const fn with_admission_budget(mut self, budget: u64) -> Self {
+        self.admission_budget = budget;
+        self
+    }
+
+    /// The current time, by this client's clock.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    /// The network profile in force, for the security-state panel.
+    pub fn network_profile(&self) -> NetworkProfile {
+        self.transport.profile()
+    }
+
+    /// The service origin.
+    pub fn origin(&self) -> &str {
+        self.transport.origin()
+    }
+
+    /// Asks the service what admission currently costs.
+    pub async fn quota(&self) -> Result<QuotaResponse> {
+        exchange(
+            self.transport.as_ref(),
+            endpoint::QUOTA,
+            &QuotaRequest::Quote,
+        )
+        .await
+        .map_err(ClientError::from)
+    }
+
+    /// Fetches an object, or `None` if the service will not serve it.
+    pub async fn fetch(&self, locator: Locator) -> Result<Option<StoredObject>> {
+        let response = call(
+            self.transport.as_ref(),
+            endpoint::FETCH,
+            &FetchRequest { locator },
+        )
+        .await?;
+        match response {
+            ResponseKind::Object(object) => {
+                // The server does not choose what it returns: the locator it was
+                // asked for is bound into the object's associated data, so a
+                // substituted object fails to open rather than being trusted.
+                Ok(Some(*object))
+            }
+            ResponseKind::Unavailable => Ok(None),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Creates an object, performing the admission handshake if required.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "creating an object binds its full context"
+    )]
+    pub async fn create(
+        &self,
+        kind: ObjectKind,
+        locator: Locator,
+        payload: SealedObject,
+        authorities: Vec<ServerAuthority>,
+        control: Option<(Locator, u64, Digest)>,
+        signer: &SigningKey,
+        grant: GrantId,
+        requested_expiry: Timestamp,
+    ) -> Result<Accepted> {
+        let body = fubix_proto::codec::Encode::to_canonical(&payload);
+        let control_anchor = control.map(|(anchor, _, _)| anchor);
+        let context = RequestContext {
+            protocol_version: PROTOCOL_VERSION,
+            operation: Operation::Create,
+            locator,
+            expected_generation: control.map_or(0, |(_, generation, _)| generation),
+            request_nonce: RequestNonce::random()?,
+            body_hash: body_hash(&body),
+            authority_set_hash: authority_set_hash(Some(&authorities)),
+            requested_expiry,
+            grant_id: grant,
+            key_epoch: payload.header.key_epoch,
+            control_anchor,
+            expected_manifest: control.map(|(_, _, manifest)| manifest),
+            object_kind: kind,
+        };
+        let request = CreateRequest {
+            request: context.sign(signer),
+            kind,
+            payload,
+            authorities,
+            admission: Admission::None,
+            control_anchor,
+        };
+
+        let response = call(self.transport.as_ref(), endpoint::CREATE, &request).await?;
+        let response = match response {
+            ResponseKind::Challenge(challenge) => {
+                #[cfg(not(target_family = "wasm"))]
+                let (challenge, solution) =
+                    solve_admission(challenge, self.admission_budget).await?;
+                #[cfg(target_family = "wasm")]
+                let (challenge, solution) = solve_admission(challenge, self.admission_budget)?;
+                let retried = CreateRequest {
+                    admission: Admission::ProofOfWork {
+                        challenge,
+                        solution,
+                    },
+                    ..request
+                };
+                call(self.transport.as_ref(), endpoint::CREATE, &retried).await?
+            }
+            other => other,
+        };
+        accepted(response)
+    }
+
+    /// Replaces a mutable object at an expected generation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a signed mutation binds eight distinct fields"
+    )]
+    pub async fn compare_and_swap(
+        &self,
+        operation: Operation,
+        locator: Locator,
+        expected_generation: u64,
+        expected_manifest: Option<Digest>,
+        payload: SealedObject,
+        authorities: Option<Vec<ServerAuthority>>,
+        signer: &SigningKey,
+        grant: GrantId,
+        requested_expiry: Timestamp,
+    ) -> Result<Accepted> {
+        let body = fubix_proto::codec::Encode::to_canonical(&payload);
+        let context = RequestContext {
+            protocol_version: PROTOCOL_VERSION,
+            operation,
+            locator,
+            expected_generation,
+            request_nonce: RequestNonce::random()?,
+            body_hash: body_hash(&body),
+            authority_set_hash: authority_set_hash(authorities.as_deref()),
+            requested_expiry,
+            grant_id: grant,
+            key_epoch: payload.header.key_epoch,
+            control_anchor: None,
+            expected_manifest,
+            object_kind: payload.header.kind,
+        };
+        let request = CasRequest {
+            request: context.sign(signer),
+            payload,
+            authorities,
+        };
+        accepted(call(self.transport.as_ref(), endpoint::CAS, &request).await?)
+    }
+
+    /// Purges ciphertext, or deletes objects outright.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a purge binds its full signed object, generation, manifest, grant, and signer context"
+    )]
+    pub async fn purge(
+        &self,
+        operation: Operation,
+        locator: Locator,
+        mut targets: Vec<Locator>,
+        expected_generation: u64,
+        expected_manifest: Digest,
+        signer: &SigningKey,
+        grant: GrantId,
+    ) -> Result<Accepted> {
+        targets.sort_unstable();
+        targets.dedup();
+        targets.retain(|target| *target != locator);
+        let total_targets = u32::try_from(targets.len())
+            .map_err(|_| ClientError::Verification("purge target set is too large".into()))?;
+        let batch_count = u32::try_from(targets.len().div_ceil(MAX_PURGE_TARGETS))
+            .map_err(|_| ClientError::Verification("purge has too many chunks".into()))?;
+        let manifest = PurgeManifest {
+            operation_id: RequestNonce::random()?,
+            target_set_hash: purge_target_set_hash(&targets),
+            total_targets,
+            batch_count,
+        };
+
+        let mut last = None;
+        for (index, chunk) in targets.chunks(MAX_PURGE_TARGETS).enumerate() {
+            let batch_index = u32::try_from(index)
+                .map_err(|_| ClientError::Verification("purge has too many chunks".into()))?;
+            last = Some(
+                self.purge_chunk(
+                    operation,
+                    locator,
+                    expected_generation,
+                    expected_manifest,
+                    manifest,
+                    batch_index,
+                    false,
+                    chunk.to_vec(),
+                    signer,
+                    grant,
+                )
+                .await?,
+            );
+        }
+
+        if last.is_none() && operation == Operation::Purge {
+            return Err(ClientError::Verification(
+                "purge target set is empty".into(),
+            ));
+        }
+        self.purge_chunk(
+            operation,
+            locator,
+            expected_generation,
+            expected_manifest,
+            manifest,
+            batch_count,
+            true,
+            Vec::new(),
+            signer,
+            grant,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a purge chunk binds its full manifest"
+    )]
+    async fn purge_chunk(
+        &self,
+        operation: Operation,
+        locator: Locator,
+        expected_generation: u64,
+        expected_manifest: Digest,
+        manifest: PurgeManifest,
+        batch_index: u32,
+        finalize: bool,
+        targets: Vec<Locator>,
+        signer: &SigningKey,
+        grant: GrantId,
+    ) -> Result<Accepted> {
+        let context = RequestContext {
+            protocol_version: PROTOCOL_VERSION,
+            operation,
+            locator,
+            expected_generation,
+            request_nonce: RequestNonce::random()?,
+            body_hash: body_hash(&purge_body(&manifest, batch_index, finalize, &targets)),
+            authority_set_hash: authority_set_hash(None),
+            requested_expiry: Timestamp::EPOCH,
+            grant_id: grant,
+            key_epoch: 0,
+            control_anchor: None,
+            expected_manifest: Some(expected_manifest),
+            object_kind: ObjectKind::Head,
+        };
+        let request = PurgeRequest {
+            request: context.sign(signer),
+            targets,
+            manifest,
+            batch_index,
+            finalize,
+        };
+        accepted(call(self.transport.as_ref(), endpoint::PURGE, &request).await?)
+    }
+}
+
+/// What the service granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Accepted {
+    /// The generation now current.
+    pub generation: u64,
+    /// The expiry the service granted, after clamping to the immutable boundary.
+    pub expiry: Timestamp,
+    /// The immutable boundary established at creation.
+    pub absolute_max_expiry: Timestamp,
+}
+
+fn accepted(response: ResponseKind) -> Result<Accepted> {
+    match response {
+        ResponseKind::Accepted {
+            generation,
+            expiry,
+            absolute_max_expiry,
+        } => Ok(Accepted {
+            generation,
+            expiry,
+            absolute_max_expiry,
+        }),
+        ResponseKind::Unavailable => Err(ClientError::Unavailable),
+        ResponseKind::Rejected(RejectionCode::Conflict) => Err(ClientError::Conflict),
+        ResponseKind::Rejected(code) => Err(ClientError::Refused(code)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn unexpected(response: &ResponseKind) -> ClientError {
+    ClientError::Verification(format!(
+        "the service returned an unexpected answer: {response:?}"
+    ))
+}
+
+/// Solves an admission puzzle.
+///
+/// Natively this runs on a blocking thread: a puzzle at production difficulty is
+/// a deployment-selected amount of BLAKE3 CPU work per attempt, and running it on an
+/// async worker would stall every task sharing that thread. On the web there is
+/// one thread and the host is expected to have called this from a worker.
+#[cfg(not(target_family = "wasm"))]
+async fn solve_admission(
+    challenge: pow::Challenge,
+    budget: u64,
+) -> Result<(pow::Challenge, pow::Solution)> {
+    tokio::task::spawn_blocking(move || {
+        pow::solve(&challenge, budget).map(|solution| (challenge, solution))
+    })
+    .await
+    .map_err(|_| ClientError::AdmissionTooExpensive)?
+    .ok_or(ClientError::AdmissionTooExpensive)
+}
+
+/// Solves an admission puzzle inline.
+#[cfg(target_family = "wasm")]
+fn solve_admission(
+    challenge: pow::Challenge,
+    budget: u64,
+) -> Result<(pow::Challenge, pow::Solution)> {
+    pow::solve(&challenge, budget)
+        .map(|solution| (challenge, solution))
+        .ok_or(ClientError::AdmissionTooExpensive)
+}
+
+/// The digest of a payload, as the request context binds it.
+pub fn payload_digest(payload: &SealedObject) -> Digest {
+    body_hash(&fubix_proto::codec::Encode::to_canonical(payload))
+}

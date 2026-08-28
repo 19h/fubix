@@ -1,0 +1,23 @@
+[package]
+name = "fubix-store"
+description = "Transactional, sharded, redb-backed object store for the fubix Drop service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+fubix-proto.workspace = true
+redb.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

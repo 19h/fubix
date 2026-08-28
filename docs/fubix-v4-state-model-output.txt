@@ -1,0 +1,4 @@
+aggregate splice candidates rejected: 62
+child authorization states checked: 48 (2 accepted)
+shorten/create serializations checked: 2
+INVARIANTS HOLD: no Frankenstate, read-write escalation, Persona substitution, or post-expiry child fetch

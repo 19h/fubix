@@ -1,0 +1,38 @@
+[package]
+name = "fubix-client"
+description = "Async client core for the fubix Drop protocol: Shelf, revision DAG, Grants, and transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+fubix-proto.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# The HTTP transport and durable local state are native-only. On WebAssembly the
+# host supplies the network, and there is no filesystem to be durable on; the
+# protocol layers above them are identical on both.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+reqwest.workspace = true
+redb.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom.workspace = true
+
+[dev-dependencies]
+fubix-store.workspace = true
+fubix-server.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+tower = { workspace = true, features = ["util"] }
+http.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

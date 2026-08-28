@@ -1,0 +1,18 @@
+v4 vulnerable model
+default shards: 8
+victim shard: 6
+attacker locator grind trials: 2
+attacker Create accepted: True
+forged Delete signature valid: False
+forged Delete replay returned accepted: True
+victim Head still present: False
+
+request-bound corrected model
+changed-command same-nonce accepted: False
+victim Head still present: True
+
+substitution check under corrected invariant
+original accepted: True
+same-nonce changed target accepted: False
+
+RESULT: nonce-only outcome caching authorizes a different command; exact request binding closes the modeled confusion.

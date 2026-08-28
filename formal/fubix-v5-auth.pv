@@ -1,0 +1,118 @@
+(* Correspondence model for v5 nonce, purge, cutover, revision, and visibility binding. *)
+
+type key.
+type pubkey.
+
+fun pk(key): pubkey.
+fun sign(bitstring, key): bitstring.
+fun command(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun manifest(bitstring, bitstring, bitstring): bitstring.
+fun child(bitstring, bitstring, bitstring, pubkey, bitstring): bitstring.
+fun cutover(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring.
+fun visibility(bitstring, bitstring, bitstring, pubkey, bitstring): bitstring.
+reduc forall m: bitstring, k: key; checksign(sign(m, k), pk(k)) = m.
+
+event NonceClaimed(bitstring, bitstring).
+event ExactResponseReplayed(bitstring, bitstring).
+event PurgeAuthorized(bitstring, bitstring, bitstring, bitstring).
+event DeleteFinalized(bitstring, bitstring, bitstring, bitstring).
+event HeadCurrent(bitstring, bitstring).
+event GrantCurrent(bitstring, pubkey, pubkey).
+event ChildAuthorized(bitstring, bitstring, pubkey).
+event ChildStored(bitstring, bitstring, pubkey).
+event CutoverAccepted(bitstring, bitstring, bitstring, bitstring).
+event VisibilityAccepted(bitstring, bitstring, pubkey, bitstring).
+
+free net: channel.
+free durable: channel [private].
+free scope: bitstring.
+free root_api: key [private].
+free root_persona: key [private].
+
+let Store =
+  in(durable, (current_manifest: bitstring, grant_id: bitstring,
+               api: pubkey, persona: pubkey));
+  event HeadCurrent(scope, current_manifest);
+  event GrantCurrent(grant_id, api, persona);
+
+  in(net, (nonce: bitstring, digest: bitstring, body: bitstring,
+           signature: bitstring));
+  let (=command(scope, current_manifest, digest, body)) = checksign(signature, api) in
+  event NonceClaimed(nonce, digest);
+  out(durable, (nonce, digest, body));
+
+  in(durable, (=nonce, =digest, =body));
+  event ExactResponseReplayed(nonce, digest);
+
+  in(net, (child_body: bitstring, child_signature: bitstring));
+  let (=child(scope, current_manifest, grant_id, persona, child_body)) =
+      checksign(child_signature, api) in
+  event ChildAuthorized(child_body, grant_id, persona);
+  out(durable, (child_body, grant_id, persona));
+
+  in(durable, (=child_body, =grant_id, =persona));
+  event ChildStored(child_body, grant_id, persona);
+
+  in(net, (anchor: bitstring, purge_manifest: bitstring,
+           purge_digest: bitstring, purge_signature: bitstring));
+  let (=command(anchor, current_manifest, purge_digest, purge_manifest)) =
+      checksign(purge_signature, api) in
+  event PurgeAuthorized(anchor, purge_manifest, purge_digest, current_manifest);
+  out(durable, (anchor, purge_manifest, purge_digest, current_manifest));
+
+  in(durable, (=anchor, =purge_manifest, =purge_digest, =current_manifest));
+  event DeleteFinalized(anchor, purge_manifest, purge_digest, current_manifest);
+
+  in(net, (snapshot: bitstring, floor: bitstring, epoch: bitstring,
+           cutover_signature: bitstring));
+  let (=cutover(scope, current_manifest, snapshot, floor, epoch)) =
+      checksign(cutover_signature, api) in
+  if floor = snapshot then
+    event CutoverAccepted(snapshot, floor, epoch, current_manifest);
+
+  in(net, (visibility_body: bitstring, visibility_signature: bitstring));
+  let (=visibility(scope, current_manifest, grant_id, persona, visibility_body)) =
+      checksign(visibility_signature, root_persona) in
+  event VisibilityAccepted(visibility_body, grant_id, persona, current_manifest).
+
+let Honest =
+  new current_manifest: bitstring;
+  new grant_id: bitstring;
+  out(durable, (current_manifest, grant_id, pk(root_api), pk(root_persona)));
+  new nonce: bitstring;
+  new digest: bitstring;
+  new body: bitstring;
+  out(net, (nonce, digest, body,
+            sign(command(scope, current_manifest, digest, body), root_api)));
+  new child_body: bitstring;
+  out(net, (child_body,
+            sign(child(scope, current_manifest, grant_id, pk(root_persona), child_body),
+                 root_api)));
+  new purge_manifest: bitstring;
+  new purge_digest: bitstring;
+  out(net, (scope, purge_manifest, purge_digest,
+            sign(command(scope, current_manifest, purge_digest, purge_manifest),
+                 root_api)));
+  new snapshot: bitstring;
+  new epoch: bitstring;
+  out(net, (snapshot, snapshot, epoch,
+            sign(cutover(scope, current_manifest, snapshot, snapshot, epoch), root_api)));
+  new visibility_body: bitstring;
+  out(net, (visibility_body,
+            sign(visibility(scope, current_manifest, grant_id,
+                            pk(root_persona), visibility_body), root_persona)))
+
+query n: bitstring, d: bitstring;
+  event(ExactResponseReplayed(n, d)) ==> event(NonceClaimed(n, d)).
+query a: bitstring, m: bitstring, d: bitstring, h: bitstring;
+  event(DeleteFinalized(a, m, d, h)) ==> event(PurgeAuthorized(a, m, d, h)).
+query b: bitstring, g: bitstring, p: pubkey;
+  event(ChildStored(b, g, p)) ==> event(ChildAuthorized(b, g, p)).
+query b: bitstring, g: bitstring, p: pubkey;
+  event(ChildAuthorized(b, g, p)) ==> event(GrantCurrent(g, pk(root_api), p)).
+query s: bitstring, f: bitstring, e: bitstring, h: bitstring;
+  event(CutoverAccepted(s, f, e, h)) ==> event(HeadCurrent(scope, h)).
+query b: bitstring, g: bitstring, p: pubkey, h: bitstring;
+  event(VisibilityAccepted(b, g, p, h)) ==> event(GrantCurrent(g, pk(root_api), p)).
+
+process (!Store | !Honest)
