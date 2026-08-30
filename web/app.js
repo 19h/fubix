@@ -22,9 +22,9 @@
  */
 
 const WASM_URL = "./fubix_web.wasm";
-const STORAGE_SHELF = "fubix.shelf.v5";
+const STORAGE_SHELF = "fubix.shelf.v6";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
-const FRAGMENT_PREFIX = "v5/";
+const FRAGMENT_PREFIX = "v6/";
 
 /* ------------------------------------------------------------------ engine */
 

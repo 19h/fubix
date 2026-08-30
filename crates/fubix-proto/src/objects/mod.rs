@@ -25,6 +25,7 @@ pub mod document;
 pub mod grant;
 pub mod head;
 pub mod revision;
+pub mod transition;
 pub mod visibility;
 
 use core::fmt;
@@ -44,14 +45,17 @@ pub use catalog::{
 };
 pub use document::{Document, DocumentError, DocumentFile, DocumentPatch, MediaKind};
 pub use grant::{
-    Grant, GrantAcceptance, GrantError, GrantOffer, GrantRecord, Invitation, TargetScope,
-    WrappedCapabilities,
+    Grant, GrantAcceptance, GrantAuthorityPolicy, GrantError, GrantOffer, GrantRecord, Invitation,
+    TargetScope, WrappedCapabilities,
 };
 pub use head::{
     EpochCutover, HeadManifest, HeadState, PriorHistoryPolicy, VisibilityMark, WitnessCheckpoint,
 };
 pub use revision::{
     AttachmentRef, Attestation, AttributionMode, PayloadKind, Revision, RevisionBody, RevisionError,
+};
+pub use transition::{
+    HeadTransition, MAX_HISTORY_OBJECTS, TransitionError, TransitionKind, TransitionRef,
 };
 pub use visibility::{
     Audience, VisibilityBody, VisibilityEvent, VisibilityTimeSource, replay as replay_visibility,
@@ -76,6 +80,8 @@ pub enum ObjectKind {
     Attachment = 5,
     /// A Grant offer sealed to an invitation key.
     GrantEnvelope = 6,
+    /// An immutable, server-verifiable Head semantic-transition certificate.
+    HeadTransition = 7,
 }
 
 /// Clear, authenticated authorization context of an immutable Drop child.
@@ -153,6 +159,7 @@ impl ObjectKind {
             4 => Some(Self::CatalogSlot),
             5 => Some(Self::Attachment),
             6 => Some(Self::GrantEnvelope),
+            7 => Some(Self::HeadTransition),
             _ => None,
         }
     }
@@ -176,6 +183,7 @@ impl ObjectKind {
             Self::CatalogSlot => "catalog-slot",
             Self::Attachment => "attachment",
             Self::GrantEnvelope => "grant-envelope",
+            Self::HeadTransition => "head-transition",
         }
     }
 }
@@ -454,6 +462,8 @@ impl HeadChange {
 pub struct HeadCiphertexts {
     /// Public shape of the revision-selection cell.
     pub selected_heads: Vec<Digest>,
+    /// Public opaque visibility pointer used by transition verification.
+    pub visibility_tip: Option<Digest>,
     /// Authenticated monotonic generation.
     pub generation: Vec<u8>,
     /// Version, attribution mode, padding, and absolute lifetime boundary.
@@ -483,11 +493,17 @@ impl HeadCiphertexts {
         }
         list.finish();
         selection.bytes(&self.selection);
+        let mut visibility = Writer::with_capacity(self.visibility.len().saturating_add(40));
+        match self.visibility_tip {
+            None => visibility.null(),
+            Some(tip) => tip.encode(&mut visibility),
+        }
+        visibility.bytes(&self.visibility);
         [
             hash::tagged(crate::labels::HEAD_GENERATION, &[&self.generation]),
             hash::tagged(crate::labels::HEAD_IMMUTABLE, &[&self.immutable]),
             hash::tagged(crate::labels::HEAD_SELECTION, &[&selection.into_vec()]),
-            hash::tagged(crate::labels::HEAD_VISIBILITY, &[&self.visibility]),
+            hash::tagged(crate::labels::HEAD_VISIBILITY, &[&visibility.into_vec()]),
             hash::tagged(crate::labels::HEAD_EPOCH, &[&self.epoch]),
             hash::tagged(crate::labels::HEAD_EXPIRY, &[&self.expiry]),
             hash::tagged(crate::labels::HEAD_GRANTS, &[&self.grants]),
@@ -526,6 +542,7 @@ impl HeadCiphertexts {
         &self,
         scope: DropScope,
         version: Version,
+        attribution: AttributionMode,
         generation: u64,
         previous: Option<Digest>,
         change: HeadChange,
@@ -534,6 +551,8 @@ impl HeadCiphertexts {
         key_epoch: u32,
         effective_expiry: crate::time::Timestamp,
         absolute_max_expiry: crate::time::Timestamp,
+        transition: Option<TransitionRef>,
+        authority_commitment: Digest,
         authorizer: GrantId,
         signer: &SigningKey,
     ) -> HeadManifest {
@@ -550,6 +569,7 @@ impl HeadCiphertexts {
         HeadManifest {
             version,
             scope,
+            attribution,
             generation,
             previous,
             transition_nonce,
@@ -562,6 +582,8 @@ impl HeadCiphertexts {
             expiry,
             grants,
             witness,
+            transition,
+            authority_commitment,
             witness_anchor,
             key_epoch,
             effective_expiry,
@@ -576,7 +598,7 @@ impl HeadCiphertexts {
 
 impl Encode for HeadCiphertexts {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(10);
+        let mut map = writer.map(11);
         let mut heads = map.key(1).array(self.selected_heads.len());
         for head in &self.selected_heads {
             head.encode(heads.item());
@@ -595,6 +617,10 @@ impl Encode for HeadCiphertexts {
             bindings.item().bytes(binding);
         }
         bindings.finish();
+        match self.visibility_tip {
+            None => map.key(11).null(),
+            Some(tip) => tip.encode(map.key(11)),
+        }
         map.finish();
     }
 }
@@ -624,6 +650,7 @@ impl Decode for HeadCiphertexts {
             .key(10)?
             .array(8)?
             .collect(|reader| Ok(reader.bytes_max(aead::OVERHEAD)?.to_vec()))?;
+        let visibility_tip = map.key(11)?.option(Digest::decode)?;
         map.end()?;
         if [
             &generation,
@@ -653,6 +680,7 @@ impl Decode for HeadCiphertexts {
         }
         Ok(Self {
             selected_heads,
+            visibility_tip,
             generation,
             immutable,
             selection,
@@ -716,6 +744,7 @@ pub fn object_key(
         ObjectKind::Visibility => crate::labels::VISIBILITY_KEY,
         ObjectKind::CatalogSlot => crate::labels::CATALOG_SLOT_KEY,
         ObjectKind::GrantEnvelope => crate::labels::GRANT_HPKE_INFO,
+        ObjectKind::HeadTransition => crate::labels::HEAD_TRANSITION,
     };
     crate::crypto::kdf::derive::<32>(
         epoch_key,
@@ -885,6 +914,9 @@ fn head_plaintexts(head: &HeadState) -> [Vec<u8>; 7] {
     };
     let expiry = head.expiry.to_canonical();
     let grants = {
+        // This encrypted list is a private cache for direct Head opening. The
+        // fetched Drop path replaces it from the clear canonical ACL committed
+        // by HeadManifest::authority_commitment; it is never an authority source.
         let mut writer = Writer::with_capacity(256);
         let mut list = writer.array(head.grants.len());
         for grant in &head.grants {
@@ -926,6 +958,7 @@ pub fn seal_head(
     generation.uint(head.generation);
     let mut cells = HeadCiphertexts {
         selected_heads: head.heads.clone(),
+        visibility_tip: head.visibility_tip,
         generation: seal_head_cell(
             locator_key,
             locator,
@@ -946,6 +979,7 @@ pub fn seal_head(
     let manifest = cells.sign_manifest(
         scope,
         head.version,
+        head.attribution,
         head.generation,
         None,
         HeadChange::Genesis,
@@ -954,6 +988,8 @@ pub fn seal_head(
         head.key_epoch,
         head.expiry,
         head.absolute_max_expiry,
+        head.transition,
+        head.authority_commitment(),
         authorizer,
         signer,
     );
@@ -979,6 +1015,10 @@ fn unchanged_except(before: &HeadState, after: &HeadState, change: HeadChange) -
         && (matches!(change, HeadChange::Selection | HeadChange::EpochCutover)
             || before.heads == after.heads)
         && (change == HeadChange::Visibility || before.visibility_tip == after.visibility_tip)
+        && (matches!(
+            change,
+            HeadChange::Selection | HeadChange::Visibility | HeadChange::EpochCutover
+        ) || before.transition == after.transition)
         && (change == HeadChange::EpochCutover
             || (before.key_epoch == after.key_epoch && before.cutover == after.cutover))
         && (change == HeadChange::Expiry || before.expiry == after.expiry)
@@ -1071,6 +1111,7 @@ pub fn reseal_head(
             )?;
         }
         HeadChange::Visibility => {
+            cells.visibility_tip = next.visibility_tip;
             cells.visibility = seal_head_cell(
                 locator_key,
                 locator,
@@ -1133,6 +1174,7 @@ pub fn reseal_head(
     let manifest = cells.sign_manifest(
         previous_manifest.scope,
         next.version,
+        next.attribution,
         next.generation,
         Some(previous_manifest.commitment()),
         change,
@@ -1141,6 +1183,8 @@ pub fn reseal_head(
         next.key_epoch,
         next.expiry,
         next.absolute_max_expiry,
+        next.transition,
+        next.authority_commitment(),
         authorizer,
         signer,
     );
@@ -1249,6 +1293,7 @@ pub fn open_head(
         generation,
         heads,
         visibility_tip,
+        transition: manifest.transition,
         key_epoch,
         cutover,
         attribution,
@@ -1264,11 +1309,14 @@ pub fn open_head(
         || head.key_epoch != sealed.header.key_epoch
         || head.heads != cells.selected_heads
         || manifest.version != head.version
+        || manifest.attribution != head.attribution
         || manifest.generation != head.generation
         || manifest.key_epoch != head.key_epoch
         || manifest.effective_expiry != head.expiry
         || manifest.absolute_max_expiry != head.absolute_max_expiry
         || manifest.witness_anchor != head.witness_anchor
+        || manifest.transition != head.transition
+        || cells.visibility_tip != head.visibility_tip
         || head.cutover.as_ref().is_some_and(|cutover| {
             cutover.parent_generation >= head.generation
                 || (cutover.parent_generation.saturating_add(1) == head.generation
@@ -1279,9 +1327,6 @@ pub fn open_head(
                 || head.witnesses.iter().any(|receipt| {
                     receipt.manifest_generation.saturating_add(1) != manifest.generation
                 })))
-        || head
-            .grant(manifest.authorizer)
-            .is_none_or(|grant| grant.api_public_key != manifest.authorizer_key)
     {
         return Err(
             codec::CodecError::Invalid("Head clear metadata does not match its cells").into(),
@@ -1290,6 +1335,133 @@ pub fn open_head(
     head.validate()
         .map_err(|_| codec::CodecError::Invalid("invalid Head state"))?;
     Ok(head)
+}
+
+/// Encodes a public immutable Head-transition certificate.
+///
+/// The certificate contains no content key or plaintext. Keeping its opaque DAG
+/// relation public lets the content-blind store enforce it. Authenticity comes
+/// from the exact child-create request and the signed Head-manifest commitment.
+pub fn seal_transition(
+    header: ObjectHeader,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    transition: &HeadTransition,
+) -> Result<SealedObject, ObjectError> {
+    transition
+        .validate()
+        .map_err(|_| codec::CodecError::Invalid("invalid Head-transition certificate"))?;
+    if header.kind != ObjectKind::HeadTransition
+        || header.version != transition.version
+        || header.key_epoch != transition.key_epoch
+        || header.head_manifest.is_some()
+        || header.child_context.is_none_or(|context| {
+            context.scope != transition.scope
+                || context.head_manifest != transition.predecessor_manifest
+                || context.head_generation != transition.predecessor_generation
+                || context.grant_id != transition.grant_id
+                || context.grant_commitment != transition.grant_commitment
+        })
+        || locator_key.transition(transition.commitment()) != locator
+    {
+        return Err(codec::CodecError::Invalid("Head-transition context mismatch").into());
+    }
+    Ok(SealedObject {
+        header,
+        ciphertext: transition.to_canonical(),
+    })
+}
+
+/// Opens and content-address verifies an immutable Head-transition certificate.
+pub fn open_transition(
+    sealed: &SealedObject,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    expected: TransitionRef,
+    expected_scope: DropScope,
+) -> Result<HeadTransition, ObjectError> {
+    if sealed.header.kind != ObjectKind::HeadTransition {
+        return Err(ObjectError::WrongKind {
+            expected: ObjectKind::HeadTransition,
+            found: sealed.header.kind,
+        });
+    }
+    let transition = HeadTransition::from_canonical(&sealed.ciphertext)?;
+    if transition.scope != expected_scope
+        || transition.commitment() != expected.commitment
+        || locator != expected.locator
+        || locator_key.transition(transition.commitment()) != locator
+        || sealed.header.version != transition.version
+        || sealed.header.key_epoch != transition.key_epoch
+        || sealed.header.child_context.is_none_or(|context| {
+            context.scope != transition.scope
+                || context.head_manifest != transition.predecessor_manifest
+                || context.head_generation != transition.predecessor_generation
+                || context.grant_id != transition.grant_id
+                || context.grant_commitment != transition.grant_commitment
+        })
+    {
+        return Err(codec::CodecError::Invalid("Head-transition commitment mismatch").into());
+    }
+    Ok(transition)
+}
+
+/// Encodes a complete countersigned Grant as public immutable evidence.
+///
+/// The wrapped capabilities remain HPKE ciphertext; publishing the envelope
+/// exposes only the policy and signatures the content-blind service must
+/// validate before it changes a Drop's authority set.
+pub fn seal_grant_envelope(
+    header: ObjectHeader,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    grant: &Grant,
+) -> Result<SealedObject, ObjectError> {
+    let TargetScope::Drop(scope) = grant.offer.target;
+    if header.kind != ObjectKind::GrantEnvelope
+        || header.version != grant.offer.version
+        || header.key_epoch != grant.offer.content_key_epoch
+        || header.head_manifest.is_some()
+        || header
+            .child_context
+            .is_none_or(|context| context.scope != scope)
+        || locator_key.grant(grant.hash()) != locator
+    {
+        return Err(codec::CodecError::Invalid("Grant-envelope context mismatch").into());
+    }
+    Ok(SealedObject {
+        header,
+        ciphertext: grant.to_canonical(),
+    })
+}
+
+/// Opens and content-address verifies complete immutable Grant evidence.
+pub fn open_grant_envelope(
+    sealed: &SealedObject,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    expected_scope: DropScope,
+) -> Result<Grant, ObjectError> {
+    if sealed.header.kind != ObjectKind::GrantEnvelope {
+        return Err(ObjectError::WrongKind {
+            expected: ObjectKind::GrantEnvelope,
+            found: sealed.header.kind,
+        });
+    }
+    let grant = Grant::from_canonical(&sealed.ciphertext)?;
+    if grant.offer.target != TargetScope::Drop(expected_scope)
+        || sealed.header.version != grant.offer.version
+        || sealed.header.key_epoch != grant.offer.content_key_epoch
+        || sealed.header.head_manifest.is_some()
+        || sealed
+            .header
+            .child_context
+            .is_none_or(|context| context.scope != expected_scope)
+        || locator_key.grant(grant.hash()) != locator
+    {
+        return Err(codec::CodecError::Invalid("Grant-envelope commitment mismatch").into());
+    }
+    Ok(grant)
 }
 
 /// Seals `value` at `locator` under the content epoch key.
@@ -1307,10 +1479,14 @@ pub fn seal<T: Encode>(
     floor: usize,
     value: &T,
 ) -> Result<SealedObject, ObjectError> {
-    if header.kind == ObjectKind::Head {
-        return Err(
-            codec::CodecError::Invalid("Head objects require independently sealed cells").into(),
-        );
+    if matches!(
+        header.kind,
+        ObjectKind::Head | ObjectKind::HeadTransition | ObjectKind::GrantEnvelope
+    ) {
+        return Err(codec::CodecError::Invalid(
+            "Head, Head-transition, and Grant-envelope objects require dedicated sealing",
+        )
+        .into());
     }
     let plaintext = value.to_canonical();
     let framed = compress::compress(&plaintext);
@@ -1337,10 +1513,14 @@ pub fn open<T: Decode>(
             found: sealed.header.kind,
         });
     }
-    if expected == ObjectKind::Head {
-        return Err(
-            codec::CodecError::Invalid("Head objects require independently opened cells").into(),
-        );
+    if matches!(
+        expected,
+        ObjectKind::Head | ObjectKind::HeadTransition | ObjectKind::GrantEnvelope
+    ) {
+        return Err(codec::CodecError::Invalid(
+            "Head, Head-transition, and Grant-envelope objects require dedicated opening",
+        )
+        .into());
     }
     let key = object_key(epoch_key, &sealed.header, locator);
     let aad = sealed.header.associated_data(locator);
@@ -1918,6 +2098,7 @@ mod tests {
         rebound.header.head_manifest = Some(cells.sign_manifest(
             manifest.scope,
             manifest.version,
+            manifest.attribution,
             manifest.generation,
             manifest.previous,
             manifest.change,
@@ -1926,6 +2107,8 @@ mod tests {
             manifest.key_epoch,
             manifest.effective_expiry,
             manifest.absolute_max_expiry,
+            manifest.transition,
+            manifest.authority_commitment,
             manifest.authorizer,
             &head_signer(),
         ));

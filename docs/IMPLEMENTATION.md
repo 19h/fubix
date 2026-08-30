@@ -1,88 +1,53 @@
-# Protocol v5 implementation map
+# Protocol v6 implementation map
 
-This document describes the source currently in this workspace. The earlier
-architecture and audits are historical input; the disposition of every v4
+This document describes the source currently in this workspace. Earlier
+architectures and audits are historical input. The disposition of every v5
 finding is recorded in
-[`FUBIX-v5-SECURITY-DISPOSITION.md`](FUBIX-v5-SECURITY-DISPOSITION.md).
+[`FUBIX-v6-SECURITY-DISPOSITION.md`](FUBIX-v6-SECURITY-DISPOSITION.md).
 
 ## Load-bearing invariants
 
 | Invariant | Enforcement | Regression evidence |
 |---|---|---|
-| Every encryption uses a fresh nonce | Versioned AEAD envelope serializes a random XChaCha nonce and key commitment | `every_seal_uses_a_fresh_nonce`, `repeated_mutable_state_seals_never_reuse_a_nonce`, legacy-envelope rejection |
-| Semantic rights cannot be relabelled or spliced | A signed canonical `HeadManifest` binds scope, exact predecessor and all typed cells; every cell has a manifest AEAD binding; the store permits only generation plus the operation's one semantic cell to change | `historical_head_cells_cannot_be_spliced_into_a_new_generation`, `head_manifests_are_scope_change_and_binding_sensitive`, operation/rights regressions |
-| Delegation cannot amplify or survive parent revocation | The clear authority graph binds Grant commitments, parents, rights, windows, and remaining depth; every authorization walks live ancestors | `delegation_cannot_amplify_the_signers_server_enforced_authority`, `revoking_a_parent_disables_its_nested_authority_subtree` |
-| Replacement authority sets are signed | `RequestContext.authority_set_hash`; client reconciles clear authority records with authenticated Grant state | `replacement_authorities_cannot_be_substituted_after_signing`, signed-request round trips |
-| Immutable children do not self-authorize or retain stale ACLs | `ChildContext` binds the exact live Head manifest/generation and Grant; creation linearizes on the Head shard with an empty child ACL; every fetch uses the Head expiry group | `anchored_children_cannot_self_register_or_use_stale_head_authority`, `shortening_head_expiry_atomically_gates_existing_children` |
-| A purge cannot smuggle foreign locators | Every target must be live or tombstoned under the signed anchor; durable batches commit to the sorted complete target set | `purge_removes_only_authorized_targets_across_shards`, `purge_manifests_span_more_than_256_history_objects` |
-| Conflicting edits preserve both originals | The losing immutable revision hash is retained and retried in a union Head transition | `concurrent_editors_branch_and_merge_without_loss` |
-| History cannot be selectively omitted | Every authenticated revision/event link must resolve and every attestation must verify | end-to-end history, visibility, and attestation tests |
-| Rollback checks precede history acceptance | CLI and browser pass the saved `Checkpoint` into `Drop::open_checked` | `a_rollback_is_detected_only_against_a_local_checkpoint` |
-| Read links do not gain future keys | `ContentAccess::Scoped` contains an explicit epoch map | `scoped_capabilities_cannot_read_epochs_they_were_not_given` |
-| Rotation is a bounded authenticated cutover | One full snapshot merges every tip, carries revision/visibility floors and exact predecessor context, and current-state links retain one epoch key | `rotation_cutovers_bind_the_exact_predecessor_and_snapshot`, `current_state_links_work_after_more_than_sixty_four_rotations`, `concurrent_editors_branch_and_merge_without_loss` |
-| Visibility authority is exact | Each event and child context bind scope, epoch, Head manifest/generation, Grant commitment and Persona; opening requires live `HIDE` authority | `a_valid_visibility_signature_is_not_grant_authority`, `rotation_moves_the_content_epoch_forward` |
-| Nonce replay is exact-command idempotency | Typed phase outcome plus shard-local claim binds the full canonical command; purge side effects consume only reloaded durable records | `idempotency_commitments_cover_every_command_and_request_field`, `nonce_reuse_cannot_cross_objects_shards_or_tenants`, `accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete` |
-| Populated legacy state is never reinterpreted | Protocol, domain, endpoint, link, envelope, and table namespaces are v5; a schema marker gates store opening | `populated_unmarked_stores_are_not_reinterpreted_as_v5`, `a_non_v5_schema_marker_is_rejected` |
-| Recovery is complete or explicitly indeterminate | `RecoveryReport` retains failed probes; `into_complete` fails if any remain | recovery scan and failure-classification tests |
-| Repair cannot reopen old locators | Missing-payload metadata is converted to a boundary-preserving tombstone | `repair_buries_metadata_whose_payload_is_missing` |
-| Acknowledged writes are durable | One writer per shard; replies release only after transaction commit | `a_killed_process_loses_nothing_it_reported_durable` |
+| Semantic Head pointers name exact durable children | A semantic CAS consumes one persisted child permit and one persisted `HeadTransition` permit. The certificate binds the exact child bytes, before/after tips, visibility parent, predecessor manifest/generation, authorizing Grant, epoch, and previous certificate. | transition relation unit tests; arbitrary-tip, parentless, incomplete-merge, stale-visibility, broken-chain, and rollback rejection; client protocol tests |
+| Clean clients verify the whole semantic ledger | The signed Head manifest commits to the newest content-addressed transition. Opening walks to genesis, verifies every certificate and exact sealed child, and rejects gaps or mismatches. | clean reopen, rollback, transition-chain, and exact-child tests |
+| Every reachable tip set remains escapable | `MAX_PARENTS == MAX_HEADS == 32`; merge and rotation require every current tip as a parent. | exact 32-tip merge and rotation tests |
+| Long-lived history is resource-bounded before client traversal | The store monotonically reserves at most 2,048 Revision/Visibility objects per Drop, including abandoned authorized writes. Client traversal uses the same bound. | object 2,049 rejection and finite adversarial model |
+| Post-cutover scoped reads cannot be bricked by old targets | A current-epoch visibility event targeting authenticated pre-cutover history remains valid, but has no effect on a scoped view whose retained revision set excludes that target. Full-root history still validates it. | `post_cutover_visibility_of_old_history_keeps_scoped_links_usable` |
+| Delegation requires consent and reconstructible evidence | A Grant binds version, Drop target, wrapped capability scope, attribution mode, current epoch, parent, grantor Persona, recipient acceptance, validity, rights, and depth. Its complete countersigned body is a content-addressed `GrantEnvelope` child persisted before Head delegation. | Grant mismatch/validity/attribution tests and end-to-end editor grant test |
+| There is one authoritative ACL view | Every Head manifest commits to the exact canonical service ACL. Every non-root entry names a verified persisted Grant envelope. Fetch rebuilds private Grant cache state from that ACL; encrypted cache divergence confers no authority. | authority commitment, envelope, ghost-authority, and divergent-cache tests/models |
+| Rights describe implemented operations | `TRANSFER` was removed. Delegation, revocation, rotation, merge, expiry, visibility, purge, and delete retain distinct signed operations and rights. | rights canonicalization and operation-label tests |
+| Immutable children never self-authorize | `ChildContext` and a two-phase durable permit bind the live anchor, manifest, generation, exact ciphertext, authorizer, right, expiry, and command. A reverse locator index finds and atomically consumes the one exact permit. | stale-anchor, invented-ACL, replay, and concurrent store invariants |
+| Idempotency cannot cross commands or tenants | Typed phase namespace plus full canonical command commitment gates replay; execution reloads durable records rather than trusting callers. | changed-field, cross-shard/tenant, purge replay, and killed-process tests |
+| Expiry and deletion remain fail-closed | Absolute lifetime never slides; child reads share the live anchor boundary; purge requires complete bounded signed target manifests. | lifetime, tombstone, anchored-child, purge, and durability suites |
+| Local key wrapping cannot select hostile costs or expose partial files | Wrapped keyfiles carry a closed KDF profile name. Reads use no-follow regular-file checks. Writes create an owner-only same-directory temporary file, fsync, atomically rename, and fsync the directory. | unknown-profile, symlink, permissions, round-trip, and wrong-passphrase tests |
+| Release quorum sees one immutable byte snapshot | The trusted verifier opens the distribution directory without following symlinks, snapshots one manifest/assets/signatures/keys into private owned trees, and verifies signatures and assets only there. | six release-policy regressions, including continuous manifest replacement and symlink refusal |
+| Public exposure is not implied by PoW | Create puzzles are locator/body/size/time bound, start at 20 bits, add up to eight size bits, and have fixed-cost verification. Non-loopback listeners are rejected until global storage/egress budgets and one-use admission exist. | admission substitution/transfer/size tests and public-listener config test |
+| Populated legacy state is never reinterpreted | Protocol, domain, endpoint, envelope, link, and store-schema namespaces are v6. | schema and legacy-envelope/capability rejection tests |
 
-## Protocol shape
+## Protocol and deployment truth
 
-- `PROTOCOL_VERSION` is 5 and all active endpoints, link fragments, labels, local
-  state AADs, and capability checks use v5 domains.
-- Pre-v5 ciphertext and capability links are rejected; no silent reinterpretation
-  or in-place migration is attempted.
-- A Head is a signed canonical aggregate over independently padded, compressed,
-  authenticated cells. Every transition replaces the encrypted generation cell
-  and exactly one operation-specific cell; all other ciphertext bytes remain
-  identical. The store verifies both signatures and exact commitments.
-- The current selected revision digests are clear opaque commitments so the store
-  can distinguish a one-tip edit, a conflict-preserving union, and a merge. Their
-  corresponding locators remain derived from the secret locator key, but this
-  shape and change pattern are server-visible metadata.
-- Revisions and visibility events are immutable. Their clear store record contains
-  an anchor, not the Drop's full ACL. This deliberately reveals within-Drop
-  membership to the service.
-- Grant installation supports parent-bound, depth-limited nested Drop delegation.
-  The server independently enforces attenuation and disables a complete subtree
-  when an ancestor is revoked. Unsupported Shelf snapshot/steward target variants
-  were removed.
-- Purge/delete uses signed operation IDs, target-set commitments, bounded durable
-  chunks, final completion verification, and expiry of abandoned progress.
+- `PROTOCOL_VERSION` is 6. Pre-v6 links, objects, requests, local state, and
+  populated stores are rejected; no automatic migration exists.
+- The service sees the clear control anchor, selected opaque revision digests,
+  visibility tip, authority topology, coarse times, and padded sizes. It does not
+  receive plaintext or secret locator/content keys.
+- Direct HTTP(S) reveals source and timing. This repository supplies no Tor,
+  onion, OHTTP, independent witness, independent builder, or separated-operator
+  deployment.
+- Browser code trusts its origin on every load. Native release verification is
+  meaningful only with an independently distributed trust policy and distinct
+  offline key custody.
+- The executable v6 model is output-compared. The pinned local TLC run exhausted
+  176,998,901 generated / 698,648 distinct states at depth 10 without a safety
+  violation. The ProVerif model is present but was not executable in this
+  workspace because the tool is not installed.
 
-## Client and deployment truth
+## Operational requirements outside unit tests
 
-- Browser local storage contains only the sealed Shelf; the legacy v2 plaintext
-  Recovery Key entry is deleted if found.
-- The CLI wraps a Recovery Key by default and labels plaintext storage unsafe.
-- Native builds report `NativeUnverified` until an offline manifest signature and
-  every asset have been checked. Deterministic staging, signature/downgrade
-  verification, and independent-runner comparison are implemented.
-- Witness inclusion, consistency, exact-manifest anchoring, multi-pin quorum,
-  cross-signed rotation, and gossip comparison are implemented. No independent
-  witness operator or out-of-band pin distribution ships here.
-- Direct HTTP(S) reveals source and timing. SOCKS support is transport plumbing,
-  not evidence that an onion/OHTTP deployment exists.
-- Fixed-verification-cost BLAKE3 proof of work is the only implemented admission
-  mode. Attacker-selected network Argon2 costs and blind/prepaid token stubs do
-  not exist. `cargo run -p fubix-proto --example admission-benchmark --release`
-  measures the actual CPU solve and one-hash verification paths; browser, phone,
-  GPU, and server-fleet results must be gathered on those real targets.
-- `deny.toml` enforces advisory, license, registry, wildcard, and forbidden
-  OpenSSL policy. The SHA-pinned CI workflow emits per-artifact CycloneDX JSON
-  and uses short-lived GitHub/Sigstore identity to attest native client, server,
-  and browser-engine artifacts on push builds. A local run cannot stand in for
-  that hosted identity.
-- The executable v5 model is output-compared in CI; the checksum-pinned bounded
-  TLC configuration has a committed local result. The ProVerif input is present
-  but has not been executed in this workspace.
-
-## Operational requirements not discharged by unit tests
-
-Before a public or sensitive deployment, independently verify artifact
-provenance, dependencies, TLS termination, provider flow logs, reverse-proxy
-logs, crash telemetry, backups, retention, filesystem metadata, admission cost,
-abuse response, and witness/operator separation. The server configuration does
-not contain posture booleans that could turn those external facts into unchecked
-product claims.
+Do not publicly expose the loopback service through a reverse proxy. A public
+profile remains blocked until persistent global storage and egress budgets,
+anonymous one-use or prepaid admission, and representative phone/browser/GPU/
+server measurements exist. Sensitive deployment also requires independent
+audit, artifact provenance, TLS/logging/backup/retention review, independent
+witnesses and pins, and independently published formal-tool runs.

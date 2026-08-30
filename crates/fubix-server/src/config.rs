@@ -1,8 +1,9 @@
 //! Server configuration.
 //!
 //! Every value that affects a security property carries its rationale here, so
-//! that an operator changing it can see what they are trading away. Defaults are
-//! chosen for a public deployment, not for a benchmark.
+//! that an operator changing it can see what they are trading away. The default
+//! is deliberately loopback-only; this repository does not expose an incomplete
+//! public-deployment profile.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -66,6 +67,11 @@ impl Config {
         if self.admission.proof_of_work_difficulty > fubix_proto::crypto::pow::MAX_DIFFICULTY {
             return Err(ConfigError::Invalid(
                 "admission difficulty exceeds the protocol maximum",
+            ));
+        }
+        if !self.listen.ip().is_loopback() {
+            return Err(ConfigError::Invalid(
+                "public listeners are disabled until global storage/egress budgets and one-use admission are implemented",
             ));
         }
         if !self.storage.durable {
@@ -148,7 +154,9 @@ impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
             require_admission: true,
-            proof_of_work_difficulty: 10,
+            // About one million hashes before size weighting. This remains a
+            // speed bump, not an equitable or sufficient abuse-control system.
+            proof_of_work_difficulty: 20,
             challenge_window_secs: 600,
         }
     }
@@ -180,7 +188,7 @@ impl Default for LimitsConfig {
             // One padding class above the largest object, plus framing.
             max_body_bytes: (5 << 20),
             request_timeout_secs: 30,
-            max_concurrent_requests: 512,
+            max_concurrent_requests: 64,
             failure_latency_floor_ms: 25,
             failure_latency_jitter_ms: 10,
         }
@@ -275,5 +283,23 @@ mod tests {
         let mut config = Config::default();
         config.admission.proof_of_work_difficulty = 200;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn public_listeners_are_blocked_even_with_a_stronger_puzzle() {
+        let config = Config {
+            listen: SocketAddr::from(([0, 0, 0, 0], 8788)),
+            admission: AdmissionConfig {
+                require_admission: true,
+                proof_of_work_difficulty: 32,
+                ..AdmissionConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let error = config.validate().unwrap_err();
+        assert!(
+            matches!(error, ConfigError::Invalid(message) if message.contains("public listeners are disabled"))
+        );
     }
 }

@@ -47,7 +47,7 @@ const STATE: TableDefinition<'static, &str, &[u8]> = TableDefinition::new("state
 const JOURNAL: TableDefinition<'static, &[u8; 16], &[u8]> = TableDefinition::new("journal");
 
 const SHELF_KEY: &str = "shelf";
-const JOURNAL_AAD: &[u8] = b"fubix/local-journal-v5";
+const JOURNAL_AAD: &[u8] = b"fubix/local-journal-v6";
 
 /// How far a multi-object operation has progressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -479,13 +479,13 @@ mod tests {
         assert_eq!(entry.phase, Phase::Intended);
         entry.locators.push(Locator::from_bytes([1; 32]));
         store.advance(&mut entry, Phase::ObjectsWritten).unwrap();
-        entry.capability = Some("v5/abc".into());
+        entry.capability = Some("v6/abc".into());
         store.advance(&mut entry, Phase::HeadWritten).unwrap();
 
         let pending = store.pending().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].phase, Phase::HeadWritten);
-        assert_eq!(pending[0].capability.as_deref(), Some("v5/abc"));
+        assert_eq!(pending[0].capability.as_deref(), Some("v6/abc"));
         assert!(pending[0].phase.left_something_reachable());
         assert!(pending[0].phase.recovery().contains("link is recorded"));
 
@@ -508,14 +508,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory, 1);
         let mut entry = store.begin("create drop", NOW).unwrap();
-        entry.capability = Some("v5/a-very-distinctive-capability".into());
+        entry.capability = Some("v6/a-very-distinctive-capability".into());
         store.advance(&mut entry, Phase::HeadWritten).unwrap();
         drop(store);
 
         let raw = std::fs::read(directory.path().join("state.redb")).unwrap();
         assert!(
             !raw.windows(31)
-                .any(|window| window == b"v5/a-very-distinctive-capabilit"),
+                .any(|window| window == b"v6/a-very-distinctive-capabilit"),
             "a capability link appeared in plaintext on disk"
         );
     }

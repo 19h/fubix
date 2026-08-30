@@ -46,7 +46,7 @@ use crate::suite::Version;
 use crate::time::Timestamp;
 
 /// Largest number of parents one revision may name.
-pub const MAX_PARENTS: usize = 16;
+pub const MAX_PARENTS: usize = super::head::MAX_HEADS;
 /// Largest number of attachments one revision may name.
 pub const MAX_ATTACHMENTS: usize = 64;
 /// Largest revision payload, before compression and padding.

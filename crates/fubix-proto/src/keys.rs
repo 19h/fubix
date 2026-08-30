@@ -4,12 +4,12 @@
 //!
 //! ```text
 //! R                <- 256 random bits, the Recovery Key
-//! PRK              = HKDF-Extract(salt = "drop-root-v5", IKM = R)
-//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v5",    32)
-//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v5", 32)
-//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v5",    32)
-//! K_device_root    = HKDF-Expand(PRK, "device-grants-v5",   32)
-//! K_check          = HKDF-Expand(PRK, "recovery-check-v5",  32)
+//! PRK              = HKDF-Extract(salt = "drop-root-v6", IKM = R)
+//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v6",    32)
+//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v6", 32)
+//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v6",    32)
+//! K_device_root    = HKDF-Expand(PRK, "device-grants-v6",   32)
+//! K_check          = HKDF-Expand(PRK, "recovery-check-v6",  32)
 //! ```
 //!
 //! The eight rules attached to that derivation in §8 are enforced by the *shape*
@@ -41,7 +41,7 @@
 //! single place where "which Drops are mine" is recorded.
 //!
 //! The Persona is the deliberate exception: §12 specifies it as
-//! `HKDF-Expand(K_persona_root, "drop-persona-v5" || D, 32)` so that a recovered
+//! `HKDF-Expand(K_persona_root, "drop-persona-v6" || D, 32)` so that a recovered
 //! Shelf reproduces the same signing identity, and therefore the same Sigil, that
 //! collaborators already recognise.
 
@@ -338,6 +338,16 @@ impl LocatorKey {
     /// The address of one attachment object.
     pub fn attachment(&self, digest: Digest) -> Locator {
         self.locate(b"attachment", digest.as_bytes())
+    }
+
+    /// The address of an immutable Head-transition certificate.
+    pub fn transition(&self, digest: Digest) -> Locator {
+        self.locate(b"head-transition", digest.as_bytes())
+    }
+
+    /// The address of a complete countersigned Grant envelope.
+    pub fn grant(&self, digest: Digest) -> Locator {
+        self.locate(b"grant-envelope", digest.as_bytes())
     }
 }
 

@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! seed = HMAC-SHA-256(server_secret,
-//!            "fubix/pow-challenge-v5" || u64be(time_bucket) || locator || body_hash)
+//!            "fubix/pow-challenge-v6" || u64be(time_bucket) || locator || body_hash)
 //! ```
 //!
 //! Three properties follow, and each closes a specific hole:
@@ -29,7 +29,7 @@
 //!
 //! # What it does not do
 //!
-//! Proof of work taxes an honest phone more than it taxes a botnet. This v5
+//! Proof of work taxes an honest phone more than it taxes a botnet. This v6
 //! implementation deliberately exposes only the admission mechanism it can
 //! verify end to end; anonymous prepaid capacity is not a supported feature.
 
@@ -98,7 +98,22 @@ impl AdmissionPolicy {
     }
 
     /// The challenge for one specific creation, in one time bucket.
-    fn challenge_at(&self, bucket: u64, locator: Locator, body: Digest) -> pow::Challenge {
+    fn challenge_at(
+        &self,
+        bucket: u64,
+        locator: Locator,
+        body: Digest,
+        stored_bytes: usize,
+    ) -> pow::Challenge {
+        let units = stored_bytes.max(1).div_ceil(64 * 1024);
+        let size_bits = usize::BITS
+            .saturating_sub(units.saturating_sub(1).leading_zeros())
+            .min(8) as u8;
+        let difficulty = self
+            .config
+            .proof_of_work_difficulty
+            .saturating_add(size_bits)
+            .min(pow::MAX_DIFFICULTY);
         let seed = kdf::hmac_sha256(
             self.secret.expose_slice(),
             &[
@@ -106,17 +121,28 @@ impl AdmissionPolicy {
                 &bucket.to_be_bytes(),
                 locator.as_bytes(),
                 body.as_bytes(),
+                &u64::try_from(stored_bytes)
+                    .unwrap_or(u64::MAX)
+                    .to_be_bytes(),
             ],
         );
-        pow::Challenge {
-            seed,
-            difficulty: self.config.proof_of_work_difficulty,
-        }
+        pow::Challenge { seed, difficulty }
     }
 
     /// The challenge a client should solve for this creation right now.
     pub fn challenge(&self, locator: Locator, body: Digest, now: Timestamp) -> pow::Challenge {
-        self.challenge_at(self.bucket(now), locator, body)
+        self.challenge_at(self.bucket(now), locator, body, 1)
+    }
+
+    /// Issues an operation-size-weighted challenge for a stored payload.
+    pub fn challenge_for_size(
+        &self,
+        locator: Locator,
+        body: Digest,
+        stored_bytes: usize,
+        now: Timestamp,
+    ) -> pow::Challenge {
+        self.challenge_at(self.bucket(now), locator, body, stored_bytes)
     }
 
     /// Evaluates the admission material a create request carried.
@@ -127,11 +153,28 @@ impl AdmissionPolicy {
         body: Digest,
         now: Timestamp,
     ) -> Verdict {
+        self.evaluate_for_size(admission, locator, body, 1, now)
+    }
+
+    /// Evaluates admission at the calibrated cost for the payload size.
+    pub fn evaluate_for_size(
+        &self,
+        admission: &Admission,
+        locator: Locator,
+        body: Digest,
+        stored_bytes: usize,
+        now: Timestamp,
+    ) -> Verdict {
         if !self.config.require_admission {
             return Verdict::Admitted;
         }
         match admission {
-            Admission::None => Verdict::Challenge(Box::new(self.challenge(locator, body, now))),
+            Admission::None => Verdict::Challenge(Box::new(self.challenge_for_size(
+                locator,
+                body,
+                stored_bytes,
+                now,
+            ))),
             Admission::ProofOfWork {
                 challenge,
                 solution,
@@ -141,9 +184,16 @@ impl AdmissionPolicy {
                 let current = self.bucket(now);
                 let issued = [current, current.saturating_sub(1)]
                     .into_iter()
-                    .any(|bucket| self.challenge_at(bucket, locator, body) == *challenge);
+                    .any(|bucket| {
+                        self.challenge_at(bucket, locator, body, stored_bytes) == *challenge
+                    });
                 if !issued {
-                    return Verdict::Challenge(Box::new(self.challenge(locator, body, now)));
+                    return Verdict::Challenge(Box::new(self.challenge_for_size(
+                        locator,
+                        body,
+                        stored_bytes,
+                        now,
+                    )));
                 }
                 if pow::verify(challenge, solution) {
                     Verdict::Admitted
@@ -269,6 +319,39 @@ mod tests {
                 NOW,
             ),
             Verdict::Challenge(_),
+        ));
+    }
+
+    #[test]
+    fn larger_payloads_receive_distinct_more_expensive_challenges() {
+        let policy = policy(4);
+        let locator = Locator::from_bytes([1; 32]);
+        let digest = body("same canonical payload hash");
+        let small = policy.challenge_for_size(locator, digest, 64 * 1024, NOW);
+        let medium = policy.challenge_for_size(locator, digest, 128 * 1024, NOW);
+        let capped = policy.challenge_for_size(locator, digest, usize::MAX, NOW);
+
+        assert_eq!(small.difficulty, 4);
+        assert_eq!(medium.difficulty, 5);
+        assert_eq!(capped.difficulty, 12);
+        assert_ne!(small.seed, medium.seed, "payload size is MAC-bound");
+    }
+
+    #[test]
+    fn a_solution_does_not_transfer_between_payload_sizes() {
+        let policy = policy(4);
+        let locator = Locator::from_bytes([1; 32]);
+        let digest = body("a");
+        let challenge = policy.challenge_for_size(locator, digest, 64 * 1024, NOW);
+        let solution = pow::solve(&challenge, 4096).expect("solvable");
+        let admission = Admission::ProofOfWork {
+            challenge,
+            solution,
+        };
+
+        assert!(matches!(
+            policy.evaluate_for_size(&admission, locator, digest, 128 * 1024, NOW),
+            Verdict::Challenge(_)
         ));
     }
 

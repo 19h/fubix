@@ -41,10 +41,10 @@ jobs:
           cargo test --locked --workspace
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Execute and compare the v5 security model
+      - name: Execute and compare the v6 security model
         run: |
-          ./formal/fubix-v5-executable-model.py > "$RUNNER_TEMP/fubix-v5-model-output.txt"
-          diff -u docs/fubix-v5-executable-model-output.txt "$RUNNER_TEMP/fubix-v5-model-output.txt"
+          ./formal/fubix-v6-executable-model.py > "$RUNNER_TEMP/fubix-v6-model-output.txt"
+          diff -u docs/fubix-v6-executable-model-output.txt "$RUNNER_TEMP/fubix-v6-model-output.txt"
           ./scripts/verify-tla-model.sh
 
       - name: Exercise offline release trust enforcement
@@ -105,7 +105,7 @@ jobs:
       - name: Publish binaries and SBOMs from this run
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fubix-v5-${{ github.sha }}
+          name: fubix-v6-${{ github.sha }}
           path: dist/
           if-no-files-found: error
 
@@ -140,7 +140,7 @@ jobs:
       - name: Upload independent rebuild
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fubix-v5-rebuild-${{ matrix.builder }}
+          name: fubix-v6-rebuild-${{ matrix.builder }}
           path: dist/
           if-no-files-found: error
 
@@ -154,13 +154,13 @@ jobs:
       - name: Download rebuild one
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: fubix-v5-rebuild-one
+          name: fubix-v6-rebuild-one
           path: rebuilds/one
 
       - name: Download rebuild two
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: fubix-v5-rebuild-two
+          name: fubix-v6-rebuild-two
           path: rebuilds/two
 
       - name: Require byte-identical complete release trees

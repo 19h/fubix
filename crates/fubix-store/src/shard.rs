@@ -100,9 +100,15 @@ enum Job {
     ),
     CreateAuthorizedChild(
         Box<CreateCommand>,
-        ChildPermit,
+        Box<ChildPermit>,
         oneshot::Sender<Result<Outcome>>,
     ),
+    ConfirmChild {
+        anchor: fubix_proto::ids::Locator,
+        child: fubix_proto::ids::Locator,
+        body: fubix_proto::crypto::Digest,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     Cas(Box<CasCommand>, oneshot::Sender<Result<Outcome>>),
     AuthorizePurge(Box<PurgeCommand>, oneshot::Sender<Result<AuthorizedPurge>>),
     PurgeTargets {
@@ -141,7 +147,7 @@ enum Pending {
     Outcome(oneshot::Sender<Result<Outcome>>, Outcome),
     Permit(
         oneshot::Sender<Result<Option<ChildPermit>>>,
-        Option<ChildPermit>,
+        Option<Box<ChildPermit>>,
     ),
     AuthorizedPurge(oneshot::Sender<Result<AuthorizedPurge>>, AuthorizedPurge),
     Collect(oneshot::Sender<Result<CollectReport>>, CollectReport),
@@ -158,7 +164,7 @@ impl Pending {
     fn release(self) {
         match self {
             Self::Outcome(reply, outcome) => drop(reply.send(Ok(outcome))),
-            Self::Permit(reply, permit) => drop(reply.send(Ok(permit))),
+            Self::Permit(reply, permit) => drop(reply.send(Ok(permit.map(|permit| *permit)))),
             Self::AuthorizedPurge(reply, authorization) => {
                 drop(reply.send(Ok(authorization)));
             }
@@ -271,8 +277,23 @@ impl Shard {
         command: CreateCommand,
         permit: ChildPermit,
     ) -> Result<Outcome> {
-        self.submit(|reply| Job::CreateAuthorizedChild(Box::new(command), permit, reply))
+        self.submit(|reply| Job::CreateAuthorizedChild(Box::new(command), Box::new(permit), reply))
             .await
+    }
+
+    pub(crate) async fn confirm_child(
+        &self,
+        anchor: fubix_proto::ids::Locator,
+        child: fubix_proto::ids::Locator,
+        body: fubix_proto::crypto::Digest,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::ConfirmChild {
+            anchor,
+            child,
+            body,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn compare_and_swap(&self, command: CasCommand) -> Result<Outcome> {
@@ -419,6 +440,7 @@ fn apply_batch(
                 ),
                 Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
                 Job::PurgeTargets { reply, .. }
+                | Job::ConfirmChild { reply, .. }
                 | Job::FinalizeDelete { reply, .. }
                 | Job::CompletePurgeBatch { reply, .. }
                 | Job::FinishPurge { reply, .. } => Pending::Bool(reply, false),
@@ -434,15 +456,21 @@ fn apply_batch(
                 counters.record(&outcome);
                 Pending::Outcome(reply, outcome)
             }),
-            Job::AuthorizeChild(command, reply) => {
-                engine::authorize_child(&txn, &command).map(|permit| Pending::Permit(reply, permit))
-            }
+            Job::AuthorizeChild(command, reply) => engine::authorize_child(&txn, &command)
+                .map(|permit| Pending::Permit(reply, permit.map(Box::new))),
             Job::CreateAuthorizedChild(command, permit, reply) => {
-                engine::create_authorized_child(&txn, &command, permit).map(|outcome| {
+                engine::create_authorized_child(&txn, &command, &permit).map(|outcome| {
                     counters.record(&outcome);
                     Pending::Outcome(reply, outcome)
                 })
             }
+            Job::ConfirmChild {
+                anchor,
+                child,
+                body,
+                reply,
+            } => engine::confirm_child(&txn, anchor, child, body)
+                .map(|confirmed| Pending::Bool(reply, confirmed)),
             Job::Cas(command, reply) => engine::compare_and_swap(&txn, &command).map(|outcome| {
                 counters.record(&outcome);
                 Pending::Outcome(reply, outcome)

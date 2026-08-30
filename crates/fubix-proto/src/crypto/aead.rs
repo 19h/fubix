@@ -3,7 +3,7 @@
 //! # Construction
 //!
 //! ```text
-//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v5" || aad, 64)
+//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v6" || aad, 64)
 //! k_enc, k_com   = okm[0..32], okm[32..64]
 //! nonce          = random(24)
 //! sealed         = version(3) || k_com || nonce
@@ -50,7 +50,7 @@ pub const TAG_LEN: usize = 16;
 /// Total ciphertext expansion over the plaintext length.
 pub const OVERHEAD: usize = VERSION_LEN + COMMITMENT_LEN + NONCE_LEN + TAG_LEN;
 
-const DERIVATION_LABEL: &[u8] = b"fubix/aead-v5";
+const DERIVATION_LABEL: &[u8] = b"fubix/aead-v6";
 
 /// Authenticated decryption failed.
 ///

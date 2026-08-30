@@ -42,6 +42,7 @@ use crate::witness::{
 use super::HeadChange;
 use super::grant::{GrantRecord, MAX_GRANTS};
 use super::revision::AttributionMode;
+use super::transition::TransitionRef;
 
 /// Largest number of concurrent heads the DAG may present before a merge is
 /// required.
@@ -50,7 +51,7 @@ pub const MAX_HEADS: usize = 32;
 /// Maximum number of independent witness receipts carried by one Head.
 pub const MAX_WITNESSES: usize = 8;
 
-/// Last content epoch accepted by the v5 format. Rotation cutovers compact a
+/// Last content epoch accepted by the v6 format. Rotation cutovers compact a
 /// current-state share to one key, so this is a malformed-state bound rather
 /// than a capability-size limit.
 pub const MAX_CONTENT_EPOCH: u32 = 65_535;
@@ -115,7 +116,7 @@ impl Decode for VisibilityMark {
 pub struct EpochCutover {
     /// Newly selected full snapshot, encrypted under `new_epoch`.
     pub snapshot: Digest,
-    /// Revision at which scoped traversal must stop; equal to `snapshot` in v5.
+    /// Revision at which scoped traversal must stop; equal to `snapshot` in v6.
     pub history_floor: Digest,
     /// Exact tips merged by the full snapshot.
     pub previous_heads: Vec<Digest>,
@@ -227,6 +228,8 @@ pub struct HeadManifest {
     pub version: Version,
     /// Opaque Drop scope; prevents cross-Drop transplant even under key reuse.
     pub scope: DropScope,
+    /// Clear immutable attribution policy, needed to validate Grant evidence.
+    pub attribution: AttributionMode,
     /// Aggregate generation.
     pub generation: u64,
     /// Digest of the complete predecessor manifest, absent only at genesis.
@@ -251,6 +254,10 @@ pub struct HeadManifest {
     pub grants: Digest,
     /// Commitment to the optional witness receipt.
     pub witness: Digest,
+    /// Tip of the immutable semantic-transition certificate chain.
+    pub transition: Option<TransitionRef>,
+    /// Canonical commitment shared by the signed manifest and server ACL.
+    pub authority_commitment: Digest,
     /// Manifest most recently submitted to every receipt in the witness cell.
     ///
     /// This is carried forward unchanged by ordinary transitions. A witness
@@ -274,7 +281,7 @@ pub struct HeadManifest {
 
 impl HeadManifest {
     fn encode_unsigned(&self, writer: &mut Writer) {
-        let mut map = writer.map(19);
+        let mut map = writer.map(22);
         self.version.encode(map.key(1));
         self.scope.encode(map.key(2));
         map.key(3).uint(self.generation);
@@ -305,6 +312,12 @@ impl HeadManifest {
             self.authorizer_key.encode(authorizer.key(2));
             authorizer.finish();
         }
+        match self.transition {
+            None => map.key(20).null(),
+            Some(reference) => reference.encode(map.key(20)),
+        }
+        map.key(21).uint(u64::from(self.attribution.code()));
+        self.authority_commitment.encode(map.key(22));
         map.finish();
     }
 
@@ -325,6 +338,7 @@ impl HeadManifest {
     /// Verifies the manifest's self-contained authorization signature.
     pub fn verify(&self) -> bool {
         self.generation > 0
+            && self.authority_commitment != Digest::default()
             && self.effective_expiry <= self.absolute_max_expiry
             && ((self.change == HeadChange::Genesis
                 && self.previous.is_none()
@@ -394,11 +408,16 @@ impl Decode for HeadManifest {
             auth.end()?;
             (id, key)
         };
+        let transition = fields.key(20)?.option(TransitionRef::decode)?;
+        let attribution = AttributionMode::from_code(fields.key(21)?.u16()?)
+            .ok_or(codec::CodecError::Invalid("unknown Head attribution mode"))?;
+        let authority_commitment = Digest::decode(fields.key(22)?)?;
         fields.end()?;
         unsigned.finish()?;
         let manifest = Self {
             version,
             scope,
+            attribution,
             generation,
             previous,
             transition_nonce,
@@ -411,6 +430,8 @@ impl Decode for HeadManifest {
             expiry,
             grants,
             witness,
+            transition,
+            authority_commitment,
             witness_anchor,
             key_epoch,
             effective_expiry,
@@ -571,6 +592,8 @@ pub struct HeadState {
     pub heads: Vec<Digest>,
     /// Hash of the latest visibility event, or `None` if none has been appended.
     pub visibility_tip: Option<Digest>,
+    /// Tip of the immutable semantic-transition certificate chain.
+    pub transition: Option<TransitionRef>,
     /// The current content epoch. Rotation increments it.
     pub key_epoch: u32,
     /// Latest authenticated full-state bridge, absent only before first rotation.
@@ -607,6 +630,7 @@ impl HeadState {
             generation: 1,
             heads: Vec::new(),
             visibility_tip: None,
+            transition: None,
             key_epoch: 0,
             cutover: None,
             attribution,
@@ -634,6 +658,16 @@ impl HeadState {
         }
         list.finish();
         hash::tagged(labels::GRANT_HASH, &[&writer.into_vec()])
+    }
+
+    /// One canonical digest for both this state and the service ACL.
+    pub fn authority_commitment(&self) -> Digest {
+        let authorities: Vec<_> = self
+            .grants
+            .iter()
+            .map(GrantRecord::server_authority)
+            .collect();
+        crate::wire::canonical_authority_set_hash(&authorities)
     }
 
     /// A complete commitment for a trusted local rollback checkpoint.
@@ -820,7 +854,7 @@ pub enum HeadError {
     /// The embedded witness receipt is not bound to this exact Head.
     #[error("witness receipt does not prove inclusion of this Head")]
     InvalidWitness,
-    /// The content epoch exceeds the explicit v5 state bound.
+    /// The content epoch exceeds the explicit v6 state bound.
     #[error("content epoch exceeds the protocol limit")]
     EpochLimit,
     /// Rotation state does not form an authenticated full-snapshot cutover.
@@ -830,7 +864,7 @@ pub enum HeadError {
 
 impl Encode for HeadState {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(12);
+        let mut map = writer.map(13);
         self.version.encode(map.key(1));
         map.key(2).uint(self.generation);
         {
@@ -875,6 +909,10 @@ impl Encode for HeadState {
             None => map.key(12).null(),
             Some(cutover) => cutover.encode(map.key(12)),
         }
+        match self.transition {
+            None => map.key(13).null(),
+            Some(reference) => reference.encode(map.key(13)),
+        }
         map.finish();
     }
 }
@@ -907,6 +945,7 @@ impl Decode for HeadState {
             .collect(WitnessCheckpoint::decode)?;
         let witness_anchor = map.key(11)?.option(Digest::decode)?;
         let cutover = map.key(12)?.option(EpochCutover::decode)?;
+        let transition = map.key(13)?.option(TransitionRef::decode)?;
         map.end()?;
 
         let head = Self {
@@ -914,6 +953,7 @@ impl Decode for HeadState {
             generation,
             heads,
             visibility_tip,
+            transition,
             key_epoch,
             cutover,
             attribution,

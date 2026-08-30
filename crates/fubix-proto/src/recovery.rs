@@ -274,7 +274,7 @@ fn share_envelope_checksum(share: &Share) -> [u8; 16] {
     let digest = hash::tagged(
         labels::RECOVERY_CHECK,
         &[
-            b"shamir-share-envelope-v5",
+            b"shamir-share-envelope-v6",
             &[
                 SHARE_ENCODING_VERSION,
                 share.threshold,
@@ -397,7 +397,7 @@ pub fn combine(shares: &[Share]) -> Result<RecoveryKey, RecoveryError> {
 }
 
 fn share_commitment(key: &RecoveryKey) -> [u8; 32] {
-    hash::tagged(labels::RECOVERY_CHECK, &[b"shamir-share-v5", key.expose()]).to_bytes()
+    hash::tagged(labels::RECOVERY_CHECK, &[b"shamir-share-v6", key.expose()]).to_bytes()
 }
 
 /// Addition in GF(2^8) is exclusive-or.

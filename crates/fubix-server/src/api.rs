@@ -174,10 +174,11 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
 
     // Admission is evaluated before any storage work, so an unadmitted request
     // costs the server one MAC and one bounded BLAKE3 verification at most (§16.4).
-    match state.admission().evaluate(
+    match state.admission().evaluate_for_size(
         &request.admission,
         request.request.context.locator,
         request.request.context.body_hash,
+        payload.len(),
         now,
     ) {
         Verdict::Admitted => {}
@@ -321,6 +322,7 @@ const fn is_creatable(kind: ObjectKind) -> bool {
             | ObjectKind::CatalogSlot
             | ObjectKind::Attachment
             | ObjectKind::GrantEnvelope
+            | ObjectKind::HeadTransition
     )
 }
 

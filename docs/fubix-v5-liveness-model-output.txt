@@ -1,0 +1,15 @@
+v5 branch-limit model
+HeadState accepts 17 heads: True
+honest edit can parent all 17: False
+honest merge can parent all 17: False
+epoch cutover can parent all 17: False
+
+v5 post-cutover visibility model
+full-root owner may target old-r1: True
+current-epoch scoped client has old-r1: False
+current scoped loader accepts valid event: False
+loader with authenticated prior-history membership accepts: True
+
+v5 traversal-bound model
+clean client opens 4096 revisions: True
+clean client opens 4097 revisions: False

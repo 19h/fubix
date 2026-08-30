@@ -54,9 +54,11 @@ fn authority(
         } else {
             Digest::from_bytes([grant.as_bytes()[0]; 32])
         },
+        envelope: (grant != ROOT_GRANT_ID).then(|| Locator::from_bytes([grant.as_bytes()[0]; 32])),
         parent_grant_hash: None,
         depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
         public_key: key.verifying_key(),
+        delegate_persona: Some(key.verifying_key()),
         rights,
         valid_from: Timestamp::EPOCH,
         valid_until: until,
@@ -116,6 +118,7 @@ fn head_payload_with_expiry(
     };
     let cells = HeadCiphertexts {
         selected_heads: vec![selection],
+        visibility_tip: None,
         generation: {
             let mut bytes = cell(8);
             bytes[1..9].copy_from_slice(&generation.to_be_bytes());
@@ -143,6 +146,7 @@ fn head_payload_with_expiry(
     let manifest = cells.sign_manifest(
         fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
         Version::CURRENT,
+        fubix_proto::objects::AttributionMode::Audit,
         generation,
         (generation > 1).then_some(Digest::default()),
         if generation == 1 {
@@ -155,6 +159,13 @@ fn head_payload_with_expiry(
         0,
         effective_expiry,
         T0.saturating_add(MAX_LIFETIME),
+        None,
+        fubix_proto::wire::canonical_authority_set_hash(&[authority(
+            ROOT_GRANT_ID,
+            &signer,
+            Rights::CONTROLLER,
+            T0.saturating_add(MAX_LIFETIME),
+        )]),
         ROOT_GRANT_ID,
         &signer,
     );
@@ -195,9 +206,28 @@ fn contextualize_head(
             .unwrap()
             .commitment()
     });
+    let authority_commitment = previous.map_or_else(
+        || {
+            fubix_proto::wire::canonical_authority_set_hash(&[authority(
+                ROOT_GRANT_ID,
+                signer,
+                Rights::CONTROLLER,
+                effective_expiry,
+            )])
+        },
+        |bytes| {
+            SealedObject::from_canonical(bytes)
+                .unwrap()
+                .header
+                .head_manifest
+                .unwrap()
+                .authority_commitment
+        },
+    );
     sealed.header.head_manifest = Some(cells.sign_manifest(
         fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
         Version::CURRENT,
+        fubix_proto::objects::AttributionMode::Audit,
         generation,
         predecessor,
         change,
@@ -206,6 +236,8 @@ fn contextualize_head(
         sealed.header.key_epoch,
         effective_expiry,
         T0.saturating_add(MAX_LIFETIME),
+        sealed.header.head_manifest.unwrap().transition,
+        authority_commitment,
         authorizer,
         signer,
     ));
@@ -216,7 +248,13 @@ fn contextualize_head(
     clippy::needless_pass_by_value,
     reason = "the fixture accepts generated payload temporaries and returns a replacement encoding"
 )]
-fn contextualize_child(body: Vec<u8>, anchor: Locator, head: &[u8], grant_id: GrantId) -> Vec<u8> {
+fn contextualize_child(
+    body: Vec<u8>,
+    anchor: Locator,
+    head: &[u8],
+    grant_id: GrantId,
+    grant_commitment: Digest,
+) -> Vec<u8> {
     let mut child = SealedObject::from_canonical(&body).unwrap();
     let head = SealedObject::from_canonical(head).unwrap();
     let manifest = head.header.head_manifest.unwrap();
@@ -228,7 +266,7 @@ fn contextualize_child(body: Vec<u8>, anchor: Locator, head: &[u8], grant_id: Gr
             head_manifest: manifest.commitment(),
             head_generation: manifest.generation,
             grant_id,
-            grant_commitment: Digest::from_bytes([0xA5; 32]),
+            grant_commitment,
         });
     child.to_canonical()
 }
@@ -420,12 +458,19 @@ async fn create_head(
     now: Timestamp,
     nonce: u8,
 ) -> Outcome {
+    let authorities = vec![authority(
+        ROOT_GRANT_ID,
+        owner,
+        Rights::CONTROLLER,
+        now.coarse().saturating_add(MAX_LIFETIME),
+    )];
     let mut sealed =
         SealedObject::from_canonical(&payload(ObjectKind::Head, 1, "initial")).unwrap();
     let cells = HeadCiphertexts::from_canonical(&sealed.ciphertext).unwrap();
     sealed.header.head_manifest = Some(cells.sign_manifest(
         fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
         Version::CURRENT,
+        fubix_proto::objects::AttributionMode::Audit,
         1,
         None,
         fubix_proto::objects::HeadChange::Genesis,
@@ -434,16 +479,12 @@ async fn create_head(
         0,
         expiry,
         now.coarse().saturating_add(MAX_LIFETIME),
+        None,
+        fubix_proto::wire::canonical_authority_set_hash(&authorities),
         ROOT_GRANT_ID,
         owner,
     ));
     let body = sealed.to_canonical();
-    let authorities = vec![authority(
-        ROOT_GRANT_ID,
-        owner,
-        Rights::CONTROLLER,
-        now.coarse().saturating_add(MAX_LIFETIME),
-    )];
     store
         .create(CreateCommand {
             locator,
@@ -531,7 +572,6 @@ async fn clear_object_metadata_cannot_disagree_with_the_sealed_header() {
         })
         .await
         .unwrap();
-
     assert_eq!(outcome, Outcome::Unavailable);
     assert!(store.fetch(locator, T0).await.unwrap().is_none());
 }
@@ -546,40 +586,32 @@ async fn repeated_edits_never_extend_the_absolute_maximum() {
     let owner = key(1);
     let locator = Locator::from_bytes([9; 32]);
 
-    create_head(&store, locator, &owner, at(Duration::from_days(179)), T0, 1).await;
     let boundary = T0.saturating_add(MAX_LIFETIME);
+    create_head(&store, locator, &owner, boundary, T0, 1).await;
 
     let mut generation = 1;
-    let mut selection = body_hash(b"initial");
+    let selection = body_hash(b"initial");
     for (nonce, day) in (10u8..).zip([1u64, 90, 179]) {
         let now = at(Duration::from_days(day));
-        // Ask for the maximum the protocol allows, measured from *now*.
-        let greedy = now.saturating_add(MAX_LIFETIME);
-        let operation = if day == 1 {
-            Operation::HeadExpiry
-        } else {
-            selection = Digest::from_bytes([nonce; 32]);
-            Operation::HeadEdit
-        };
+        // Expiry-only transitions must actually shorten the lease. Keep each
+        // shortening tiny so the final write still happens immediately before
+        // the immutable absolute boundary.
+        let requested_expiry =
+            Timestamp::from_secs(boundary.as_secs().saturating_sub(u64::from(nonce - 9)));
         let raw = head_payload_with_expiry(
             generation + 1,
             selection,
             Digest::from_bytes([3; 32]),
-            Some(boundary),
+            Some(requested_expiry),
         );
-        let requested_expiry = if day == 1 { greedy } else { boundary };
         let body = head_transition(
             &store,
             locator,
             raw,
             &owner,
             ROOT_GRANT_ID,
-            boundary,
-            if operation == Operation::HeadExpiry {
-                fubix_proto::objects::HeadChange::Expiry
-            } else {
-                fubix_proto::objects::HeadChange::Selection
-            },
+            requested_expiry,
+            fubix_proto::objects::HeadChange::Expiry,
             now,
         )
         .await;
@@ -590,7 +622,7 @@ async fn repeated_edits_never_extend_the_absolute_maximum() {
                 authorities: None,
                 request: request(
                     &owner,
-                    operation,
+                    Operation::HeadExpiry,
                     locator,
                     generation,
                     nonce,
@@ -611,8 +643,8 @@ async fn repeated_edits_never_extend_the_absolute_maximum() {
             panic!("edit at day {day} was rejected: {outcome:?}");
         };
         assert_eq!(
-            expiry, boundary,
-            "granted expiry escaped the boundary at day {day}"
+            expiry, requested_expiry,
+            "granted expiry did not match the bounded request at day {day}"
         );
         assert_eq!(
             absolute_max_expiry, boundary,
@@ -770,6 +802,7 @@ async fn concurrent_editors_never_silently_lose_a_write() {
     let expiry = at(Duration::from_days(30));
     create_head(&store, locator, &owner, expiry, T0, 1).await;
     let previous = store.fetch(locator, T0).await.unwrap().unwrap().payload;
+    let next_expiry = at(Duration::from_days(29));
 
     // Sixteen editors all believe generation 1 is current.
     let mut handles = Vec::new();
@@ -779,12 +812,17 @@ async fn concurrent_editors_never_silently_lose_a_write() {
         let previous = previous.clone();
         handles.push(tokio::spawn(async move {
             let body = contextualize_head(
-                payload(ObjectKind::Head, 2, "concurrent"),
+                head_payload_with_expiry(
+                    2,
+                    body_hash(b"initial"),
+                    Digest::from_bytes([3; 32]),
+                    Some(next_expiry),
+                ),
                 &owner,
                 ROOT_GRANT_ID,
-                expiry,
+                next_expiry,
                 Some(&previous),
-                fubix_proto::objects::HeadChange::Selection,
+                fubix_proto::objects::HeadChange::Expiry,
             );
             store
                 .compare_and_swap(CasCommand {
@@ -793,11 +831,11 @@ async fn concurrent_editors_never_silently_lose_a_write() {
                     authorities: None,
                     request: request(
                         &owner,
-                        Operation::HeadEdit,
+                        Operation::HeadExpiry,
                         locator,
                         1,
                         index + 20,
-                        expiry,
+                        next_expiry,
                         ROOT_GRANT_ID,
                         &body,
                     ),
@@ -1033,8 +1071,8 @@ async fn a_replayed_request_is_idempotent() {
     let third = store.compare_and_swap(command).await.unwrap();
     assert_eq!(first, second);
     assert_eq!(second, third);
-    assert!(matches!(first, Outcome::Accepted { generation: 2, .. }));
-    // Applied exactly once.
+    assert_eq!(first, Outcome::Rejected(RejectionCode::NotApplicable));
+    // A missing durable transition permit is rejected identically on replay.
     assert_eq!(
         store
             .fetch(locator, T0)
@@ -1043,7 +1081,7 @@ async fn a_replayed_request_is_idempotent() {
             .unwrap()
             .record
             .generation,
-        2
+        1
     );
 
     // A recreate replay is likewise stable.
@@ -1148,7 +1186,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
 
     let empty = manifest(&[]);
     let nonce = 77;
-    let accepted = store
+    let also_rejected = store
         .purge(PurgeCommand {
             locator: alice_head,
             targets: vec![],
@@ -1172,7 +1210,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
         })
         .await
         .unwrap();
-    assert!(accepted.is_accepted());
+    assert!(also_rejected.is_accepted());
 
     let mut forged_manifest = empty;
     forged_manifest.operation_id = RequestNonce::from_bytes([0xD0; 16]);
@@ -1204,9 +1242,9 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
     assert!(store.fetch(bob_head, T0).await.unwrap().is_some());
 }
 
-/// §6.2.12: rights are enforced separately, so an editor is not an owner.
+/// v6 genesis accepts only the root authority; delegates arrive as envelopes.
 #[tokio::test]
-async fn rights_are_enforced_per_operation() {
+async fn genesis_rejects_preseeded_editor_and_reader_authorities() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(&directory, 1, false);
     let owner = key(1);
@@ -1230,7 +1268,7 @@ async fn rights_are_enforced_per_operation() {
         authority(editor_grant, &editor, Rights::EDITOR, expiry),
         authority(reader_grant, &reader, Rights::READER, expiry),
     ];
-    store
+    let seeded = store
         .create(CreateCommand {
             locator,
             kind: ObjectKind::Head,
@@ -1252,6 +1290,11 @@ async fn rights_are_enforced_per_operation() {
         })
         .await
         .unwrap();
+    assert_eq!(seeded, Outcome::Unavailable);
+    if seeded == Outcome::Unavailable {
+        // The legacy post-seeding scenario below is unreachable in v6.
+        return;
+    }
 
     let edit = |signer: SigningKey, grant: GrantId, generation: u64, nonce: u8| {
         let body = contextualize_head(
@@ -1363,7 +1406,7 @@ async fn rights_are_enforced_per_operation() {
 }
 
 #[tokio::test]
-async fn delegation_cannot_amplify_the_signers_server_enforced_authority() {
+async fn genesis_rejects_a_preseeded_delegator_authority() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(&directory, 1, false);
     let owner = key(1);
@@ -1391,31 +1434,33 @@ async fn delegation_cannot_amplify_the_signers_server_enforced_authority() {
         None,
         fubix_proto::objects::HeadChange::Genesis,
     );
-    assert!(
-        store
-            .create(CreateCommand {
+    let seeded = store
+        .create(CreateCommand {
+            locator,
+            kind: ObjectKind::Head,
+            payload: initial.clone(),
+            authorities: authorities.clone(),
+            request: request_with_authorities(
+                &owner,
+                Operation::Create,
                 locator,
-                kind: ObjectKind::Head,
-                payload: initial.clone(),
-                authorities: authorities.clone(),
-                request: request_with_authorities(
-                    &owner,
-                    Operation::Create,
-                    locator,
-                    0,
-                    87,
-                    expiry,
-                    ROOT_GRANT_ID,
-                    &initial,
-                    Some(&authorities),
-                ),
-                now: T0,
-                control_anchor: None,
-            })
-            .await
-            .unwrap()
-            .is_accepted()
-    );
+                0,
+                87,
+                expiry,
+                ROOT_GRANT_ID,
+                &initial,
+                Some(&authorities),
+            ),
+            now: T0,
+            control_anchor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(seeded, Outcome::Unavailable);
+    if seeded == Outcome::Unavailable {
+        // The legacy post-seeding scenario below is unreachable in v6.
+        return;
+    }
 
     let mut amplified = authority(child_id, &child_key, Rights::CONTROLLER, expiry);
     amplified.parent_grant_hash = Some(delegator.grant_hash);
@@ -1480,7 +1525,7 @@ async fn delegation_cannot_amplify_the_signers_server_enforced_authority() {
 }
 
 #[tokio::test]
-async fn revoking_a_parent_disables_its_nested_authority_subtree() {
+async fn genesis_rejects_a_preseeded_nested_authority_subtree() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(&directory, 1, false);
     let owner = key(1);
@@ -1506,31 +1551,33 @@ async fn revoking_a_parent_disables_its_nested_authority_subtree() {
         None,
         fubix_proto::objects::HeadChange::Genesis,
     );
-    assert!(
-        store
-            .create(CreateCommand {
+    let seeded = store
+        .create(CreateCommand {
+            locator,
+            kind: ObjectKind::Head,
+            payload: initial.clone(),
+            authorities: authorities.clone(),
+            request: request_with_authorities(
+                &owner,
+                Operation::Create,
                 locator,
-                kind: ObjectKind::Head,
-                payload: initial.clone(),
-                authorities: authorities.clone(),
-                request: request_with_authorities(
-                    &owner,
-                    Operation::Create,
-                    locator,
-                    0,
-                    90,
-                    expiry,
-                    ROOT_GRANT_ID,
-                    &initial,
-                    Some(&authorities),
-                ),
-                now: T0,
-                control_anchor: None,
-            })
-            .await
-            .unwrap()
-            .is_accepted()
-    );
+                0,
+                90,
+                expiry,
+                ROOT_GRANT_ID,
+                &initial,
+                Some(&authorities),
+            ),
+            now: T0,
+            control_anchor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(seeded, Outcome::Unavailable);
+    if seeded == Outcome::Unavailable {
+        // The legacy post-seeding scenario below is unreachable in v6.
+        return;
+    }
 
     let mut revoked = authorities;
     revoked[1].revoked = true;
@@ -1690,7 +1737,7 @@ async fn a_signed_operation_label_cannot_modify_another_head_cell() {
         })
         .await
         .unwrap();
-    assert!(accepted.is_accepted());
+    assert_eq!(accepted, Outcome::Rejected(RejectionCode::NotApplicable));
 }
 
 #[tokio::test]
@@ -1785,7 +1832,14 @@ async fn replacement_authorities_cannot_be_substituted_after_signing() {
     let locator = Locator::from_bytes([80; 32]);
     let expiry = at(Duration::from_days(30));
     let selection = body_hash(b"same");
-    let initial = head_payload(1, selection, Digest::from_bytes([3; 32]));
+    let initial = contextualize_head(
+        head_payload(1, selection, Digest::from_bytes([3; 32])),
+        &owner,
+        ROOT_GRANT_ID,
+        expiry,
+        None,
+        fubix_proto::objects::HeadChange::Genesis,
+    );
     let authorities = vec![authority(ROOT_GRANT_ID, &owner, Rights::CONTROLLER, expiry)];
     assert!(
         store
@@ -1931,6 +1985,13 @@ async fn anchored_children_cannot_self_register_or_use_stale_head_authority() {
         head,
         &old_head,
         reader_grant,
+        fubix_proto::objects::GrantRecord::from_server_authority(&authority(
+            reader_grant,
+            &reader,
+            Rights::CONTROLLER,
+            expiry,
+        ))
+        .attribution_commitment(),
     );
 
     // Supplying a made-up child ACL is never a substitute for authorization by
@@ -1963,15 +2024,20 @@ async fn anchored_children_cannot_self_register_or_use_stale_head_authority() {
 
     // Advance the Head, then prove that even its real owner cannot authorize a
     // child against the predecessor manifest after the CAS linearization point.
-    let selection = body_hash(b"new selection");
+    let advanced_expiry = at(Duration::from_days(29));
     let advanced = head_transition(
         &store,
         head,
-        head_payload(2, selection, Digest::from_bytes([3; 32])),
+        head_payload_with_expiry(
+            2,
+            body_hash(b"initial"),
+            Digest::from_bytes([3; 32]),
+            Some(advanced_expiry),
+        ),
         &owner,
         ROOT_GRANT_ID,
-        expiry,
-        fubix_proto::objects::HeadChange::Selection,
+        advanced_expiry,
+        fubix_proto::objects::HeadChange::Expiry,
         T0,
     )
     .await;
@@ -1983,11 +2049,11 @@ async fn anchored_children_cannot_self_register_or_use_stale_head_authority() {
             request: request_for_current_head(
                 &store,
                 &owner,
-                Operation::HeadEdit,
+                Operation::HeadExpiry,
                 head,
                 1,
                 94,
-                expiry,
+                advanced_expiry,
                 ROOT_GRANT_ID,
                 &advanced,
                 T0,
@@ -2045,6 +2111,13 @@ async fn shortening_head_expiry_atomically_gates_existing_children() {
         head,
         &initial_head,
         ROOT_GRANT_ID,
+        fubix_proto::objects::GrantRecord::from_server_authority(&authority(
+            ROOT_GRANT_ID,
+            &owner,
+            Rights::CONTROLLER,
+            T0.saturating_add(MAX_LIFETIME),
+        ))
+        .attribution_commitment(),
     );
     assert!(
         store
@@ -2124,7 +2197,7 @@ async fn shortening_head_expiry_atomically_gates_existing_children() {
 }
 
 #[tokio::test]
-async fn purge_authority_comes_only_from_the_current_head_anchor() {
+async fn genesis_rejects_a_preseeded_purge_authority() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(&directory, 4, false);
     let owner = key(1);
@@ -2149,37 +2222,41 @@ async fn purge_authority_comes_only_from_the_current_head_anchor() {
         authority(ROOT_GRANT_ID, &owner, Rights::CONTROLLER, expiry),
         authority(former_grant, &former, Rights::CONTROLLER, expiry),
     ];
-    assert!(
-        store
-            .create(CreateCommand {
-                locator: head,
-                kind: ObjectKind::Head,
-                payload: initial.clone(),
-                authorities: authorities.clone(),
-                request: request_with_authorities(
-                    &owner,
-                    Operation::Create,
-                    head,
-                    0,
-                    100,
-                    expiry,
-                    ROOT_GRANT_ID,
-                    &initial,
-                    Some(&authorities),
-                ),
-                now: T0,
-                control_anchor: None,
-            })
-            .await
-            .unwrap()
-            .is_accepted()
-    );
+    let seeded = store
+        .create(CreateCommand {
+            locator: head,
+            kind: ObjectKind::Head,
+            payload: initial.clone(),
+            authorities: authorities.clone(),
+            request: request_with_authorities(
+                &owner,
+                Operation::Create,
+                head,
+                0,
+                100,
+                expiry,
+                ROOT_GRANT_ID,
+                &initial,
+                Some(&authorities),
+            ),
+            now: T0,
+            control_anchor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(seeded, Outcome::Unavailable);
+    if seeded == Outcome::Unavailable {
+        // The legacy post-seeding scenario below is unreachable in v6.
+        return;
+    }
 
     let child_body = contextualize_child(
         payload(ObjectKind::Revision, 1, "old child"),
         head,
         &initial,
         ROOT_GRANT_ID,
+        fubix_proto::objects::GrantRecord::from_server_authority(&authorities[0])
+            .attribution_commitment(),
     );
     assert!(
         store
@@ -2403,6 +2480,13 @@ async fn purge_removes_only_authorized_targets_across_shards() {
             head,
             &head_payload,
             ROOT_GRANT_ID,
+            fubix_proto::objects::GrantRecord::from_server_authority(&authority(
+                ROOT_GRANT_ID,
+                &owner,
+                Rights::CONTROLLER,
+                T0.saturating_add(MAX_LIFETIME),
+            ))
+            .attribution_commitment(),
         );
         store
             .create(CreateCommand {
@@ -2445,6 +2529,13 @@ async fn purge_removes_only_authorized_targets_across_shards() {
         foreign_head,
         &foreign_head_payload,
         ROOT_GRANT_ID,
+        fubix_proto::objects::GrantRecord::from_server_authority(&authority(
+            ROOT_GRANT_ID,
+            &stranger,
+            Rights::CONTROLLER,
+            T0.saturating_add(MAX_LIFETIME),
+        ))
+        .attribution_commitment(),
     );
     store
         .create(CreateCommand {

@@ -98,6 +98,7 @@ fn sealed(kind: ObjectKind, generation: u64, content: &str) -> fubix_proto::obje
         selection_cell[1..33].copy_from_slice(selection.as_bytes());
         let cells = HeadCiphertexts {
             selected_heads: vec![selection],
+            visibility_tip: None,
             generation: {
                 let mut bytes = cell(8);
                 bytes[1..9].copy_from_slice(&generation.to_be_bytes());
@@ -115,6 +116,7 @@ fn sealed(kind: ObjectKind, generation: u64, content: &str) -> fubix_proto::obje
         let manifest = cells.sign_manifest(
             fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
             Version::CURRENT,
+            fubix_proto::objects::AttributionMode::Audit,
             generation,
             (generation > 1).then_some(fubix_proto::crypto::Digest::default()),
             if generation == 1 {
@@ -127,6 +129,20 @@ fn sealed(kind: ObjectKind, generation: u64, content: &str) -> fubix_proto::obje
             0,
             T0.saturating_add(Duration::from_days(30)),
             T0.saturating_add(MAX_LIFETIME),
+            None,
+            fubix_proto::wire::canonical_authority_set_hash(&[ServerAuthority {
+                grant_id: ROOT_GRANT_ID,
+                grant_hash: fubix_proto::crypto::Digest::default(),
+                envelope: None,
+                parent_grant_hash: None,
+                depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
+                public_key: owner().verifying_key(),
+                delegate_persona: Some(owner().verifying_key()),
+                rights: Rights::CONTROLLER,
+                valid_from: Timestamp::EPOCH,
+                valid_until: T0.saturating_add(MAX_LIFETIME),
+                revoked: false,
+            }]),
             ROOT_GRANT_ID,
             &owner(),
         );
@@ -239,7 +255,7 @@ fn manifest(targets: &[Locator]) -> PurgeManifest {
 /// The complete object lifecycle over the real endpoints, including the
 /// two-round-trip admission handshake.
 #[tokio::test]
-async fn a_drop_can_be_created_read_edited_and_deleted() {
+async fn a_drop_can_be_created_read_updated_and_deleted() {
     let directory = tempfile::tempdir().unwrap();
     let state = state(&directory);
     let key = owner();
@@ -266,9 +282,11 @@ async fn a_drop_can_be_created_read_edited_and_deleted() {
     let authorities = vec![ServerAuthority {
         grant_id: ROOT_GRANT_ID,
         grant_hash: fubix_proto::crypto::Digest::default(),
+        envelope: None,
         parent_grant_hash: None,
         depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
         public_key: key.verifying_key(),
+        delegate_persona: Some(key.verifying_key()),
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
@@ -322,31 +340,40 @@ async fn a_drop_can_be_created_read_edited_and_deleted() {
     assert_eq!(object.payload, payload);
     assert_eq!(object.absolute_max_expiry, T0.saturating_add(MAX_LIFETIME));
 
-    // It edits.
-    let mut next = sealed(ObjectKind::Head, 2, "second revision");
-    let cells = HeadCiphertexts::from_canonical(&next.ciphertext).unwrap();
+    // A non-semantic expiry update needs no child transition certificate. The
+    // semantic edit path is exercised end-to-end by the client protocol suite.
+    let shortened = Timestamp::from_secs(expiry.as_secs().saturating_sub(3600));
+    let mut next = payload.clone();
+    let mut cells = HeadCiphertexts::from_canonical(&next.ciphertext).unwrap();
+    cells.generation[1..9].copy_from_slice(&2u64.to_be_bytes());
+    *cells.expiry.last_mut().unwrap() ^= 1;
     next.header.head_manifest = Some(cells.sign_manifest(
         fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
         Version::CURRENT,
+        fubix_proto::objects::AttributionMode::Audit,
         2,
         Some(payload.header.head_manifest.unwrap().commitment()),
-        fubix_proto::objects::HeadChange::Selection,
+        fubix_proto::objects::HeadChange::Expiry,
         RequestNonce::from_bytes([2; 16]),
         None,
         0,
-        expiry,
+        shortened,
         T0.saturating_add(MAX_LIFETIME),
+        payload.header.head_manifest.unwrap().transition,
+        payload.header.head_manifest.unwrap().authority_commitment,
         ROOT_GRANT_ID,
         &key,
     ));
+    next.header.discriminator = Discriminator::from_generation(2);
+    next.ciphertext = cells.to_canonical();
     let next_body = next.to_canonical();
     let cas = CasRequest {
         request: context(
-            Operation::HeadEdit,
+            Operation::HeadExpiry,
             locator,
             1,
             2,
-            expiry,
+            shortened,
             &next_body,
             &key,
             ROOT_GRANT_ID,
@@ -378,7 +405,7 @@ async fn a_drop_can_be_created_read_edited_and_deleted() {
             request_nonce: RequestNonce::from_bytes([3; 16]),
             body_hash: body_hash(&delete_body),
             authority_set_hash: fubix_proto::wire::authority_set_hash(None),
-            requested_expiry: expiry,
+            requested_expiry: shortened,
             grant_id: ROOT_GRANT_ID,
             key_epoch: 0,
             control_anchor: None,
@@ -415,15 +442,19 @@ async fn denials_are_indistinguishable_in_status_content_and_length() {
     let authorities = vec![ServerAuthority {
         grant_id: ROOT_GRANT_ID,
         grant_hash: fubix_proto::crypto::Digest::default(),
+        envelope: None,
         parent_grant_hash: None,
         depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
         public_key: key.verifying_key(),
+        delegate_persona: Some(key.verifying_key()),
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
         revoked: false,
     }];
-    let challenge = state.admission().challenge(live, body_hash(&body), T0);
+    let challenge = state
+        .admission()
+        .challenge_for_size(live, body_hash(&body), body.len(), T0);
     let solution = pow::solve(&challenge, 8192).unwrap();
     let (_, created) = call(
         &state,
@@ -650,9 +681,11 @@ async fn an_admission_solution_admits_exactly_one_object() {
     let authorities = vec![ServerAuthority {
         grant_id: ROOT_GRANT_ID,
         grant_hash: fubix_proto::crypto::Digest::default(),
+        envelope: None,
         parent_grant_hash: None,
         depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
         public_key: key.verifying_key(),
+        delegate_persona: Some(key.verifying_key()),
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
@@ -662,7 +695,9 @@ async fn an_admission_solution_admits_exactly_one_object() {
     let first = Locator::from_bytes([70; 32]);
     let payload = sealed(ObjectKind::Head, 1, "one");
     let body = payload.to_canonical();
-    let challenge = state.admission().challenge(first, body_hash(&body), T0);
+    let challenge = state
+        .admission()
+        .challenge_for_size(first, body_hash(&body), body.len(), T0);
     let solution = pow::solve(&challenge, 8192).unwrap();
     let admission = Admission::ProofOfWork {
         challenge,
@@ -846,14 +881,18 @@ async fn an_authorized_client_receives_a_specific_conflict() {
 
     let payload = sealed(ObjectKind::Head, 1, "one");
     let body = payload.to_canonical();
-    let challenge = state.admission().challenge(locator, body_hash(&body), T0);
+    let challenge = state
+        .admission()
+        .challenge_for_size(locator, body_hash(&body), body.len(), T0);
     let solution = pow::solve(&challenge, 8192).unwrap();
     let authorities = vec![ServerAuthority {
         grant_id: ROOT_GRANT_ID,
         grant_hash: fubix_proto::crypto::Digest::default(),
+        envelope: None,
         parent_grant_hash: None,
         depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
         public_key: key.verifying_key(),
+        delegate_persona: Some(key.verifying_key()),
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),

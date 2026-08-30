@@ -36,7 +36,10 @@ use fubix_proto::crypto::Digest;
 use fubix_proto::ids::{Locator, ROOT_GRANT_ID, RequestNonce};
 use fubix_proto::objects::catalog::EPOCH_SECS;
 use fubix_proto::objects::grant::MAX_DELEGATION_DEPTH;
-use fubix_proto::objects::{Discriminator, HeadCiphertexts, ObjectKind, SealedObject};
+use fubix_proto::objects::{
+    Discriminator, Grant, GrantAuthorityPolicy, GrantRecord, HeadCiphertexts, HeadTransition,
+    MAX_HISTORY_OBJECTS, ObjectKind, SealedObject, TargetScope, TransitionKind,
+};
 use fubix_proto::rights::Rights;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{
@@ -52,7 +55,7 @@ use crate::error::{Result, StoreError};
 use crate::record::{Burial, NonceClaim, NonceRecord, ObjectRecord, Outcome, Tombstone};
 
 /// Trusted result of linearizing a child create against its live Head anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChildPermit {
     pub(crate) anchor: Locator,
     pub(crate) head_manifest: Digest,
@@ -62,12 +65,20 @@ pub(crate) struct ChildPermit {
     pub(crate) child_kind: ObjectKind,
     pub(crate) child_locator: Locator,
     pub(crate) child_body_hash: Digest,
+    pub(crate) grant_commitment: Digest,
+    pub(crate) observed_heads: Vec<Digest>,
+    pub(crate) observed_visibility: Option<Digest>,
+    pub(crate) observed_transition: Option<fubix_proto::objects::TransitionRef>,
     pub(crate) requested_expiry: Timestamp,
     pub(crate) request_commitment: Digest,
     pub(crate) created_at: Timestamp,
     pub(crate) effective_expiry: Timestamp,
     pub(crate) absolute_max_expiry: Timestamp,
     pub(crate) permit_expiry: Timestamp,
+    pub(crate) persisted: bool,
+    pub(crate) consumed: bool,
+    pub(crate) transition: Option<HeadTransition>,
+    pub(crate) grant_envelope: Option<Grant>,
 }
 
 impl ChildPermit {
@@ -77,7 +88,8 @@ impl ChildPermit {
             && self.head_manifest == context.expected_manifest.unwrap_or_default()
             && self.head_generation == context.expected_generation
             && self.grant_id == context.grant_id
-            && Some(self.required_right) == child_right(command.kind)
+            && (Some(self.required_right) == child_right(command.kind)
+                || command.kind == ObjectKind::HeadTransition)
             && self.child_kind == command.kind
             && self.child_locator == command.locator
             && self.child_body_hash == body_hash(&command.payload)
@@ -89,7 +101,7 @@ impl ChildPermit {
 
 impl Encode for ChildPermit {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(14);
+        let mut map = writer.map(22);
         self.anchor.encode(map.key(1));
         self.head_manifest.encode(map.key(2));
         map.key(3).uint(self.head_generation);
@@ -104,6 +116,32 @@ impl Encode for ChildPermit {
         self.effective_expiry.encode(map.key(12));
         self.absolute_max_expiry.encode(map.key(13));
         self.permit_expiry.encode(map.key(14));
+        self.grant_commitment.encode(map.key(15));
+        {
+            let mut heads = map.key(16).array(self.observed_heads.len());
+            for head in &self.observed_heads {
+                head.encode(heads.item());
+            }
+            heads.finish();
+        }
+        match self.observed_visibility {
+            None => map.key(17).null(),
+            Some(tip) => tip.encode(map.key(17)),
+        }
+        map.key(18).bool(self.persisted);
+        map.key(19).bool(self.consumed);
+        match self.observed_transition {
+            None => map.key(20).null(),
+            Some(reference) => reference.encode(map.key(20)),
+        }
+        match &self.transition {
+            None => map.key(21).null(),
+            Some(transition) => transition.encode(map.key(21)),
+        }
+        match &self.grant_envelope {
+            None => map.key(22).null(),
+            Some(grant) => grant.encode(map.key(22)),
+        }
         map.finish();
     }
 }
@@ -111,7 +149,7 @@ impl Encode for ChildPermit {
 impl Decode for ChildPermit {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         let mut map = reader.map()?;
-        let value = Self {
+        let mut value = Self {
             anchor: Locator::decode(map.key(1)?)?,
             head_manifest: Digest::decode(map.key(2)?)?,
             head_generation: map.key(3)?.uint()?,
@@ -126,7 +164,28 @@ impl Decode for ChildPermit {
             effective_expiry: Timestamp::decode(map.key(12)?)?,
             absolute_max_expiry: Timestamp::decode(map.key(13)?)?,
             permit_expiry: Timestamp::decode(map.key(14)?)?,
+            grant_commitment: Digest::default(),
+            observed_heads: Vec::new(),
+            observed_visibility: None,
+            persisted: false,
+            consumed: false,
+            observed_transition: None,
+            transition: None,
+            grant_envelope: None,
         };
+        value.grant_commitment = Digest::decode(map.key(15)?)?;
+        value.observed_heads = map
+            .key(16)?
+            .array(fubix_proto::objects::head::MAX_HEADS)?
+            .collect(Digest::decode)?;
+        value.observed_visibility = map.key(17)?.option(Digest::decode)?;
+        value.persisted = map.key(18)?.bool()?;
+        value.consumed = map.key(19)?.bool()?;
+        value.observed_transition = map
+            .key(20)?
+            .option(fubix_proto::objects::TransitionRef::decode)?;
+        value.transition = map.key(21)?.option(HeadTransition::decode)?;
+        value.grant_envelope = map.key(22)?.option(Grant::decode)?;
         map.end()?;
         Ok(value)
     }
@@ -145,24 +204,27 @@ pub(crate) const TOMB_EXPIRY: TableDefinition<'static, &[u8; 40], ()> =
     TableDefinition::new("tomb_expiry");
 /// Exact phase outcomes, keyed by `namespace || locator || request_nonce`.
 pub(crate) const NONCE: TableDefinition<'static, &[u8; 49], &[u8]> =
-    TableDefinition::new("nonce_v5");
+    TableDefinition::new("nonce_v6");
 /// Outcome expiry index: `u64be(expiry) || namespace || locator || nonce`.
 pub(crate) const NONCE_EXPIRY: TableDefinition<'static, &[u8; 57], ()> =
-    TableDefinition::new("nonce_expiry_v5");
+    TableDefinition::new("nonce_expiry_v6");
 /// Shard-local ownership of a nonce by one complete external command.
 pub(crate) const NONCE_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("nonce_claim_v5");
+    TableDefinition::new("nonce_claim_v6");
 /// Nonce-claim expiry index: `u64be(expiry) || nonce`.
 pub(crate) const NONCE_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("nonce_claim_expiry_v5");
+    TableDefinition::new("nonce_claim_expiry_v6");
 /// Durable child authorization permits, keyed by `anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("child_permit_v5");
+    TableDefinition::new("child_permit_v6");
 /// Permit expiry index: `u64be(expiry) || anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT_EXPIRY: TableDefinition<'static, &[u8; 56], ()> =
-    TableDefinition::new("child_permit_expiry_v5");
+    TableDefinition::new("child_permit_expiry_v6");
+/// Permit lookup by exact `anchor || immutable child locator`.
+pub(crate) const CHILD_PERMIT_LOCATOR: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
+    TableDefinition::new("child_permit_locator_v6");
 /// Hard storage-schema marker. A populated v4 shard is never reinterpreted.
-pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v5");
+pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v6");
 /// Durable signed purge chunks, keyed by anchor, operation id, and batch index.
 pub(crate) const PURGE_BATCH: TableDefinition<'static, &[u8; 52], &[u8]> =
     TableDefinition::new("purge_batch");
@@ -173,7 +235,6 @@ pub(crate) const PURGE_BATCH_EXPIRY: TableDefinition<'static, &[u8; 60], ()> =
 /// How long a recorded request outcome is retained for idempotent replay.
 pub const NONCE_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Maximum time between a linearized child authorization and its persistence.
-const CHILD_PERMIT_RETENTION: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PurgeBatchRecord {
@@ -323,6 +384,13 @@ fn child_permit_expiry_key(expiry: Timestamp, permit_key: [u8; 48]) -> [u8; 56] 
     let mut key = [0u8; 56];
     key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
     key[8..].copy_from_slice(&permit_key);
+    key
+}
+
+fn child_permit_locator_key(anchor: Locator, child: Locator) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(anchor.as_bytes());
+    key[32..].copy_from_slice(child.as_bytes());
     key
 }
 
@@ -507,7 +575,9 @@ fn authorities_well_formed(authorities: &[ServerAuthority]) -> bool {
         return false;
     };
     if root.grant_hash != fubix_proto::crypto::Digest::default()
+        || root.envelope.is_some()
         || root.parent_grant_hash.is_some()
+        || root.delegate_persona.is_none()
         || root.depth != MAX_DELEGATION_DEPTH
         || authorities
             .windows(2)
@@ -517,6 +587,8 @@ fn authorities_well_formed(authorities: &[ServerAuthority]) -> bool {
                 || authority.depth > MAX_DELEGATION_DEPTH
                 || (authority.grant_id != ROOT_GRANT_ID
                     && (authority.grant_hash == fubix_proto::crypto::Digest::default()
+                        || authority.envelope.is_none()
+                        || authority.delegate_persona.is_none()
                         || authority.parent_grant_hash
                             == Some(fubix_proto::crypto::Digest::default())))
         })
@@ -637,9 +709,11 @@ fn revoked_authorities(
             return false;
         };
         if before.grant_hash != after.grant_hash
+            || before.envelope != after.envelope
             || before.parent_grant_hash != after.parent_grant_hash
             || before.depth != after.depth
             || before.public_key != after.public_key
+            || before.delegate_persona != after.delegate_persona
             || before.rights != after.rights
             || before.valid_from != after.valid_from
             || before.valid_until != after.valid_until
@@ -661,6 +735,7 @@ fn revoked_authorities(
 /// Validates the actual encrypted-cell transition for a Head without decrypting it.
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "each Head operation has an explicit cell-delta rule"
 )]
 fn transition_allowed(
@@ -671,6 +746,7 @@ fn transition_allowed(
     authorities: Option<&[ServerAuthority]>,
     signer: &ServerAuthority,
     requested_expiry: Timestamp,
+    certificate: Option<&HeadTransition>,
 ) -> bool {
     if record.kind == ObjectKind::CatalogSlot {
         return operation == Operation::CatalogCas
@@ -705,6 +781,48 @@ fn transition_allowed(
     } else {
         new_manifest.witness_anchor == old_manifest.witness_anchor
     };
+    let semantic_operation = matches!(
+        operation,
+        Operation::HeadEdit
+            | Operation::HeadMerge
+            | Operation::HeadVisibility
+            | Operation::HeadRotate
+    );
+    let certificate_valid = if semantic_operation {
+        certificate.is_some_and(|certificate| {
+            let kind_matches = match operation {
+                Operation::HeadEdit => matches!(
+                    certificate.kind,
+                    TransitionKind::GenesisRevision
+                        | TransitionKind::Edit
+                        | TransitionKind::BranchAdd
+                ),
+                Operation::HeadMerge => certificate.kind == TransitionKind::Merge,
+                Operation::HeadVisibility => certificate.kind == TransitionKind::Visibility,
+                Operation::HeadRotate => certificate.kind == TransitionKind::Rotate,
+                _ => false,
+            };
+            kind_matches
+                && certificate.validate().is_ok()
+                && certificate.version == new_manifest.version
+                && certificate.scope == new_manifest.scope
+                && certificate.predecessor_manifest == old_manifest.commitment()
+                && certificate.predecessor_generation == old_manifest.generation
+                && certificate.prior_heads == before.selected_heads
+                && certificate.next_heads == after.selected_heads
+                && certificate.prior_visibility == before.visibility_tip
+                && certificate.next_visibility == after.visibility_tip
+                && certificate.previous == old_manifest.transition
+                && certificate.grant_id == signer.grant_id
+                && certificate.key_epoch == new_manifest.key_epoch
+                && new_manifest
+                    .transition
+                    .is_some_and(|reference| reference.commitment == certificate.commitment())
+        })
+    } else {
+        certificate.is_none() && new_manifest.transition == old_manifest.transition
+    };
+    let next_authorities = authorities.unwrap_or(&record.authorities);
     if !old_manifest.verify()
         || !new_manifest.verify()
         || !before.matches_manifest(&old_manifest)
@@ -714,11 +832,17 @@ fn transition_allowed(
         || old_manifest.version != old.header.version
         || new_manifest.version != new.header.version
         || old_manifest.scope != new_manifest.scope
+        || old_manifest.attribution != new_manifest.attribution
+        || old_manifest.authority_commitment
+            != fubix_proto::wire::canonical_authority_set_hash(&record.authorities)
+        || new_manifest.authority_commitment
+            != fubix_proto::wire::canonical_authority_set_hash(next_authorities)
         || old_manifest.generation != record.generation
         || new_manifest.generation != record.generation.saturating_add(1)
         || new_manifest.previous != Some(old_manifest.commitment())
         || new_manifest.change != expected_change
         || !witness_anchor_valid
+        || !certificate_valid
         || new_manifest.authorizer != signer.grant_id
         || new_manifest.authorizer_key != signer.public_key
         || old_manifest.effective_expiry != record.expiry
@@ -744,19 +868,9 @@ fn transition_allowed(
     let requested_expiry_same = requested_expiry == record.expiry;
     let expiry_cell_same = before.expiry == after.expiry;
     let expiry_same = requested_expiry_same && expiry_cell_same;
-    let edit_shape = (before.selected_heads.len() == 1
-        && after.selected_heads.len() == 1
-        && before.selected_heads != after.selected_heads)
-        || (after.selected_heads.len() == before.selected_heads.len().saturating_add(1)
-            && before
-                .selected_heads
-                .iter()
-                .all(|head| after.selected_heads.binary_search(head).is_ok()));
-
     match operation {
         Operation::HeadEdit => {
             !selection_same
-                && edit_shape
                 && visibility_same
                 && grants_same
                 && witness_same
@@ -993,6 +1107,9 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
         && context.control_anchor == command.control_anchor
         && context.expected_manifest.is_none()
         && authorities_well_formed(&command.authorities)
+        && (command.kind != ObjectKind::Head
+            || (command.authorities.len() == 1
+                && command.authorities[0].grant_id == ROOT_GRANT_ID))
         && (!command.kind.is_mutable() || command.control_anchor.is_none())
         && header_matches
         && signer.is_some();
@@ -1036,6 +1153,8 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
             || manifest.key_epoch != head_sealed.header.key_epoch
             || manifest.effective_expiry != expiry
             || manifest.absolute_max_expiry != lifetime.absolute_max_expiry()
+            || manifest.authority_commitment
+                != fubix_proto::wire::canonical_authority_set_hash(&command.authorities)
         {
             return remember(txn, &idempotency, now, Outcome::Unavailable);
         }
@@ -1060,6 +1179,7 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
         },
         payload_len,
         control_anchor: command.control_anchor,
+        history_objects: 0,
     };
     write_object(txn, command.locator, &record, Some(&command.payload), None)?;
 
@@ -1079,7 +1199,8 @@ fn child_right(kind: ObjectKind) -> Option<Rights> {
     match kind {
         ObjectKind::Revision | ObjectKind::Attachment => Some(Rights::APPEND),
         ObjectKind::Visibility => Some(Rights::HIDE),
-        ObjectKind::GrantEnvelope => Some(Rights::DELEGATE),
+        ObjectKind::GrantEnvelope => Some(Rights::DELEGATE.normalize()),
+        // Parsed certificates select their right from the authenticated type.
         _ => None,
     }
 }
@@ -1102,9 +1223,65 @@ fn store_child_permit(
     }
     table.insert(&key, permit.to_canonical().as_slice())?;
     drop(table);
+    let locator_key = child_permit_locator_key(permit.anchor, permit.child_locator);
+    let mut by_locator = txn.open_table(CHILD_PERMIT_LOCATOR)?;
+    if let Some(existing) = by_locator.get(&locator_key)? {
+        if existing.value() != nonce.as_bytes() {
+            return Err(StoreError::Corrupt {
+                context: "child permit locator binding",
+            });
+        }
+    } else {
+        by_locator.insert(&locator_key, nonce.as_bytes())?;
+    }
+    drop(by_locator);
     txn.open_table(CHILD_PERMIT_EXPIRY)?
         .insert(&child_permit_expiry_key(permit.permit_expiry, key), ())?;
     Ok(())
+}
+
+fn load_child_permit_by_locator(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+) -> Result<Option<(RequestNonce, ChildPermit)>> {
+    let key = child_permit_locator_key(anchor, child);
+    let nonce = {
+        let index = txn.open_table(CHILD_PERMIT_LOCATOR)?;
+        let Some(stored_nonce) = index.get(&key)? else {
+            return Ok(None);
+        };
+        RequestNonce::from_bytes(*stored_nonce.value())
+    };
+    let permits = txn.open_table(CHILD_PERMIT)?;
+    let Some(stored) = permits.get(&child_permit_key(anchor, nonce))? else {
+        return Ok(None);
+    };
+    let permit = decode(stored.value(), "child permit")?;
+    Ok(Some((nonce, permit)))
+}
+
+/// Marks an exact immutable child as durably persisted on its locator shard.
+pub(crate) fn confirm_child(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+    body: Digest,
+) -> Result<bool> {
+    let Some((nonce, mut permit)) = load_child_permit_by_locator(txn, anchor, child)? else {
+        return Ok(false);
+    };
+    if permit.child_body_hash != body || permit.consumed {
+        return Ok(false);
+    }
+    if !permit.persisted {
+        permit.persisted = true;
+        txn.open_table(CHILD_PERMIT)?.insert(
+            &child_permit_key(anchor, nonce),
+            permit.to_canonical().as_slice(),
+        )?;
+    }
+    Ok(true)
 }
 
 fn load_child_permit(
@@ -1127,6 +1304,10 @@ fn load_child_permit(
 }
 
 /// Linearizes immutable-child authorization against the live Head state.
+#[expect(
+    clippy::too_many_lines,
+    reason = "authorization validates the complete child, transition, and Grant evidence atomically"
+)]
 pub(crate) fn authorize_child(
     txn: &WriteTransaction,
     command: &CreateCommand,
@@ -1146,11 +1327,36 @@ pub(crate) fn authorize_child(
         remember(txn, &idempotency, command.now, Outcome::Unavailable)?;
         return Ok(None);
     };
-    let required = child_right(command.kind);
-    let child_header = SealedObject::from_canonical(&command.payload)
+    let sealed_child = SealedObject::from_canonical(&command.payload)
         .ok()
-        .filter(|sealed| sealed.header.kind == command.kind)
+        .filter(|sealed| sealed.header.kind == command.kind);
+    let child_header = sealed_child
+        .as_ref()
         .and_then(|sealed| sealed.header.child_context);
+    let transition = sealed_child
+        .as_ref()
+        .filter(|_| command.kind == ObjectKind::HeadTransition)
+        .and_then(|sealed| HeadTransition::from_canonical(&sealed.ciphertext).ok());
+    let grant_envelope = sealed_child
+        .as_ref()
+        .filter(|_| command.kind == ObjectKind::GrantEnvelope)
+        .and_then(|sealed| Grant::from_canonical(&sealed.ciphertext).ok());
+    let required = transition.as_ref().map_or_else(
+        || child_right(command.kind),
+        |certificate| {
+            Some(
+                match certificate.kind {
+                    TransitionKind::GenesisRevision
+                    | TransitionKind::Edit
+                    | TransitionKind::BranchAdd => Rights::EDIT,
+                    TransitionKind::Merge => Rights::MERGE,
+                    TransitionKind::Rotate => Rights::ROTATE,
+                    TransitionKind::Visibility => Rights::HIDE,
+                }
+                .normalize(),
+            )
+        },
+    );
     let structurally_valid = required.is_some()
         && context.operation == Operation::Create
         && context.locator == command.locator
@@ -1168,7 +1374,62 @@ pub(crate) fn authorize_child(
             .zip(anchor_sealed)
             .and_then(|(record, sealed)| {
                 let manifest = sealed.header.head_manifest?;
+                let cells = HeadCiphertexts::from_canonical(&sealed.ciphertext).ok()?;
                 let child = child_header?;
+                let history_budget =
+                    !matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility)
+                        || record.history_objects < MAX_HISTORY_OBJECTS;
+                let signing_authority = authorize(
+                    &record.authorities,
+                    &command.request,
+                    required.unwrap_or(Rights::NONE),
+                    command.now,
+                );
+                let grant_valid = grant_envelope.as_ref().is_none_or(|grant| {
+                    let Some(signer) = signing_authority else {
+                        return false;
+                    };
+                    let Some(root) = record
+                        .authorities
+                        .iter()
+                        .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+                    else {
+                        return false;
+                    };
+                    let expected_parent =
+                        (signer.grant_id != ROOT_GRANT_ID).then_some(signer.grant_hash);
+                    let parent = expected_parent.and_then(|hash| {
+                        record
+                            .authorities
+                            .iter()
+                            .find(|authority| authority.grant_hash == hash)
+                    });
+                    sealed_child.as_ref().is_some_and(|sealed| {
+                        sealed.header.version == grant.offer.version
+                            && sealed.header.key_epoch == grant.offer.content_key_epoch
+                            && sealed.header.discriminator
+                                == Discriminator::from_id(grant.offer.grant_id.to_bytes())
+                    }) && grant.offer.parent_grant_hash == expected_parent
+                        && grant.offer.content_key_epoch == manifest.key_epoch
+                        && grant.grantor_persona == signer.delegate_persona
+                        && grant
+                            .verify_for_authority(
+                                parent,
+                                GrantAuthorityPolicy {
+                                    root_rights: root.rights,
+                                    version: manifest.version,
+                                    scope: manifest.scope,
+                                    attribution: manifest.attribution,
+                                    current_epoch: manifest.key_epoch,
+                                    now: command.now,
+                                },
+                            )
+                            .is_ok()
+                        && grant.offer.target == TargetScope::Drop(manifest.scope)
+                });
+                let authorizer_commitment = signing_authority.map(|authority| {
+                    GrantRecord::from_server_authority(authority).attribution_commitment()
+                });
                 let live = record.kind == ObjectKind::Head
                     && !record.is_expired(command.now)
                     && record.lifetime().is_some()
@@ -1184,14 +1445,11 @@ pub(crate) fn authorize_child(
                     && child.head_manifest == manifest.commitment()
                     && child.head_generation == record.generation
                     && child.grant_id == context.grant_id
-                    && child.grant_commitment != fubix_proto::crypto::Digest::default()
-                    && authorize(
-                        &record.authorities,
-                        &command.request,
-                        required.unwrap_or(Rights::NONE),
-                        command.now,
-                    )
-                    .is_some();
+                    && authorizer_commitment == Some(child.grant_commitment)
+                    && history_budget
+                    && signing_authority.is_some()
+                    && (command.kind != ObjectKind::GrantEnvelope || grant_envelope.is_some())
+                    && grant_valid;
                 live.then_some(ChildPermit {
                     anchor,
                     head_manifest: manifest.commitment(),
@@ -1201,27 +1459,73 @@ pub(crate) fn authorize_child(
                     child_kind: command.kind,
                     child_locator: command.locator,
                     child_body_hash: body_hash(&command.payload),
+                    grant_commitment: child.grant_commitment,
+                    observed_heads: cells.selected_heads,
+                    observed_visibility: cells.visibility_tip,
+                    observed_transition: manifest.transition,
                     requested_expiry: context.requested_expiry,
                     request_commitment: idempotency.request_commitment,
                     created_at: record.created_at,
                     effective_expiry: record.expiry,
                     absolute_max_expiry: record.absolute_max_expiry,
-                    permit_expiry: command
-                        .now
-                        .saturating_add(CHILD_PERMIT_RETENTION)
-                        .min(record.expiry),
+                    permit_expiry: record.expiry,
+                    persisted: false,
+                    consumed: false,
+                    transition: transition.clone(),
+                    grant_envelope: grant_envelope.clone(),
                 })
             })
     } else {
         None
     };
-    let outcome = permit.map_or(Outcome::Unavailable, |permit| Outcome::Accepted {
-        generation: context.expected_generation,
-        expiry: permit.effective_expiry,
-        absolute_max_expiry: permit.absolute_max_expiry,
-    });
-    if let Some(permit) = permit {
-        store_child_permit(txn, context.request_nonce, &permit)?;
+    let mut permit = permit;
+    if let (Some(certificate), Some(candidate)) = (&transition, permit.as_ref()) {
+        let referenced = load_child_permit_by_locator(txn, anchor, certificate.child_locator)?;
+        let valid = referenced.as_ref().is_some_and(|(_, child)| {
+            child.persisted
+                && !child.consumed
+                && child.child_kind == certificate.child_kind
+                && child.child_body_hash == certificate.child_ciphertext
+                && child.head_manifest == certificate.child_parent_manifest
+                && child.head_generation == certificate.child_parent_generation
+                && child.grant_id == certificate.grant_id
+                && child.grant_commitment == certificate.grant_commitment
+                && ((child.child_kind == ObjectKind::Revision
+                    && child.observed_heads == certificate.child_parents)
+                    || (child.child_kind == ObjectKind::Visibility
+                        && child.observed_visibility == certificate.visibility_parent))
+                && candidate.head_manifest == certificate.predecessor_manifest
+                && candidate.head_generation == certificate.predecessor_generation
+                && candidate.observed_heads == certificate.prior_heads
+                && candidate.observed_visibility == certificate.prior_visibility
+                && candidate.observed_transition == certificate.previous
+                && candidate.grant_id == certificate.grant_id
+                && candidate.grant_commitment == certificate.grant_commitment
+        });
+        if !valid {
+            permit = None;
+        }
+    }
+    let outcome = permit
+        .as_ref()
+        .map_or(Outcome::Unavailable, |permit| Outcome::Accepted {
+            generation: context.expected_generation,
+            expiry: permit.effective_expiry,
+            absolute_max_expiry: permit.absolute_max_expiry,
+        });
+    if let Some(permit) = &permit {
+        if matches!(
+            permit.child_kind,
+            ObjectKind::Revision | ObjectKind::Visibility
+        ) {
+            let Some(mut anchor_record) = load(txn, anchor)? else {
+                return Ok(None);
+            };
+            anchor_record.history_objects = anchor_record.history_objects.saturating_add(1);
+            txn.open_table(META)?
+                .insert(anchor.as_bytes(), anchor_record.to_canonical().as_slice())?;
+        }
+        store_child_permit(txn, context.request_nonce, permit)?;
     }
     remember(txn, &idempotency, command.now, outcome)?;
     Ok(permit)
@@ -1231,7 +1535,7 @@ pub(crate) fn authorize_child(
 pub(crate) fn create_authorized_child(
     txn: &WriteTransaction,
     command: &CreateCommand,
-    permit: ChildPermit,
+    permit: &ChildPermit,
 ) -> Result<Outcome> {
     let context = &command.request.context;
     let idempotency = command.idempotency(IdempotencyNamespace::ChildPersist);
@@ -1244,7 +1548,7 @@ pub(crate) fn create_authorized_child(
         || load(txn, command.locator)?.is_some()
         || command.control_anchor.is_none()
         || !command.authorities.is_empty()
-        || child_right(command.kind).is_none()
+        || (child_right(command.kind).is_none() && command.kind != ObjectKind::HeadTransition)
         || context.body_hash != body_hash(&command.payload)
         || context.control_anchor != command.control_anchor
         || context.requested_expiry > permit.effective_expiry
@@ -1281,6 +1585,7 @@ pub(crate) fn create_authorized_child(
         authorities: Vec::new(),
         payload_len,
         control_anchor: command.control_anchor,
+        history_objects: 0,
     };
     if record.lifetime().is_none() {
         return remember(txn, &idempotency, command.now, Outcome::Unavailable);
@@ -1382,6 +1687,112 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     if context.expected_manifest != expected_manifest {
         return reject(txn, RejectionCode::Conflict);
     }
+    let semantic = record.kind == ObjectKind::Head
+        && matches!(
+            context.operation,
+            Operation::HeadEdit
+                | Operation::HeadMerge
+                | Operation::HeadVisibility
+                | Operation::HeadRotate
+        );
+    let mut transition_permit = if semantic {
+        let Some(reference) = next_sealed
+            .header
+            .head_manifest
+            .and_then(|manifest| manifest.transition)
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some((nonce, permit)) =
+            load_child_permit_by_locator(txn, command.locator, reference.locator)?
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let valid = permit.persisted
+            && !permit.consumed
+            && permit.child_kind == ObjectKind::HeadTransition
+            && permit.child_locator == reference.locator
+            && permit
+                .transition
+                .as_ref()
+                .is_some_and(|certificate| certificate.commitment() == reference.commitment);
+        if !valid {
+            return reject(txn, RejectionCode::NotApplicable);
+        }
+        Some((nonce, permit))
+    } else {
+        None
+    };
+    let mut grant_permit = if context.operation == Operation::HeadDelegate {
+        let Some(next_authorities) = command.authorities.as_deref() else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some(added) = next_authorities.iter().find(|candidate| {
+            record
+                .authorities
+                .iter()
+                .all(|existing| existing.grant_id != candidate.grant_id)
+        }) else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some(envelope) = added.envelope else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some((nonce, permit)) = load_child_permit_by_locator(txn, command.locator, envelope)?
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let mut expected = permit
+            .grant_envelope
+            .as_ref()
+            .map(Grant::record)
+            .map(|record| record.with_envelope(envelope));
+        if let Some(record) = &mut expected {
+            record.revoked = added.revoked;
+        }
+        let valid = permit.persisted
+            && !permit.consumed
+            && permit.child_kind == ObjectKind::GrantEnvelope
+            && permit.child_locator == envelope
+            && permit.head_manifest == expected_manifest.unwrap_or_default()
+            && permit.head_generation == record.generation
+            && permit.grant_id == signer.grant_id
+            && expected.is_some_and(|record| record.server_authority() == *added);
+        if !valid {
+            return reject(txn, RejectionCode::NotApplicable);
+        }
+        Some((nonce, permit))
+    } else {
+        None
+    };
+    let transition_certificate = transition_permit
+        .as_ref()
+        .and_then(|(_, permit)| permit.transition.clone());
+    let mut semantic_child_permit = if let Some(certificate) = &transition_certificate {
+        let Some((nonce, permit)) =
+            load_child_permit_by_locator(txn, command.locator, certificate.child_locator)?
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let valid = permit.persisted
+            && !permit.consumed
+            && permit.child_kind == certificate.child_kind
+            && permit.child_body_hash == certificate.child_ciphertext
+            && permit.head_manifest == certificate.child_parent_manifest
+            && permit.head_generation == certificate.child_parent_generation
+            && permit.grant_id == certificate.grant_id
+            && permit.grant_commitment == certificate.grant_commitment
+            && ((permit.child_kind == ObjectKind::Revision
+                && permit.observed_heads == certificate.child_parents)
+                || (permit.child_kind == ObjectKind::Visibility
+                    && permit.observed_visibility == certificate.visibility_parent));
+        if !valid {
+            return reject(txn, RejectionCode::NotApplicable);
+        }
+        Some((nonce, permit))
+    } else {
+        None
+    };
     if !transition_allowed(
         context.operation,
         &record,
@@ -1390,12 +1801,34 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         command.authorities.as_deref(),
         signer,
         context.requested_expiry,
+        transition_certificate.as_ref(),
     ) {
         return reject(txn, RejectionCode::NotApplicable);
     }
     let Some(expiry) = lifetime.clamp(context.requested_expiry, now) else {
         return reject(txn, RejectionCode::Expiry);
     };
+    if let Some((nonce, permit)) = &mut transition_permit {
+        permit.consumed = true;
+        txn.open_table(CHILD_PERMIT)?.insert(
+            &child_permit_key(command.locator, *nonce),
+            permit.to_canonical().as_slice(),
+        )?;
+    }
+    if let Some((nonce, permit)) = &mut semantic_child_permit {
+        permit.consumed = true;
+        txn.open_table(CHILD_PERMIT)?.insert(
+            &child_permit_key(command.locator, *nonce),
+            permit.to_canonical().as_slice(),
+        )?;
+    }
+    if let Some((nonce, permit)) = &mut grant_permit {
+        permit.consumed = true;
+        txn.open_table(CHILD_PERMIT)?.insert(
+            &child_permit_key(command.locator, *nonce),
+            permit.to_canonical().as_slice(),
+        )?;
+    }
     let previous_expiry = record.expiry;
     record.generation = record.generation.saturating_add(1);
     record.updated_at = now.coarse();
@@ -1968,14 +2401,19 @@ pub(crate) fn collect(
                     context: "child permit index expiry",
                 }
             })?));
-        let should_remove = txn
+        let stale_permit = txn
             .open_table(CHILD_PERMIT)?
             .get(&permit_key)?
             .map(|stored| decode::<ChildPermit>(stored.value(), "child permit"))
             .transpose()?
-            .is_some_and(|permit| permit.permit_expiry == expiry && now.is_at_or_after(expiry));
-        if should_remove {
+            .filter(|permit| permit.permit_expiry == expiry && now.is_at_or_after(expiry));
+        if let Some(permit) = stale_permit {
             txn.open_table(CHILD_PERMIT)?.remove(&permit_key)?;
+            txn.open_table(CHILD_PERMIT_LOCATOR)?
+                .remove(&child_permit_locator_key(
+                    permit.anchor,
+                    permit.child_locator,
+                ))?;
             report.child_permits_reclaimed = report.child_permits_reclaimed.saturating_add(1);
         }
         txn.open_table(CHILD_PERMIT_EXPIRY)?.remove(&key)?;
@@ -2135,6 +2573,7 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     txn.open_table(NONCE_CLAIM_EXPIRY)?;
     txn.open_table(CHILD_PERMIT)?;
     txn.open_table(CHILD_PERMIT_EXPIRY)?;
+    txn.open_table(CHILD_PERMIT_LOCATOR)?;
     txn.open_table(PURGE_BATCH)?;
     txn.open_table(PURGE_BATCH_EXPIRY)?;
     let populated = txn.open_table(META)?.len()? > 0
@@ -2144,19 +2583,19 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     let mut schema = txn.open_table(SCHEMA)?;
     let stored_schema = schema.get(&0)?.map(|version| version.value());
     match stored_schema {
-        Some(5) => {}
+        Some(6) => {}
         Some(_) => {
             return Err(StoreError::Config(
-                "store schema is not protocol v5; migrate or use a new directory",
+                "store schema is not protocol v6; migrate or use a new directory",
             ));
         }
         None if populated => {
             return Err(StoreError::Config(
-                "unmarked pre-v5 store contains data; migrate or use a new directory",
+                "unmarked pre-v6 store contains data; migrate or use a new directory",
             ));
         }
         None => {
-            schema.insert(&0, &5)?;
+            schema.insert(&0, &6)?;
         }
     }
     Ok(())
@@ -2189,9 +2628,9 @@ mod tests {
     use redb::Database;
 
     #[test]
-    fn populated_unmarked_stores_are_not_reinterpreted_as_v5() {
+    fn populated_unmarked_stores_are_not_reinterpreted_as_v6() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::create(directory.path().join("pre-v5.redb")).unwrap();
+        let database = Database::create(directory.path().join("pre-v6.redb")).unwrap();
         let locator = Locator::from_bytes([0x91; 32]);
 
         let txn = database.begin_write().unwrap();
@@ -2203,12 +2642,12 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v5"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v6"))
         );
     }
 
     #[test]
-    fn a_non_v5_schema_marker_is_rejected() {
+    fn a_non_v6_schema_marker_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::create(directory.path().join("wrong-schema.redb")).unwrap();
 
@@ -2218,7 +2657,7 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v5"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v6"))
         );
     }
 
@@ -2240,6 +2679,7 @@ mod tests {
             authorities: Vec::new(),
             payload_len: 64,
             control_anchor: None,
+            history_objects: 0,
         };
 
         let txn = database.begin_write().unwrap();

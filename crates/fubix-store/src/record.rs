@@ -43,6 +43,11 @@ pub struct ObjectRecord {
     pub payload_len: u32,
     /// Stable current-management anchor for a child object.
     pub control_anchor: Option<fubix_proto::ids::Locator>,
+    /// Number of revision/visibility permits ever issued for this Drop.
+    ///
+    /// Reservations are monotonic, including abandoned creates, so concurrency
+    /// cannot oversubscribe the protocol traversal budget.
+    pub history_objects: u32,
 }
 
 impl ObjectRecord {
@@ -76,7 +81,7 @@ impl ObjectRecord {
 
 impl Encode for ObjectRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(9);
+        let mut map = writer.map(10);
         self.kind.encode(map.key(1));
         map.key(2).uint(self.generation);
         self.created_at.encode(map.key(3));
@@ -95,6 +100,7 @@ impl Encode for ObjectRecord {
             None => map.key(9).null(),
             Some(locator) => locator.encode(map.key(9)),
         }
+        map.key(10).uint(u64::from(self.history_objects));
         map.finish();
     }
 }
@@ -114,6 +120,7 @@ impl Decode for ObjectRecord {
             .collect(ServerAuthority::decode)?;
         let payload_len = map.key(8)?.u32()?;
         let control_anchor = map.key(9)?.option(fubix_proto::ids::Locator::decode)?;
+        let history_objects = map.key(10)?.u32()?;
         map.end()?;
         Ok(Self {
             kind,
@@ -125,6 +132,7 @@ impl Decode for ObjectRecord {
             authorities,
             payload_len,
             control_anchor,
+            history_objects,
         })
     }
 }
@@ -459,9 +467,11 @@ mod tests {
             authorities: vec![ServerAuthority {
                 grant_id: ROOT_GRANT_ID,
                 grant_hash: fubix_proto::crypto::Digest::default(),
+                envelope: None,
                 parent_grant_hash: None,
                 depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
                 public_key: key,
+                delegate_persona: Some(key),
                 rights: Rights::CONTROLLER,
                 valid_from: CREATED,
                 valid_until: CREATED.saturating_add(fubix_proto::time::Duration::from_days(30)),
@@ -469,6 +479,7 @@ mod tests {
             }],
             payload_len: 4096,
             control_anchor: None,
+            history_objects: 0,
         }
     }
 

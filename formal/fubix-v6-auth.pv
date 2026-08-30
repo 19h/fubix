@@ -1,0 +1,104 @@
+(* Protocol-v6 correspondence model: arbitrary authorized inputs are accepted
+   only after exact durable child, transition, ACL, and Grant-envelope checks. *)
+
+type key.
+type pubkey.
+
+fun pk(key): pubkey.
+fun sign(bitstring, key): bitstring.
+fun child(bitstring, bitstring, bitstring, bitstring): bitstring.
+fun transition(bitstring, bitstring, bitstring, bitstring, bitstring): bitstring.
+fun grantEnvelope(bitstring, bitstring, pubkey, pubkey): bitstring.
+fun authoritySet(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: key; checksign(sign(m, k), pk(k)) = m.
+
+event ChildPermitted(bitstring, bitstring, bitstring, bitstring).
+event ChildPersisted(bitstring, bitstring, bitstring, bitstring).
+event TransitionAccepted(bitstring, bitstring, bitstring, bitstring, bitstring, bitstring).
+event GrantCountersigned(bitstring, bitstring, pubkey, pubkey).
+event GrantInstalled(bitstring, bitstring, pubkey, pubkey).
+event AuthorityCommitted(bitstring, bitstring, bitstring, pubkey, pubkey).
+
+free net: channel.
+free durable: channel [private].
+free scope: bitstring.
+free rootApi: key [private].
+free rootPersona: key [private].
+
+let Store =
+  in(durable, (manifest: bitstring, heads: bitstring, visibility: bitstring));
+
+  (* The adversary controls every proposed child field. The request signature
+     proves authority, while the durable permit records the exact observed Head. *)
+  in(net, (childId: bitstring, parents: bitstring, childBody: bitstring,
+           childSignature: bitstring));
+  let (=child(scope, manifest, parents, childBody)) =
+      checksign(childSignature, pk(rootApi)) in
+  event ChildPermitted(childId, parents, heads, manifest);
+  out(durable, (childId, parents, heads, visibility, manifest, childBody));
+
+  in(durable, (=childId, =parents, =heads, =visibility, =manifest, =childBody));
+  event ChildPersisted(childId, parents, heads, manifest);
+
+  (* A Head change consumes that same durable child and exact before/after
+     relation token. Random tips, parentless edits, omitted merge parents, and
+     stale visibility parents cannot match this pattern. *)
+  in(net, (kind: bitstring, nextHeads: bitstring, nextVisibility: bitstring,
+           relation: bitstring, transitionSignature: bitstring));
+  let (=transition(childId, manifest, heads, nextHeads, relation)) =
+      checksign(transitionSignature, pk(rootApi)) in
+  event TransitionAccepted(childId, parents, manifest, heads, nextHeads, relation);
+
+  (* Full public countersigned evidence precedes the one canonical ACL
+     commitment. A bare authority summary has no matching durable envelope. *)
+  in(net, (grantId: bitstring, grantHash: bitstring, delegateApi: pubkey,
+           delegatePersona: pubkey, acceptance: bitstring));
+  let (=grantEnvelope(grantId, grantHash, delegateApi, delegatePersona)) =
+      checksign(acceptance, delegatePersona) in
+  event GrantCountersigned(grantId, grantHash, delegateApi, delegatePersona);
+  out(durable, (grantId, grantHash, delegateApi, delegatePersona));
+
+  in(durable, (=grantId, =grantHash, =delegateApi, =delegatePersona));
+  event GrantInstalled(grantId, grantHash, delegateApi, delegatePersona);
+  in(net, (acl: bitstring, aclCommitment: bitstring));
+  let (=authoritySet(acl, grantHash)) = aclCommitment in
+  event AuthorityCommitted(acl, grantId, grantHash, delegateApi, delegatePersona).
+
+let Honest =
+  new manifest: bitstring;
+  new heads: bitstring;
+  new visibility: bitstring;
+  out(durable, (manifest, heads, visibility));
+  new childId: bitstring;
+  new parents: bitstring;
+  new childBody: bitstring;
+  out(net, (childId, parents, childBody,
+            sign(child(scope, manifest, parents, childBody), rootApi)));
+  new nextHeads: bitstring;
+  new nextVisibility: bitstring;
+  new relation: bitstring;
+  out(net, ("edit", nextHeads, nextVisibility, relation,
+            sign(transition(childId, manifest, heads, nextHeads, relation), rootApi)));
+  new grantId: bitstring;
+  new grantHash: bitstring;
+  new delegateApiKey: key;
+  new delegatePersonaKey: key;
+  out(net, (grantId, grantHash, pk(delegateApiKey), pk(delegatePersonaKey),
+            sign(grantEnvelope(grantId, grantHash, pk(delegateApiKey),
+                               pk(delegatePersonaKey)), delegatePersonaKey)));
+  new acl: bitstring;
+  out(net, (acl, authoritySet(acl, grantHash))).
+
+query c: bitstring, p: bitstring, h: bitstring, m: bitstring;
+  event(ChildPersisted(c, p, h, m)) ==> event(ChildPermitted(c, p, h, m)).
+query c: bitstring, p: bitstring, m: bitstring, h: bitstring,
+      n: bitstring, r: bitstring;
+  event(TransitionAccepted(c, p, m, h, n, r)) ==> event(ChildPersisted(c, p, h, m)).
+query g: bitstring, d: bitstring, a: pubkey, p: pubkey;
+  event(GrantInstalled(g, d, a, p)) ==> event(GrantCountersigned(g, d, a, p)).
+query aclValue: bitstring, grantId: bitstring, g: bitstring,
+      api: pubkey, persona: pubkey;
+  event(AuthorityCommitted(aclValue, grantId, g, api, persona)) ==>
+    event(GrantInstalled(grantId, g, api, persona)).
+
+process (!Store | !Honest)

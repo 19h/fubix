@@ -44,8 +44,9 @@ use fubix_proto::ids::{EventId, GrantId, Locator, ROOT_GRANT_ID, RevisionId};
 use fubix_proto::keys::{DropSecrets, LocatorKey, PersonaKeys};
 use fubix_proto::objects::{
     AttributionMode, Audience, Checkpoint, ChildContext, Discriminator, Document, DocumentPatch,
-    EpochCutover, GrantRecord, HeadChange, HeadState, ObjectHeader, ObjectKind, PayloadKind,
-    PriorHistoryPolicy, Revision, RevisionBody, SealedObject, VisibilityBody, VisibilityEvent,
+    EpochCutover, GrantAuthorityPolicy, GrantRecord, HeadChange, HeadState, HeadTransition,
+    MAX_HISTORY_OBJECTS, ObjectHeader, ObjectKind, PayloadKind, PriorHistoryPolicy, Revision,
+    RevisionBody, SealedObject, TransitionKind, TransitionRef, VisibilityBody, VisibilityEvent,
     VisibilityMark, VisibilityTimeSource,
 };
 use fubix_proto::padding::Profile;
@@ -53,7 +54,7 @@ use fubix_proto::rights::Rights;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::suite::Version;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
-use fubix_proto::wire::{Operation, ServerAuthority, StoredObject};
+use fubix_proto::wire::{Operation, ServerAuthority, StoredObject, body_hash};
 
 use crate::error::{ClientError, Result};
 use crate::session::Session;
@@ -63,7 +64,7 @@ use crate::session::Session;
 /// A bound, not a limit on history: it stops a hostile or corrupt graph from
 /// making a client walk forever, and it is far above any history a 180-day Drop
 /// can accumulate at a sane edit rate.
-pub const MAX_TRAVERSAL: usize = 4096;
+pub const MAX_TRAVERSAL: usize = MAX_HISTORY_OBJECTS as usize;
 
 /// Revisions between full snapshots.
 ///
@@ -117,6 +118,20 @@ pub struct RevisionView {
     pub is_head: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ChildEvidence {
+    kind: ObjectKind,
+    locator: Locator,
+    ciphertext: Digest,
+    parents: Vec<Digest>,
+    visibility_parent: Option<Digest>,
+    parent_manifest: Digest,
+    parent_generation: u64,
+    grant_id: GrantId,
+    grant_commitment: Digest,
+    key_epoch: u32,
+}
+
 impl RevisionView {
     /// The author's claimed time. Client-asserted and forgeable by the author.
     pub const fn client_time(&self) -> Timestamp {
@@ -140,6 +155,7 @@ pub struct Drop<'a> {
     revisions: BTreeMap<Digest, Revision>,
     visibility: BTreeMap<Digest, Audience>,
     events: Vec<VisibilityEvent>,
+    child_evidence: BTreeMap<Digest, ChildEvidence>,
     options: DropOptions,
 }
 
@@ -225,6 +241,7 @@ impl<'a> Drop<'a> {
             revisions: BTreeMap::new(),
             visibility: BTreeMap::new(),
             events: Vec::new(),
+            child_evidence: BTreeMap::new(),
             options,
         };
         let revision_hash = drop
@@ -277,6 +294,7 @@ impl<'a> Drop<'a> {
             revisions: BTreeMap::new(),
             visibility: BTreeMap::new(),
             events: Vec::new(),
+            child_evidence: BTreeMap::new(),
             options,
         };
         drop.load_history().await?;
@@ -306,6 +324,7 @@ impl<'a> Drop<'a> {
         self.revisions.clear();
         self.visibility.clear();
         self.events.clear();
+        self.child_evidence.clear();
         self.load_history().await
     }
 
@@ -502,8 +521,12 @@ impl<'a> Drop<'a> {
         kind: PayloadKind,
         payload: Vec<u8>,
     ) -> Result<Digest> {
-        let expected_parents = parents.clone();
         let hash = self.write_new_revision(parents, kind, payload).await?;
+        let expected_parents = self
+            .child_evidence
+            .get(&hash)
+            .map(|evidence| evidence.parents.clone())
+            .ok_or(ClientError::IncompleteHistory)?;
         let next = self.head.advance(|state| {
             if state.heads == expected_parents {
                 state.heads = vec![hash];
@@ -525,9 +548,15 @@ impl<'a> Drop<'a> {
                     .get(&hash)
                     .cloned()
                     .ok_or(ClientError::IncompleteHistory)?;
+                let orphan_evidence = self
+                    .child_evidence
+                    .get(&hash)
+                    .cloned()
+                    .ok_or(ClientError::IncompleteHistory)?;
                 loop {
                     self.refresh().await?;
                     self.revisions.insert(hash, orphan.clone());
+                    self.child_evidence.insert(hash, orphan_evidence.clone());
                     let next = self.head.advance(|state| {
                         state.heads.push(hash);
                         state.heads.sort_unstable();
@@ -548,11 +577,23 @@ impl<'a> Drop<'a> {
     async fn write_new_revision(
         &mut self,
         mut parents: Vec<Digest>,
-        kind: PayloadKind,
-        payload: Vec<u8>,
+        mut kind: PayloadKind,
+        mut payload: Vec<u8>,
     ) -> Result<Digest> {
         parents.sort_unstable();
         parents.dedup();
+        let intended = match kind {
+            PayloadKind::Snapshot => Document::from_canonical(&payload).ok(),
+            PayloadKind::Patch => parents
+                .first()
+                .and_then(|parent| self.document_at(*parent).ok())
+                .and_then(|base| {
+                    DocumentPatch::from_canonical(&payload)
+                        .ok()?
+                        .apply(&base)
+                        .ok()
+                }),
+        };
         for attempt in 0..2 {
             match self
                 .write_new_revision_once(
@@ -564,7 +605,15 @@ impl<'a> Drop<'a> {
                 .await
             {
                 Ok(hash) => return Ok(hash),
-                Err(ClientError::Unavailable) if attempt == 0 => self.refresh().await?,
+                Err(ClientError::Unavailable) if attempt == 0 => {
+                    self.refresh().await?;
+                    if parents != self.head.heads {
+                        let document = intended.as_ref().ok_or(ClientError::IncompleteHistory)?;
+                        parents.clone_from(&self.head.heads);
+                        kind = PayloadKind::Snapshot;
+                        payload = document.to_canonical();
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -606,7 +655,7 @@ impl<'a> Drop<'a> {
             &epoch_key,
         )?;
         let hash = revision.hash();
-        write_revision(
+        let evidence = write_revision(
             self.session,
             &self.locator_key()?,
             &revision,
@@ -620,6 +669,7 @@ impl<'a> Drop<'a> {
         )
         .await?;
         self.revisions.insert(hash, revision);
+        self.child_evidence.insert(hash, evidence);
         Ok(hash)
     }
 
@@ -750,6 +800,7 @@ impl<'a> Drop<'a> {
             0,
             &event,
         )?;
+        let ciphertext = body_hash(&sealed.to_canonical());
         self.session
             .create(
                 ObjectKind::Visibility,
@@ -770,6 +821,21 @@ impl<'a> Drop<'a> {
                 self.head.expiry,
             )
             .await?;
+        self.child_evidence.insert(
+            hash,
+            ChildEvidence {
+                kind: ObjectKind::Visibility,
+                locator,
+                ciphertext,
+                parents: Vec::new(),
+                visibility_parent: event.body.parent,
+                parent_manifest: event.body.parent_manifest,
+                parent_generation: event.body.parent_generation,
+                grant_id: event.body.grant_id,
+                grant_commitment: event.body.grant_commitment,
+                key_epoch: event.body.key_epoch,
+            },
+        );
 
         let next = self.head.advance(|state| state.visibility_tip = Some(hash));
         self.commit(Operation::HeadVisibility, next).await?;
@@ -962,8 +1028,17 @@ impl<'a> Drop<'a> {
         if self.grant_id() != ROOT_GRANT_ID {
             return Err(ClientError::Unauthorized);
         }
+        if grant.offer.version != self.head.version
+            || grant.offer.target != fubix_proto::objects::TargetScope::Drop(self.capability.scope)
+            || grant.offer.attribution != self.head.attribution
+            || grant.offer.content_key_epoch != self.head.key_epoch
+        {
+            return Err(ClientError::Verification(
+                "Grant policy does not match the current Drop".into(),
+            ));
+        }
         grant.verify(None, self.capability.rights, self.session.now())?;
-        self.record_grant(grant.record()).await
+        self.install_verified_grant(grant).await
     }
 
     /// Installs a nested Grant after verifying it against its authenticated,
@@ -974,6 +1049,15 @@ impl<'a> Drop<'a> {
         parent: &fubix_proto::objects::Grant,
     ) -> Result<()> {
         self.capability.require(Rights::DELEGATE)?;
+        if grant.offer.version != self.head.version
+            || grant.offer.target != fubix_proto::objects::TargetScope::Drop(self.capability.scope)
+            || grant.offer.attribution != self.head.attribution
+            || grant.offer.content_key_epoch != self.head.key_epoch
+        {
+            return Err(ClientError::Verification(
+                "Grant policy does not match the current Drop".into(),
+            ));
+        }
         self.head
             .grant(parent.record().grant_id)
             .filter(|record| !record.revoked && record.grant_hash == parent.hash())
@@ -981,12 +1065,52 @@ impl<'a> Drop<'a> {
                 ClientError::Verification("parent Grant is not current on this Drop".into())
             })?;
         grant.verify(Some(parent), self.capability.rights, self.session.now())?;
-        self.record_grant(grant.record()).await
+        self.install_verified_grant(grant).await
     }
 
-    /// Records a Grant against the Drop and registers its key with the service.
-    pub async fn record_grant(&mut self, record: GrantRecord) -> Result<()> {
+    /// Persists the exact countersigned evidence before registering its derived
+    /// authority. No API accepts a caller-constructed summary record.
+    async fn install_verified_grant(&mut self, grant: &fubix_proto::objects::Grant) -> Result<()> {
         self.capability.require(Rights::DELEGATE)?;
+        let manifest = self.head_manifest()?;
+        let locator_key = self.locator_key()?;
+        let locator = locator_key.grant(grant.hash());
+        let authorizer = self
+            .head
+            .grant(self.grant_id())
+            .ok_or(ClientError::Unauthorized)?;
+        let sealed = fubix_proto::objects::seal_grant_envelope(
+            ObjectHeader::new(
+                grant.offer.version,
+                ObjectKind::GrantEnvelope,
+                grant.offer.content_key_epoch,
+                Discriminator::from_id(grant.offer.grant_id.to_bytes()),
+            )
+            .with_child_context(ChildContext {
+                anchor: self.locator()?,
+                scope: self.capability.scope,
+                head_manifest: manifest,
+                head_generation: self.head.generation,
+                grant_id: self.grant_id(),
+                grant_commitment: authorizer.attribution_commitment(),
+            }),
+            locator,
+            &locator_key,
+            grant,
+        )?;
+        self.session
+            .create(
+                ObjectKind::GrantEnvelope,
+                locator,
+                sealed,
+                Vec::new(),
+                Some((self.locator()?, self.head.generation, manifest)),
+                &self.authority_seed()?.signing_key(),
+                self.grant_id(),
+                self.head.expiry,
+            )
+            .await?;
+        let record = grant.record().with_envelope(locator);
         let next = self.head.advance(|state| state.grants.push(record));
         self.commit(Operation::HeadDelegate, next).await.map(|_| ())
     }
@@ -1123,7 +1247,16 @@ impl<'a> Drop<'a> {
     }
 
     /// Writes a new Head, refreshing on conflict so the caller sees a live error.
-    async fn commit(&mut self, operation: Operation, next: HeadState) -> Result<Timestamp> {
+    async fn commit(&mut self, operation: Operation, mut next: HeadState) -> Result<Timestamp> {
+        if matches!(
+            operation,
+            Operation::HeadEdit
+                | Operation::HeadMerge
+                | Operation::HeadVisibility
+                | Operation::HeadRotate
+        ) {
+            next.transition = Some(self.write_transition(operation, &next).await?);
+        }
         next.validate()
             .map_err(|error| ClientError::Verification(error.to_string()))?;
         let locator = self.locator()?;
@@ -1182,6 +1315,108 @@ impl<'a> Drop<'a> {
         self.head.expiry = accepted.expiry;
         self.head_sealed = accepted_sealed;
         Ok(accepted.expiry)
+    }
+
+    async fn write_transition(
+        &self,
+        operation: Operation,
+        next: &HeadState,
+    ) -> Result<TransitionRef> {
+        let child_digest = match operation {
+            Operation::HeadVisibility => next
+                .visibility_tip
+                .filter(|tip| Some(*tip) != self.head.visibility_tip),
+            Operation::HeadEdit => next
+                .heads
+                .iter()
+                .find(|digest| self.head.heads.binary_search(digest).is_err())
+                .copied(),
+            Operation::HeadMerge | Operation::HeadRotate => next.heads.first().copied(),
+            _ => None,
+        }
+        .ok_or_else(|| ClientError::Verification("Head transition has no exact child".into()))?;
+        let evidence = self
+            .child_evidence
+            .get(&child_digest)
+            .ok_or(ClientError::IncompleteHistory)?;
+        if evidence.grant_id != self.grant_id() {
+            return Err(ClientError::Unauthorized);
+        }
+        let kind = match operation {
+            Operation::HeadEdit if self.head.heads.is_empty() => TransitionKind::GenesisRevision,
+            Operation::HeadEdit if next.heads.len() > 1 => TransitionKind::BranchAdd,
+            Operation::HeadEdit => TransitionKind::Edit,
+            Operation::HeadMerge => TransitionKind::Merge,
+            Operation::HeadRotate => TransitionKind::Rotate,
+            Operation::HeadVisibility => TransitionKind::Visibility,
+            _ => {
+                return Err(ClientError::Verification(
+                    "operation has no semantic transition certificate".into(),
+                ));
+            }
+        };
+        let predecessor_manifest = self.head_manifest()?;
+        let transition = HeadTransition {
+            version: self.head.version,
+            scope: self.capability.scope,
+            kind,
+            predecessor_manifest,
+            predecessor_generation: self.head.generation,
+            prior_heads: self.head.heads.clone(),
+            next_heads: next.heads.clone(),
+            prior_visibility: self.head.visibility_tip,
+            next_visibility: next.visibility_tip,
+            child_kind: evidence.kind,
+            child_locator: evidence.locator,
+            child_digest,
+            child_ciphertext: evidence.ciphertext,
+            child_parents: evidence.parents.clone(),
+            visibility_parent: evidence.visibility_parent,
+            child_parent_manifest: evidence.parent_manifest,
+            child_parent_generation: evidence.parent_generation,
+            previous: self.head.transition,
+            grant_id: evidence.grant_id,
+            grant_commitment: evidence.grant_commitment,
+            key_epoch: evidence.key_epoch,
+            nonce: fubix_proto::ids::RequestNonce::random()?,
+        };
+        transition
+            .validate()
+            .map_err(|error| ClientError::Verification(error.to_string()))?;
+        let locator_key = self.locator_key()?;
+        let reference = transition.reference(locator_key.transition(transition.commitment()));
+        let sealed = fubix_proto::objects::seal_transition(
+            ObjectHeader::new(
+                self.head.version,
+                ObjectKind::HeadTransition,
+                transition.key_epoch,
+                Discriminator::from_id(transition.nonce.to_bytes()),
+            )
+            .with_child_context(ChildContext {
+                anchor: self.locator()?,
+                scope: self.capability.scope,
+                head_manifest: predecessor_manifest,
+                head_generation: self.head.generation,
+                grant_id: transition.grant_id,
+                grant_commitment: transition.grant_commitment,
+            }),
+            reference.locator,
+            &locator_key,
+            &transition,
+        )?;
+        self.session
+            .create(
+                ObjectKind::HeadTransition,
+                reference.locator,
+                sealed,
+                Vec::new(),
+                Some((self.locator()?, self.head.generation, predecessor_manifest)),
+                &self.authority_seed()?.signing_key(),
+                self.grant_id(),
+                self.head.expiry,
+            )
+            .await?;
+        Ok(reference)
     }
 
     #[expect(
@@ -1262,6 +1497,21 @@ impl<'a> Drop<'a> {
             } else if !full_history && history_floor.is_some() && revision.body.parents.is_empty() {
                 return Err(ClientError::Tampered);
             }
+            self.child_evidence.insert(
+                hash,
+                ChildEvidence {
+                    kind: ObjectKind::Revision,
+                    locator,
+                    ciphertext: body_hash(&stored.payload.to_canonical()),
+                    parents: revision.body.parents.clone(),
+                    visibility_parent: None,
+                    parent_manifest: revision.body.parent_manifest,
+                    parent_generation: revision.body.parent_generation,
+                    grant_id: revision.body.grant_id,
+                    grant_commitment: revision.body.grant_commitment,
+                    key_epoch: revision.body.key_epoch,
+                },
+            );
             self.revisions.insert(hash, revision.clone());
             if at_floor && !full_history {
                 continue;
@@ -1320,8 +1570,29 @@ impl<'a> Drop<'a> {
                     &self.head.grants,
                 )
                 .map_err(|error| ClientError::Verification(error.to_string()))?;
+            self.child_evidence.insert(
+                hash,
+                ChildEvidence {
+                    kind: ObjectKind::Visibility,
+                    locator,
+                    ciphertext: body_hash(&stored.payload.to_canonical()),
+                    parents: Vec::new(),
+                    visibility_parent: event.body.parent,
+                    parent_manifest: event.body.parent_manifest,
+                    parent_generation: event.body.parent_generation,
+                    grant_id: event.body.grant_id,
+                    grant_commitment: event.body.grant_commitment,
+                    key_epoch: event.body.key_epoch,
+                },
+            );
             if !self.revisions.contains_key(&event.body.target) {
-                return Err(ClientError::Tampered);
+                // A full-history holder can legitimately act on a revision
+                // below the epoch floor. That target is intentionally absent
+                // from a current-epoch-only view, so the event has no effect in
+                // that view. All unscoped paths continue to fail closed.
+                if full_history || cutover.is_none() {
+                    return Err(ClientError::Tampered);
+                }
             }
             cursor = event.body.parent;
             events.push(event);
@@ -1371,10 +1642,12 @@ impl<'a> Drop<'a> {
                 if event.body.parent != previous {
                     return Err(ClientError::Tampered);
                 }
-                if event.body.hidden {
-                    state.insert(event.body.target, event.body.audience);
-                } else {
-                    state.remove(&event.body.target);
+                if self.revisions.contains_key(&event.body.target) {
+                    if event.body.hidden {
+                        state.insert(event.body.target, event.body.audience);
+                    } else {
+                        state.remove(&event.body.target);
+                    }
                 }
                 previous = Some(event.hash());
             }
@@ -1384,6 +1657,118 @@ impl<'a> Drop<'a> {
             self.visibility = state;
         }
         self.events = events;
+        self.verify_transition_chain(full_history).await?;
+        Ok(())
+    }
+
+    async fn verify_transition_chain(&self, full_history: bool) -> Result<()> {
+        let Some(mut cursor) = self.head.transition else {
+            return if self.head.heads.is_empty() && self.head.visibility_tip.is_none() {
+                Ok(())
+            } else {
+                Err(ClientError::Tampered)
+            };
+        };
+        let locator_key = self.locator_key()?;
+        let mut seen = BTreeSet::new();
+        let mut first = true;
+        let mut chain = Vec::new();
+        let current_manifest = self
+            .head_sealed
+            .header
+            .head_manifest
+            .ok_or(ClientError::Tampered)?;
+        loop {
+            if !seen.insert(cursor.commitment) || seen.len() > MAX_TRAVERSAL {
+                return Err(ClientError::Tampered);
+            }
+            let stored = self
+                .session
+                .fetch(cursor.locator)
+                .await?
+                .ok_or(ClientError::IncompleteHistory)?;
+            let transition = fubix_proto::objects::open_transition(
+                &stored.payload,
+                cursor.locator,
+                &locator_key,
+                cursor,
+                self.capability.scope,
+            )?;
+            if first
+                && (transition.next_heads != self.head.heads
+                    || transition.next_visibility != self.head.visibility_tip
+                    || transition.predecessor_generation >= self.head.generation)
+            {
+                return Err(ClientError::Tampered);
+            }
+            if first
+                && matches!(
+                    current_manifest.change,
+                    HeadChange::Selection | HeadChange::Visibility | HeadChange::EpochCutover
+                )
+                && (current_manifest.previous != Some(transition.predecessor_manifest)
+                    || current_manifest.generation
+                        != transition.predecessor_generation.saturating_add(1))
+            {
+                return Err(ClientError::Tampered);
+            }
+            first = false;
+            if chain.last().is_some_and(|newer: &HeadTransition| {
+                newer.prior_heads != transition.next_heads
+                    || newer.prior_visibility != transition.next_visibility
+                    || newer.predecessor_generation <= transition.predecessor_generation
+            }) {
+                return Err(ClientError::Tampered);
+            }
+            let evidence = self
+                .child_evidence
+                .get(&transition.child_digest)
+                .ok_or(ClientError::IncompleteHistory)?;
+            if evidence.kind != transition.child_kind
+                || evidence.locator != transition.child_locator
+                || evidence.ciphertext != transition.child_ciphertext
+                || evidence.parents != transition.child_parents
+                || evidence.visibility_parent != transition.visibility_parent
+                || evidence.parent_manifest != transition.child_parent_manifest
+                || evidence.parent_generation != transition.child_parent_generation
+                || evidence.grant_id != transition.grant_id
+                || evidence.grant_commitment != transition.grant_commitment
+                || evidence.key_epoch != transition.key_epoch
+            {
+                return Err(ClientError::Tampered);
+            }
+            chain.push(transition.clone());
+            let scoped_floor = !full_history
+                && transition.kind == TransitionKind::Rotate
+                && self
+                    .head
+                    .cutover
+                    .as_ref()
+                    .is_some_and(|cutover| cutover.history_floor == transition.child_digest);
+            if scoped_floor {
+                break;
+            }
+            match transition.previous {
+                Some(previous) => cursor = previous,
+                None if transition.kind == TransitionKind::GenesisRevision => break,
+                None => return Err(ClientError::Tampered),
+            }
+        }
+        Self::verify_branch_origins(&chain)
+    }
+
+    fn verify_branch_origins(chain: &[HeadTransition]) -> Result<()> {
+        for (index, transition) in chain.iter().enumerate() {
+            if transition.kind == TransitionKind::BranchAdd
+                && !chain[index.saturating_add(1)..].iter().any(|older| {
+                    older.next_heads == transition.child_parents
+                        && older.predecessor_generation.saturating_add(1)
+                            <= transition.child_parent_generation
+                })
+            {
+                return Err(ClientError::Tampered);
+            }
+        }
         Ok(())
     }
 
@@ -1419,17 +1804,7 @@ impl<'a> Drop<'a> {
 
 /// The service-visible form of a Grant record.
 fn authority_from(record: &GrantRecord) -> ServerAuthority {
-    ServerAuthority {
-        grant_id: record.grant_id,
-        grant_hash: record.grant_hash,
-        parent_grant_hash: record.parent,
-        depth: record.depth,
-        public_key: record.api_public_key,
-        rights: record.rights,
-        valid_from: record.valid_from,
-        valid_until: record.valid_until,
-        revoked: record.revoked,
-    }
+    record.server_authority()
 }
 
 #[expect(
@@ -1495,7 +1870,7 @@ async fn write_revision(
     expiry: Timestamp,
     head_generation: u64,
     head_manifest: Digest,
-) -> Result<Locator> {
+) -> Result<ChildEvidence> {
     let hash = revision.hash();
     let locator = locator_key.revision(hash);
     let sealed = fubix_proto::objects::seal(
@@ -1519,6 +1894,7 @@ async fn write_revision(
         0,
         revision,
     )?;
+    let ciphertext = body_hash(&sealed.to_canonical());
     session
         .create(
             ObjectKind::Revision,
@@ -1531,9 +1907,24 @@ async fn write_revision(
             expiry,
         )
         .await?;
-    Ok(locator)
+    Ok(ChildEvidence {
+        kind: ObjectKind::Revision,
+        locator,
+        ciphertext,
+        parents: revision.body.parents.clone(),
+        visibility_parent: None,
+        parent_manifest: revision.body.parent_manifest,
+        parent_generation: revision.body.parent_generation,
+        grant_id: revision.body.grant_id,
+        grant_commitment: revision.body.grant_commitment,
+        key_epoch: revision.body.key_epoch,
+    })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "clean fetch verifies the Head, exact ACL, and every public Grant envelope as one boundary"
+)]
 async fn fetch_head(
     session: &Session,
     capability: &Capability,
@@ -1544,7 +1935,7 @@ async fn fetch_head(
         .await?
         .ok_or(ClientError::Unavailable)?;
     let locator_key = capability.content.locator_key()?;
-    let head =
+    let mut head =
         fubix_proto::objects::open_head(&stored.payload, locator, &locator_key, capability.scope)?;
 
     // The service reports the generation it holds; the Head reports the
@@ -1559,18 +1950,88 @@ async fn fetch_head(
     {
         return Err(ClientError::Tampered);
     }
-    let expected_authorities: Vec<ServerAuthority> = head
-        .grants
-        .iter()
-        .map(|record| {
-            let mut authority = authority_from(record);
-            authority.valid_until = authority.valid_until.min(head.expiry);
-            authority
-        })
-        .collect();
-    if stored.authorities != expected_authorities {
+    let manifest = stored
+        .payload
+        .header
+        .head_manifest
+        .ok_or(ClientError::Tampered)?;
+    if manifest.authority_commitment
+        != fubix_proto::wire::canonical_authority_set_hash(&stored.authorities)
+        || stored
+            .authorities
+            .iter()
+            .all(|authority| authority.grant_id != ROOT_GRANT_ID)
+        || stored
+            .authorities
+            .windows(2)
+            .any(|pair| pair[0].grant_id >= pair[1].grant_id)
+        || stored
+            .authorities
+            .iter()
+            .find(|authority| authority.grant_id == manifest.authorizer)
+            .is_none_or(|authority| authority.public_key != manifest.authorizer_key)
+    {
         return Err(ClientError::Tampered);
     }
+    let root = stored
+        .authorities
+        .iter()
+        .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+        .ok_or(ClientError::Tampered)?;
+    let mut grants = Vec::with_capacity(stored.authorities.len());
+    for authority in &stored.authorities {
+        if authority.grant_id == ROOT_GRANT_ID {
+            if authority.envelope.is_some()
+                || authority.grant_hash != Digest::default()
+                || authority.parent_grant_hash.is_some()
+            {
+                return Err(ClientError::Tampered);
+            }
+        } else {
+            let envelope = authority.envelope.ok_or(ClientError::Tampered)?;
+            let stored_grant = session
+                .fetch(envelope)
+                .await?
+                .ok_or(ClientError::IncompleteHistory)?;
+            let grant = fubix_proto::objects::open_grant_envelope(
+                &stored_grant.payload,
+                envelope,
+                &locator_key,
+                capability.scope,
+            )?;
+            let parent = authority
+                .parent_grant_hash
+                .map_or(Some(root), |hash| {
+                    stored
+                        .authorities
+                        .iter()
+                        .find(|candidate| candidate.grant_hash == hash)
+                })
+                .ok_or(ClientError::Tampered)?;
+            grant.verify_for_authority(
+                (parent.grant_id != ROOT_GRANT_ID).then_some(parent),
+                GrantAuthorityPolicy {
+                    root_rights: root.rights,
+                    version: head.version,
+                    scope: capability.scope,
+                    attribution: head.attribution,
+                    current_epoch: head.key_epoch,
+                    now: grant.acceptance.accepted_at,
+                },
+            )?;
+            if grant.grantor_persona != parent.delegate_persona {
+                return Err(ClientError::Tampered);
+            }
+            let mut expected = grant.record().with_envelope(envelope);
+            expected.revoked = authority.revoked;
+            if expected.server_authority() != *authority {
+                return Err(ClientError::Tampered);
+            }
+        }
+        grants.push(GrantRecord::from_server_authority(authority));
+    }
+    head.grants = grants;
+    head.validate().map_err(|_| ClientError::Tampered)?;
     Ok((head, stored.payload))
 }
 

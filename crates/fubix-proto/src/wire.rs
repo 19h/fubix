@@ -11,11 +11,11 @@
 //! padded request body:
 //!
 //! ```text
-//! POST /v5/object/fetch
-//! POST /v5/object/create
-//! POST /v5/object/cas
-//! POST /v5/object/purge
-//! POST /v5/quota/redeem
+//! POST /v6/object/fetch
+//! POST /v6/object/create
+//! POST /v6/object/cas
+//! POST /v6/object/purge
+//! POST /v6/quota/redeem
 //! ```
 //!
 //! This reduces accidental retention. It does not hide anything from the running
@@ -32,7 +32,7 @@
 //! hash, the requested expiry, the Grant, and the key epoch:
 //!
 //! ```text
-//! request_signature = Sign(sk_grant_api, "drop-api-request-v5" || RequestContext)
+//! request_signature = Sign(sk_grant_api, "drop-api-request-v6" || RequestContext)
 //! ```
 //!
 //! A malicious server can still deny service or withhold state. It cannot
@@ -81,15 +81,15 @@ pub const MAX_PURGE_TOTAL_TARGETS: u32 = 65_536;
 /// The endpoint paths of §16.1.
 pub mod endpoint {
     /// Retrieve an object by locator.
-    pub const FETCH: &str = "/v5/object/fetch";
+    pub const FETCH: &str = "/v6/object/fetch";
     /// Create a new object.
-    pub const CREATE: &str = "/v5/object/create";
+    pub const CREATE: &str = "/v6/object/create";
     /// Compare-and-swap a mutable object.
-    pub const CAS: &str = "/v5/object/cas";
+    pub const CAS: &str = "/v6/object/cas";
     /// Purge ciphertext from active storage.
-    pub const PURGE: &str = "/v5/object/purge";
+    pub const PURGE: &str = "/v6/object/purge";
     /// Obtain the deployment's proof-of-work admission policy.
-    pub const QUOTA: &str = "/v5/quota/redeem";
+    pub const QUOTA: &str = "/v6/quota/redeem";
 }
 
 /// The operation a signed request authorises.
@@ -380,8 +380,13 @@ pub fn authority_set_hash(authorities: Option<&[ServerAuthority]>) -> Digest {
     map.finish();
     hash::tagged(
         labels::GRANT_HASH,
-        &[b"server-authority-set-v5", &writer.into_vec()],
+        &[b"server-authority-set-v6", &writer.into_vec()],
     )
+}
+
+/// Canonical commitment to an effective authority list.
+pub fn canonical_authority_set_hash(authorities: &[ServerAuthority]) -> Digest {
+    authority_set_hash(Some(authorities))
 }
 
 /// The canonical body a purge or delete signature covers.
@@ -476,12 +481,16 @@ pub struct ServerAuthority {
     pub grant_id: GrantId,
     /// Commitment to the complete Grant; zero only for the root authority.
     pub grant_hash: Digest,
+    /// Address of the complete immutable Grant evidence; absent only at root.
+    pub envelope: Option<Locator>,
     /// Commitment to the immediate parent Grant, if this is nested.
     pub parent_grant_hash: Option<Digest>,
     /// Remaining delegation depth.
     pub depth: u8,
     /// The public key request signatures are checked against.
     pub public_key: VerifyingKey,
+    /// Delegate Persona committed by the countersignature.
+    pub delegate_persona: Option<VerifyingKey>,
     /// Exactly what this key may do.
     pub rights: Rights,
     /// Not valid before.
@@ -504,7 +513,7 @@ impl ServerAuthority {
 
 impl Encode for ServerAuthority {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(9);
+        let mut map = writer.map(11);
         self.grant_id.encode(map.key(1));
         self.grant_hash.encode(map.key(2));
         match self.parent_grant_hash {
@@ -517,6 +526,14 @@ impl Encode for ServerAuthority {
         self.valid_from.encode(map.key(7));
         self.valid_until.encode(map.key(8));
         map.key(9).bool(self.revoked);
+        match self.envelope {
+            None => map.key(10).null(),
+            Some(locator) => locator.encode(map.key(10)),
+        }
+        match self.delegate_persona {
+            None => map.key(11).null(),
+            Some(persona) => persona.encode(map.key(11)),
+        }
         map.finish();
     }
 }
@@ -533,13 +550,17 @@ impl Decode for ServerAuthority {
         let valid_from = Timestamp::decode(map.key(7)?)?;
         let valid_until = Timestamp::decode(map.key(8)?)?;
         let revoked = map.key(9)?.bool()?;
+        let envelope = map.key(10)?.option(Locator::decode)?;
+        let delegate_persona = map.key(11)?.option(VerifyingKey::decode)?;
         map.end()?;
         Ok(Self {
             grant_id,
             grant_hash,
+            envelope,
             parent_grant_hash,
             depth,
             public_key,
+            delegate_persona,
             rights,
             valid_from,
             valid_until,
@@ -1316,9 +1337,11 @@ mod tests {
         let mut authority = ServerAuthority {
             grant_id: crate::ids::ROOT_GRANT_ID,
             grant_hash: Digest::default(),
+            envelope: None,
             parent_grant_hash: None,
             depth: crate::objects::grant::MAX_DELEGATION_DEPTH,
             public_key: signing_key(1).verifying_key(),
+            delegate_persona: Some(signing_key(1).verifying_key()),
             rights: Rights::EDITOR,
             valid_from: NOW,
             valid_until: Timestamp::from_secs(NOW.as_secs() + 100),
@@ -1338,9 +1361,11 @@ mod tests {
         let authority = ServerAuthority {
             grant_id: crate::ids::ROOT_GRANT_ID,
             grant_hash: Digest::default(),
+            envelope: None,
             parent_grant_hash: None,
             depth: crate::objects::grant::MAX_DELEGATION_DEPTH,
             public_key: key.verifying_key(),
+            delegate_persona: Some(key.verifying_key()),
             rights: Rights::CONTROLLER,
             valid_from: NOW,
             valid_until: Timestamp::from_secs(NOW.as_secs() + 100),
@@ -1503,7 +1528,7 @@ mod tests {
             endpoint::PURGE,
             endpoint::QUOTA,
         ] {
-            assert!(path.starts_with("/v5/"));
+            assert!(path.starts_with("/v6/"));
             assert!(!path.contains('{'));
             assert!(!path.contains(':'));
         }

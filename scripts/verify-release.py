@@ -17,7 +17,7 @@ manifest = json.loads(raw)
 canonical = json.dumps(manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii") + b"\n"
 if raw != canonical:
     raise SystemExit("release manifest is not canonical")
-if manifest.get("manifest_version") != 1 or manifest.get("protocol_version") != 5:
+if manifest.get("manifest_version") != 1 or manifest.get("protocol_version") != 6:
     raise SystemExit("unsupported release manifest")
 
 required = {

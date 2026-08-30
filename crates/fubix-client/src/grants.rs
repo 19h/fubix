@@ -162,11 +162,13 @@ impl Delegate {
     ) -> Result<(Grant, Capability)> {
         if offer.delegate_api_public_key != self.invitation.api_public_key
             || offer.invitation_id != self.invitation.invitation_id
+            || offer.version != self.invitation.version
         {
             return Err(ClientError::Verification(
                 "this offer was not made to this invitation".into(),
             ));
         }
+        self.invitation.verify(now)?;
 
         let capabilities = offer.unwrap_capabilities(&self.hpke_private)?;
         let acceptance = GrantAcceptance::sign(&offer, persona.signing_key(), now);

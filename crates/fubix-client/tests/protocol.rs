@@ -287,10 +287,10 @@ async fn patches_and_checkpoints_reconstruct_the_document() {
     assert_eq!(reader.document().unwrap(), document("v8"));
 }
 
-/// `A-24`, §6.2.5: concurrent edits branch rather than overwrite, and a merge
-/// preserves both.
+/// A stale sequential editor is rebased onto the exact tip observed during
+/// child authorization. A truly concurrent fork is exercised below.
 #[tokio::test]
-async fn concurrent_editors_branch_and_merge_without_loss() {
+async fn a_stale_editor_rebases_without_losing_history() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let capability_source = DropSecrets {
@@ -320,15 +320,14 @@ async fn concurrent_editors_branch_and_merge_without_loss() {
 
     // Both hold generation 2. Alice writes first.
     let alice_hash = alice.edit(&document("alice")).await.unwrap();
-    // Bob's original immutable revision loses the first CAS, then the client
-    // publishes that exact hash as a concurrent branch rather than creating a
-    // replacement edit.
+    // Bob refreshes when the service rejects stale child authorization and
+    // writes a snapshot whose exact parent is Alice's now-current tip.
     let bob_hash = bob.edit(&document("bob")).await.unwrap();
 
     // Nothing was lost: Alice's revision is still reachable in the history.
     alice.refresh().await.unwrap();
-    assert!(alice.is_forked());
-    assert!(alice.head().heads.contains(&alice_hash));
+    assert!(!alice.is_forked());
+    assert!(!alice.head().heads.contains(&alice_hash));
     assert!(alice.head().heads.contains(&bob_hash));
     let texts: Vec<String> = alice
         .history()
@@ -345,8 +344,8 @@ async fn concurrent_editors_branch_and_merge_without_loss() {
     assert!(texts.contains(&"bob".to_owned()));
     assert!(texts.contains(&"base".to_owned()));
 
-    // Rotation itself is a full-snapshot merge. It must collapse the live fork
-    // without choosing one editor's branch and discarding the other.
+    // Rotation preserves the current document while the pre-cutover root
+    // history still proves both sequential edits.
     let epoch = alice.rotate().await.unwrap();
     assert_eq!(epoch, 1);
     assert!(!alice.is_forked());
@@ -356,7 +355,6 @@ async fn concurrent_editors_branch_and_merge_without_loss() {
         .iter()
         .filter_map(|file| file.as_text())
         .collect();
-    assert!(merged_texts.contains(&"alice"));
     assert!(merged_texts.contains(&"bob"));
 
     let current = alice.capability().to_read_only(epoch).unwrap();
@@ -916,6 +914,36 @@ async fn rotation_moves_the_content_epoch_forward() {
         document("after rotation")
     );
     assert_eq!(current_reader.history().len(), 2);
+}
+
+/// A current-epoch reader evaluates post-cutover visibility against the
+/// authenticated cutover state and does not require the old revision body.
+#[tokio::test]
+async fn post_cutover_visibility_of_old_history_keeps_scoped_links_usable() {
+    let harness = harness();
+    let (_, secrets, persona) = owner_identity();
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("before rotation"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let old_revision = owner.head().heads[0];
+    let epoch = owner.rotate().await.unwrap();
+    owner
+        .hide(old_revision, fubix_proto::objects::Audience::Everyone)
+        .await
+        .unwrap();
+
+    let current = owner.capability().to_read_only(epoch).unwrap();
+    let scoped = Drop::open(&harness.session, current, PersonaKeys::generate().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(scoped.document().unwrap(), owner.document().unwrap());
+    assert_eq!(scoped.history().len(), 1);
 }
 
 /// Rotation cutovers keep current-state links bounded after the old 64-key

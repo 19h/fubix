@@ -21,7 +21,7 @@ pub(crate) const OFFER: &str = "fbxoff1";
 pub(crate) const GRANT: &str = "fbxgrt1";
 
 const CHECKSUM_LEN: usize = 4;
-const DOMAIN: &[u8] = b"fubix/cli-envelope-v5";
+const DOMAIN: &[u8] = b"fubix/cli-envelope-v6";
 
 /// Renders `value` as a typed, checksummed token.
 pub(crate) fn encode<T: Encode>(prefix: &str, value: &T) -> String {

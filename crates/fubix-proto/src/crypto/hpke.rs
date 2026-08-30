@@ -10,7 +10,7 @@
 //!
 //! Two KEMs are implemented:
 //!
-//! * `DHKEM(X25519, HKDF-SHA256)` (`0x0020`) — the protocol v5 default;
+//! * `DHKEM(X25519, HKDF-SHA256)` (`0x0020`) — the protocol v6 default;
 //! * `X-Wing` (`0x647a`) — the X25519 + ML-KEM-768 hybrid, available from day one
 //!   for callers who accept a larger Grant envelope in exchange for resistance to
 //!   harvest-now-decrypt-later.

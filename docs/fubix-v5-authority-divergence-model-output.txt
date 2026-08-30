@@ -1,0 +1,9 @@
+v5 independently committed authority views
+mismatched encrypted Grant cell and clear ACL accepted: True
+server authorizes Bob: True
+reader sees Mallory: True
+honest reader accepts fetched Head/ACL pair: False
+
+shared canonical authority commitment
+mismatched views accepted: False
+matching views accepted: True

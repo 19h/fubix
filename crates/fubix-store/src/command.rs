@@ -254,9 +254,11 @@ mod tests {
         ServerAuthority {
             grant_id: GrantId::from_bytes([byte; 16]),
             grant_hash: Digest::from_bytes([byte; 32]),
+            envelope: Some(Locator::from_bytes([byte; 32])),
             parent_grant_hash: None,
             depth: 0,
             public_key: key(byte).verifying_key(),
+            delegate_persona: Some(key(byte).verifying_key()),
             rights: Rights::EDITOR,
             valid_from: Timestamp::EPOCH,
             valid_until: Timestamp::EPOCH.saturating_add(Duration::from_days(1)),

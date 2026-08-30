@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 
 
@@ -99,7 +101,7 @@ class ReleaseVerificationTests(unittest.TestCase):
             "linker": "test-linker",
             "manifest_version": 1,
             "package_version": version,
-            "protocol_version": 5,
+            "protocol_version": 6,
             "rustc": "test-rustc",
             "source_date_epoch": 1_700_000_000,
             "source_revision": "a" * 40,
@@ -168,6 +170,48 @@ class ReleaseVerificationTests(unittest.TestCase):
         result = self.verify()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing required assets", result.stdout)
+
+    def test_manifest_swaps_cannot_mix_a_signature_quorum(self) -> None:
+        manifest_path = self.dist / "release-manifest.json"
+        manifest_a = manifest_path.read_bytes()
+        signature_a = (self.dist / "release-manifest.one.sig").read_bytes()
+
+        (self.dist / "fubix").write_bytes(b"release B\n")
+        self.write_manifest("0.5.1")
+        self.sign()
+        manifest_b = manifest_path.read_bytes()
+        signature_b = (self.dist / "release-manifest.two.sig").read_bytes()
+        (self.dist / "release-manifest.one.sig").write_bytes(signature_a)
+        (self.dist / "release-manifest.two.sig").write_bytes(signature_b)
+
+        stop = threading.Event()
+
+        def swap() -> None:
+            index = 0
+            while not stop.is_set():
+                temporary = self.dist / f".manifest-swap-{index}"
+                temporary.write_bytes(manifest_a if index % 2 == 0 else manifest_b)
+                os.replace(temporary, manifest_path)
+                index += 1
+
+        attacker = threading.Thread(target=swap)
+        attacker.start()
+        try:
+            result = self.verify()
+        finally:
+            stop.set()
+            attacker.join()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("signature quorum failed", result.stdout)
+
+    def test_symlinked_assets_are_never_followed_into_the_snapshot(self) -> None:
+        outside = self.directory / "outside"
+        outside.write_bytes((self.dist / "fubix").read_bytes())
+        (self.dist / "fubix").unlink()
+        (self.dist / "fubix").symlink_to(outside)
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot snapshot release path", result.stdout)
 
 
 if __name__ == "__main__":

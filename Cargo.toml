@@ -10,21 +10,21 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/fubix/fubix"
 authors = ["fubix contributors"]
 
-# This workspace implements protocol v5. Earlier ciphertext, links, and
+# This workspace implements protocol v6. Earlier ciphertext, links, and
 # persisted state are deliberately rejected rather than silently reinterpreted.
 
 [workspace.dependencies]
-fubix-proto = { path = "crates/fubix-proto", version = "0.5.0" }
-fubix-store = { path = "crates/fubix-store", version = "0.5.0" }
-fubix-client = { path = "crates/fubix-client", version = "0.5.0" }
-fubix-server = { path = "crates/fubix-server", version = "0.5.0" }
+fubix-proto = { path = "crates/fubix-proto", version = "0.6.0" }
+fubix-store = { path = "crates/fubix-store", version = "0.6.0" }
+fubix-client = { path = "crates/fubix-client", version = "0.6.0" }
+fubix-server = { path = "crates/fubix-server", version = "0.6.0" }
 
 # --- cryptography -----------------------------------------------------------
 blake3 = { version = "1.8", default-features = false, features = ["std"] }
@@ -74,6 +74,7 @@ rpassword = "7.5"
 dirs = "6.0"
 parking_lot = "0.12"
 arc-swap = "1.9"
+libc = "0.2"
 
 # --- test-only --------------------------------------------------------------
 proptest = { version = "1", default-features = false, features = ["std"] }

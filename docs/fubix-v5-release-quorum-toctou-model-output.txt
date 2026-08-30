@@ -1,0 +1,10 @@
+v5 pathname-reopen verifier
+operator one signed A: True
+operator two signed B: True
+mixed-manifest threshold reported satisfied: True
+manifest A actually has 2 signatures: False
+manifest B actually has 2 signatures: False
+
+immutable-snapshot verifier
+snapshot A accepted: False
+snapshot B accepted: False

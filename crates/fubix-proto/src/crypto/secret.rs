@@ -82,5 +82,5 @@ impl<const N: usize> From<[u8; N]> for Secret<N> {
     }
 }
 
-/// A 256-bit symmetric key, the only symmetric key size used by protocol v5.
+/// A 256-bit symmetric key, the only symmetric key size used by protocol v6.
 pub type SymmetricKey = Secret<32>;

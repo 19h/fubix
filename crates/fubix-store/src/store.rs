@@ -114,20 +114,10 @@ impl FetchedObject {
             expiry: self.record.expiry,
             absolute_max_expiry: self.record.absolute_max_expiry,
             payload,
-            // Presented rather than stored: an authority can never outlive the
-            // object it acts on (§17), but clamping the stored value would
-            // permanently shrink a Grant every time the Drop's expiry moved,
-            // eventually locking its own owner out. The stored value is the
-            // client's intent; this is its effective value today.
-            authorities: self
-                .record
-                .authorities
-                .into_iter()
-                .map(|mut authority| {
-                    authority.valid_until = authority.valid_until.min(self.record.expiry);
-                    authority
-                })
-                .collect(),
+            // The exact list is committed by the signed Head manifest. Object
+            // expiry is enforced independently on every operation and must not
+            // be represented by mutating authenticated authority evidence.
+            authorities: self.record.authorities,
         })
     }
 }
@@ -276,10 +266,23 @@ impl Store {
             let Some(permit) = self.shard(anchor).authorize_child(command.clone()).await? else {
                 return Ok(Outcome::Unavailable);
             };
-            return self
+            let child = command.locator;
+            let body = permit.child_body_hash;
+            let outcome = self
                 .shard(command.shard_key())
                 .create_authorized_child(command, permit)
-                .await;
+                .await?;
+            if outcome.is_accepted()
+                && !self
+                    .shard(anchor)
+                    .confirm_child(anchor, child, body)
+                    .await?
+            {
+                return Err(StoreError::Corrupt {
+                    context: "persisted child permit confirmation",
+                });
+            }
+            return Ok(outcome);
         }
         self.shard(command.shard_key()).create(command).await
     }

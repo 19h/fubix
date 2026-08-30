@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the pinned TLC command-line tool, verify it, and exhaust the v5 model.
+# Download the pinned TLC command-line tool, verify it, and exhaust the v6 model.
 set -euo pipefail
 
 readonly version="1.8.0"
@@ -13,7 +13,7 @@ curl -fsSL \
   -o "$jar"
 printf '%s  %s\n' "$expected_sha256" "$jar" | sha256sum --check --status
 java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
-  -config formal/FubixV5.cfg \
+  -config formal/FubixV6.cfg \
   -workers auto \
   -cleanup \
-  formal/FubixV5.tla
+  formal/FubixV6.tla

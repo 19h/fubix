@@ -64,8 +64,6 @@ rights! {
     PURGE = 9, "purge";
     /// Delete the entire Drop from the active service.
     DELETE = 10, "delete";
-    /// Change the management set.
-    TRANSFER = 11, "transfer";
 }
 
 impl Rights {
@@ -77,8 +75,8 @@ impl Rights {
 
     /// Editor authority: the Edit capability tier of §10.1.
     ///
-    /// Deliberately excludes `DELEGATE`, `REVOKE`, `ROTATE`, `DELETE` and
-    /// `TRANSFER`. An editor can change what a Drop says; only a controller can
+    /// Deliberately excludes `DELEGATE`, `REVOKE`, `ROTATE`, and `DELETE`. An
+    /// editor can change what a Drop says; only a controller can
     /// change who may say it.
     pub const EDITOR: Self =
         Self(Self::READ.0 | Self::APPEND.0 | Self::EDIT.0 | Self::MERGE.0 | Self::HIDE.0);
@@ -98,8 +96,7 @@ impl Rights {
             | Self::REVOKE.0
             | Self::ROTATE.0
             | Self::PURGE.0
-            | Self::DELETE.0
-            | Self::TRANSFER.0,
+            | Self::DELETE.0,
     );
 
     /// Constructs a set from raw bits, rejecting unknown bits.
@@ -157,16 +154,12 @@ impl Rights {
     /// * `EDIT` and `MERGE` create a revision before selecting it, hence `APPEND`;
     /// * `DELEGATE` and `REVOKE` operate on the Grant set, which is part of the
     ///   Head, hence `READ` — a controller that cannot read the Head cannot
-    ///   compute a valid state transition for it;
-    /// * `TRANSFER` replaces the management set, hence `DELEGATE` and `REVOKE`.
+    ///   compute a valid state transition for it.
     #[must_use]
     pub const fn normalize(self) -> Self {
         let mut bits = self.0;
         if bits & (Self::EDIT.0 | Self::MERGE.0) != 0 {
             bits |= Self::APPEND.0;
-        }
-        if bits & Self::TRANSFER.0 != 0 {
-            bits |= Self::DELEGATE.0 | Self::REVOKE.0;
         }
         if bits & (Self::DELEGATE.0 | Self::REVOKE.0 | Self::ROTATE.0) != 0 {
             bits |= Self::READ.0;
@@ -280,7 +273,6 @@ mod tests {
             Rights::REVOKE,
             Rights::ROTATE,
             Rights::DELETE,
-            Rights::TRANSFER,
         ] {
             assert!(
                 !Rights::EDITOR.contains(right),
@@ -293,10 +285,8 @@ mod tests {
     fn normalization_closes_implications_and_is_idempotent() {
         assert!(Rights::EDIT.normalize().contains(Rights::APPEND));
         assert!(Rights::MERGE.normalize().contains(Rights::APPEND));
-        assert!(Rights::TRANSFER.normalize().contains(Rights::DELEGATE));
-        assert!(Rights::TRANSFER.normalize().contains(Rights::REVOKE));
         assert!(Rights::DELEGATE.normalize().contains(Rights::READ));
-        for bits in 0..(1u32 << 12) {
+        for bits in 0..(1u32 << 11) {
             let rights = Rights::from_bits(bits).unwrap();
             let once = rights.normalize();
             assert_eq!(once.normalize(), once);
@@ -326,9 +316,9 @@ mod tests {
 
         // Exhaustive over the whole bitmap space: attenuation of any parent by
         // any request yields a set the parent already holds.
-        for parent_bits in 0..(1u32 << 12) {
+        for parent_bits in 0..(1u32 << 11) {
             let parent = Rights::from_bits(parent_bits).unwrap().normalize();
-            for requested_bits in [0u32, 0b1, 0b101, 0xFFF, 0b1000_0000_0100] {
+            for requested_bits in [0u32, 0b1, 0b101, 0x7FF, 0b100_0000_0100] {
                 let child = parent.attenuate(Rights::from_bits(requested_bits).unwrap());
                 assert!(parent.contains(child), "{parent} attenuated to {child}");
                 assert!(child.is_normalized());

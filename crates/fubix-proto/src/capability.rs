@@ -57,7 +57,7 @@ use crate::suite::Version;
 const CHECKSUM_LEN: usize = 4;
 
 /// Route prefix of a capability link fragment.
-pub const FRAGMENT_PREFIX: &str = "v5/";
+pub const FRAGMENT_PREFIX: &str = "v6/";
 
 /// Largest number of epoch keys a single capability may carry.
 pub const MAX_EPOCH_KEYS: usize = 64;
@@ -545,7 +545,7 @@ mod tests {
     fn owner_capability_round_trips_through_a_link() {
         let capability = owner();
         let link = capability.to_link("https://drop.example");
-        assert!(link.starts_with("https://drop.example/#v5/"));
+        assert!(link.starts_with("https://drop.example/#v6/"));
         assert_eq!(Capability::parse(&link).unwrap(), capability);
         assert_eq!(
             Capability::parse(&capability.to_fragment()).unwrap(),
@@ -645,7 +645,7 @@ mod tests {
             Capability::parse("v2/!!!!"),
             Err(CapabilityError::NotACapability)
         );
-        assert_eq!(Capability::parse("v5/!!!!"), Err(CapabilityError::Encoding));
+        assert_eq!(Capability::parse("v6/!!!!"), Err(CapabilityError::Encoding));
     }
 
     /// §10.4: neither channel alone is sufficient.
