@@ -11,11 +11,11 @@
 //! padded request body:
 //!
 //! ```text
-//! POST /v8/object/fetch
-//! POST /v8/object/create
-//! POST /v8/object/cas
-//! POST /v8/object/purge
-//! POST /v8/quota/redeem
+//! POST /v9/object/fetch
+//! POST /v9/object/create
+//! POST /v9/object/cas
+//! POST /v9/object/purge
+//! POST /v9/quota/redeem
 //! ```
 //!
 //! This reduces accidental retention. It does not hide anything from the running
@@ -32,7 +32,7 @@
 //! hash, the requested expiry, the Grant, and the key epoch:
 //!
 //! ```text
-//! request_signature = Sign(sk_grant_api, "drop-api-request-v8" || RequestContext)
+//! request_signature = Sign(sk_grant_api, "drop-api-request-v9" || RequestContext)
 //! ```
 //!
 //! A malicious server can still deny service or withhold state. It cannot
@@ -81,15 +81,15 @@ pub const MAX_PURGE_TOTAL_TARGETS: u32 = 65_536;
 /// The endpoint paths of §16.1.
 pub mod endpoint {
     /// Retrieve an object by locator.
-    pub const FETCH: &str = "/v8/object/fetch";
+    pub const FETCH: &str = "/v9/object/fetch";
     /// Create a new object.
-    pub const CREATE: &str = "/v8/object/create";
+    pub const CREATE: &str = "/v9/object/create";
     /// Compare-and-swap a mutable object.
-    pub const CAS: &str = "/v8/object/cas";
+    pub const CAS: &str = "/v9/object/cas";
     /// Purge ciphertext from active storage.
-    pub const PURGE: &str = "/v8/object/purge";
+    pub const PURGE: &str = "/v9/object/purge";
     /// Obtain the deployment's proof-of-work admission policy.
-    pub const QUOTA: &str = "/v8/quota/redeem";
+    pub const QUOTA: &str = "/v9/quota/redeem";
 }
 
 /// The operation a signed request authorises.
@@ -482,7 +482,7 @@ pub fn purge_body(
 /// This is the server's canonical authorization summary. The immutable public
 /// Grant envelope additionally exposes the signed Invitation, policy, optional
 /// Audit Persona, and countersignatures; only the HPKE-wrapped capabilities stay
-/// confidential. Protocol v8 does not claim to hide the delegation graph from
+/// confidential. Protocol v9 does not claim to hide the delegation graph from
 /// the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerAuthority {
@@ -1537,7 +1537,7 @@ mod tests {
             endpoint::PURGE,
             endpoint::QUOTA,
         ] {
-            assert!(path.starts_with("/v8/"));
+            assert!(path.starts_with("/v9/"));
             assert!(!path.contains('{'));
             assert!(!path.contains(':'));
         }

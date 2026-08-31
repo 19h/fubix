@@ -39,7 +39,8 @@ use fubix_proto::objects::grant::MAX_DELEGATION_DEPTH;
 use fubix_proto::objects::{
     AttributionMode, AuthorizedOperation, ChildSemantic, Discriminator, Grant,
     GrantAuthorityPolicy, GrantRecord, HeadAuthorization, HeadCiphertexts, HeadTransition,
-    MAX_HISTORY_OBJECTS, ObjectKind, SealedObject, TargetScope, TransitionKind,
+    MAX_AUTHORIZATION_PROOFS, MAX_HISTORY_OBJECTS, ObjectKind, SealedObject, TargetScope,
+    TransitionKind,
 };
 use fubix_proto::rights::Rights;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
@@ -377,48 +378,48 @@ pub(crate) const TOMB_EXPIRY: TableDefinition<'static, &[u8; 40], ()> =
     TableDefinition::new("tomb_expiry");
 /// Exact phase outcomes, keyed by `namespace || locator || request_nonce`.
 pub(crate) const NONCE: TableDefinition<'static, &[u8; 49], &[u8]> =
-    TableDefinition::new("nonce_v8");
+    TableDefinition::new("nonce_v9");
 /// Outcome expiry index: `u64be(expiry) || namespace || locator || nonce`.
 pub(crate) const NONCE_EXPIRY: TableDefinition<'static, &[u8; 57], ()> =
-    TableDefinition::new("nonce_expiry_v8");
+    TableDefinition::new("nonce_expiry_v9");
 /// Shard-local ownership of a nonce by one complete external command.
 pub(crate) const NONCE_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("nonce_claim_v8");
+    TableDefinition::new("nonce_claim_v9");
 /// Nonce-claim expiry index: `u64be(expiry) || nonce`.
 pub(crate) const NONCE_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("nonce_claim_expiry_v8");
+    TableDefinition::new("nonce_claim_expiry_v9");
 /// Durable child authorization permits, keyed by `anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("child_permit_v8");
+    TableDefinition::new("child_permit_v9");
 /// Permit expiry index: `u64be(expiry) || anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT_EXPIRY: TableDefinition<'static, &[u8; 56], ()> =
-    TableDefinition::new("child_permit_expiry_v8");
+    TableDefinition::new("child_permit_expiry_v9");
 /// Permit lookup by exact `anchor || immutable child locator`.
 pub(crate) const CHILD_PERMIT_LOCATOR: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
-    TableDefinition::new("child_permit_locator_v8");
+    TableDefinition::new("child_permit_locator_v9");
 /// At most one live transition permit may name a given semantic child.
 pub(crate) const TRANSITION_RESERVATION: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
-    TableDefinition::new("transition_reservation_v8");
+    TableDefinition::new("transition_reservation_v9");
 /// Authoritative inventory of every pending or live immutable Drop child.
 pub(crate) const CHILD_INDEX: TableDefinition<'static, &[u8; 64], &[u8]> =
-    TableDefinition::new("child_index_v8");
+    TableDefinition::new("child_index_v9");
 /// Anchor-specific locator fences for expired or deleted child authorizations.
 pub(crate) const CHILD_FENCE: TableDefinition<'static, &[u8; 64], u64> =
-    TableDefinition::new("child_fence_v8");
+    TableDefinition::new("child_fence_v9");
 /// Fence expiry index: `u64be(expiry) || anchor || child`.
 pub(crate) const CHILD_FENCE_EXPIRY: TableDefinition<'static, &[u8; 72], ()> =
-    TableDefinition::new("child_fence_expiry_v8");
+    TableDefinition::new("child_fence_expiry_v9");
 /// Bounded object and byte usage keyed by `anchor || GrantId`.
 pub(crate) const GRANT_USAGE: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("grant_usage_v8");
+    TableDefinition::new("grant_usage_v9");
 /// Globally sharded one-use Invitation claims, keyed by InvitationId.
 pub(crate) const INVITATION_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("invitation_claim_v8");
+    TableDefinition::new("invitation_claim_v9");
 /// Claim expiry index: `u64be(expiry) || InvitationId`.
 pub(crate) const INVITATION_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("invitation_claim_expiry_v8");
-/// Hard storage-schema marker. A populated pre-v8 shard is never reinterpreted.
-pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v8");
+    TableDefinition::new("invitation_claim_expiry_v9");
+/// Hard storage-schema marker. A populated pre-v9 shard is never reinterpreted.
+pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v9");
 /// Durable signed purge chunks, keyed by anchor, operation id, and batch index.
 pub(crate) const PURGE_BATCH: TableDefinition<'static, &[u8; 52], &[u8]> =
     TableDefinition::new("purge_batch");
@@ -435,7 +436,7 @@ pub(crate) const MAX_DROP_CHILD_OBJECTS: u32 = 4_096;
 /// Maximum immutable ciphertext bytes per Drop.
 pub(crate) const MAX_DROP_CHILD_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum immutable children attributable to one Grant.
-pub(crate) const MAX_GRANT_CHILD_OBJECTS: u32 = 512;
+pub(crate) const MAX_GRANT_CHILD_OBJECTS: u32 = 4_096;
 /// Maximum immutable ciphertext bytes attributable to one Grant.
 pub(crate) const MAX_GRANT_CHILD_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum outstanding create reservations held by one Grant.
@@ -1019,6 +1020,11 @@ fn quota_allows(
                 < history_limit)
 }
 
+const fn authorization_proof_budget(kind: ObjectKind, predecessor_generation: u64) -> bool {
+    !matches!(kind, ObjectKind::HeadAuthorization)
+        || predecessor_generation <= MAX_AUTHORIZATION_PROOFS as u64
+}
+
 fn reserve_child(
     txn: &WriteTransaction,
     anchor: Locator,
@@ -1255,6 +1261,9 @@ fn authorities_well_formed(
     authorities: &[ServerAuthority],
     attribution: Option<AttributionMode>,
 ) -> bool {
+    if let Some(attribution) = attribution {
+        return fubix_proto::objects::authorities_well_formed(authorities, attribution);
+    }
     let Some(root) = authorities
         .iter()
         .find(|authority| authority.grant_id == ROOT_GRANT_ID)
@@ -1328,106 +1337,6 @@ fn authorities_well_formed(
     true
 }
 
-fn delegated_authorities(
-    old: &[ServerAuthority],
-    new: &[ServerAuthority],
-    delegator: &ServerAuthority,
-    attribution: AttributionMode,
-) -> bool {
-    if new.len() != old.len().saturating_add(1)
-        || !authorities_well_formed(new, Some(attribution))
-        || !old.iter().all(|authority| new.contains(authority))
-    {
-        return false;
-    }
-    let Some(child) = new.iter().find(|candidate| {
-        !old.iter()
-            .any(|authority| authority.grant_id == candidate.grant_id)
-    }) else {
-        return false;
-    };
-    let expected_parent = (delegator.grant_id != ROOT_GRANT_ID).then_some(delegator.grant_hash);
-    let depth_ok = if delegator.grant_id == ROOT_GRANT_ID {
-        child.depth <= delegator.depth
-    } else {
-        child.depth < delegator.depth
-    };
-    !child.revoked
-        && child.parent_grant_hash == expected_parent
-        && delegator.rights.attenuates_to(child.rights)
-        && child.valid_from >= delegator.valid_from
-        && child.valid_until <= delegator.valid_until
-        && depth_ok
-}
-
-fn is_descendant_of(
-    authorities: &[ServerAuthority],
-    candidate: &ServerAuthority,
-    ancestor: &ServerAuthority,
-) -> bool {
-    if ancestor.grant_id == ROOT_GRANT_ID {
-        return candidate.grant_id != ROOT_GRANT_ID;
-    }
-    let mut parent_hash = candidate.parent_grant_hash;
-    for _ in 0..authorities.len() {
-        let Some(hash) = parent_hash else {
-            return false;
-        };
-        if hash == ancestor.grant_hash {
-            return true;
-        }
-        let Some(parent) = authorities
-            .iter()
-            .find(|authority| authority.grant_hash == hash)
-        else {
-            return false;
-        };
-        parent_hash = parent.parent_grant_hash;
-    }
-    false
-}
-
-fn revoked_authorities(
-    old: &[ServerAuthority],
-    new: &[ServerAuthority],
-    revoker: &ServerAuthority,
-    attribution: AttributionMode,
-) -> bool {
-    if old.len() != new.len() {
-        return false;
-    }
-    let mut changed: Option<&ServerAuthority> = None;
-    for before in old {
-        let Some(after) = new
-            .iter()
-            .find(|candidate| candidate.grant_id == before.grant_id)
-        else {
-            return false;
-        };
-        if before.grant_hash != after.grant_hash
-            || before.envelope != after.envelope
-            || before.parent_grant_hash != after.parent_grant_hash
-            || before.depth != after.depth
-            || before.public_key != after.public_key
-            || before.delegate_persona != after.delegate_persona
-            || before.rights != after.rights
-            || before.valid_from != after.valid_from
-            || before.valid_until != after.valid_until
-            || (before.revoked && !after.revoked)
-        {
-            return false;
-        }
-        if !before.revoked && after.revoked && changed.replace(before).is_some() {
-            return false;
-        }
-    }
-    changed.is_some_and(|target| {
-        authorities_well_formed(new, Some(attribution))
-            && target.grant_id != revoker.grant_id
-            && is_descendant_of(old, target, revoker)
-    })
-}
-
 /// Validates the actual encrypted-cell transition for a Head without decrypting it.
 #[expect(
     clippy::too_many_lines,
@@ -1443,6 +1352,7 @@ fn transition_allowed(
     signer: &ServerAuthority,
     requested_expiry: Timestamp,
     certificate: Option<&HeadTransition>,
+    authorization: Option<&HeadAuthorization>,
 ) -> bool {
     if record.kind == ObjectKind::CatalogSlot {
         return operation == Operation::CatalogCas
@@ -1527,6 +1437,19 @@ fn transition_allowed(
         certificate.is_none() && new_manifest.transition == old_manifest.transition
     };
     let next_authorities = authorities.unwrap_or(&record.authorities);
+    let policy_proof_valid = authorization.is_some_and(|proof| {
+        proof.predecessor_authorities == record.authorities
+            && proof.successor_authorities == next_authorities
+            && fubix_proto::objects::policy_transition_valid(
+                &proof.predecessor_authorities,
+                &proof.successor_authorities,
+                proof.intent.operation,
+                &proof.policy_evidence,
+                proof.intent.authorizer,
+                proof.intent.authorized_at,
+                &proof.predecessor,
+            )
+    });
     if !old_manifest.verify()
         || !new_manifest.verify()
         || !before.matches_manifest(&old_manifest)
@@ -1557,6 +1480,7 @@ fn transition_allowed(
         || new_manifest.key_epoch != new.header.key_epoch
         || before.generation == after.generation
         || before.immutable != after.immutable
+        || !policy_proof_valid
     {
         return false;
     }
@@ -1687,14 +1611,7 @@ fn transition_allowed(
                 && revocation_same
                 && expiry_same
                 && !grants_same
-                && authorities.is_some_and(|next| {
-                    delegated_authorities(
-                        &record.authorities,
-                        next,
-                        signer,
-                        new_manifest.attribution,
-                    )
-                })
+                && authorities.is_some()
         }
         Operation::HeadRevoke => {
             selection_same
@@ -1706,9 +1623,7 @@ fn transition_allowed(
                 && revocation_advanced
                 && expiry_same
                 && !grants_same
-                && authorities.is_some_and(|next| {
-                    revoked_authorities(&record.authorities, next, signer, new_manifest.attribution)
-                })
+                && authorities.is_some()
         }
         Operation::HeadWitness => {
             selection_same
@@ -2405,6 +2320,8 @@ pub(crate) fn authorize_child(
                         && authorization.intent.authorized_at <= command.now
                         && authorization.intent.predecessor_lineage == manifest.selection_lineage
                 });
+                let authorization_budget =
+                    authorization_proof_budget(command.kind, record.generation);
                 let live = record.kind == ObjectKind::Head
                     && !record.deleting
                     && !record.is_expired(command.now)
@@ -2424,6 +2341,7 @@ pub(crate) fn authorize_child(
                     && authorizer_commitment == Some(child.grant_commitment)
                     && semantic_epoch_lineage_valid
                     && authorization_valid
+                    && authorization_budget
                     && resource_budget
                     && signing_authority.is_some()
                     && (command.kind != ObjectKind::GrantEnvelope || grant_envelope.is_some())
@@ -2903,6 +2821,9 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         signer,
         context.requested_expiry,
         transition_certificate.as_ref(),
+        authorization_permit
+            .as_ref()
+            .and_then(|(_, permit)| permit.authorization.as_ref()),
     ) {
         return reject(txn, RejectionCode::NotApplicable);
     }
@@ -4085,19 +4006,19 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     let mut schema = txn.open_table(SCHEMA)?;
     let stored_schema = schema.get(&0)?.map(|version| version.value());
     match stored_schema {
-        Some(8) => {}
+        Some(9) => {}
         Some(_) => {
             return Err(StoreError::Config(
-                "store schema is not protocol v8; migrate or use a new directory",
+                "store schema is not protocol v9; migrate or use a new directory",
             ));
         }
         None if populated => {
             return Err(StoreError::Config(
-                "unmarked pre-v8 store contains data; migrate or use a new directory",
+                "unmarked pre-v9 store contains data; migrate or use a new directory",
             ));
         }
         None => {
-            schema.insert(&0, &8)?;
+            schema.insert(&0, &9)?;
         }
     }
     Ok(())
@@ -4177,6 +4098,19 @@ mod tests {
             false
         ));
         assert!(quota_allows(&record, GrantUsage::default(), 1, true, true));
+    }
+
+    #[test]
+    fn authorization_proof_budget_matches_the_clean_client_boundary() {
+        assert!(authorization_proof_budget(
+            ObjectKind::HeadAuthorization,
+            u64::from(MAX_AUTHORIZATION_PROOFS),
+        ));
+        assert!(!authorization_proof_budget(
+            ObjectKind::HeadAuthorization,
+            u64::from(MAX_AUTHORIZATION_PROOFS) + 1,
+        ));
+        assert!(authorization_proof_budget(ObjectKind::Revision, u64::MAX,));
     }
 
     #[test]
@@ -4265,7 +4199,7 @@ mod tests {
         ));
     }
 
-    /// Binary regression for the v8 epoch-substitution model. The transition
+    /// Binary regression for the v9 epoch-substitution model. The transition
     /// has no independent epoch field to relabel, and selection requires exact
     /// equality among the current Head and the permit's authoritative semantic
     /// envelope.
@@ -4356,7 +4290,7 @@ mod tests {
         assert!(child_epoch_lineage_match(&current, &transition, 1, 1));
     }
 
-    /// Binary regression for the v8 repair-lineage model: the repair cut and
+    /// Binary regression for the v9 repair-lineage model: the repair cut and
     /// invalidation of a persisted permit plus its reservation happen in one
     /// transaction, after which neither confirm nor selection can revive it.
     #[test]
@@ -4655,9 +4589,9 @@ mod tests {
     }
 
     #[test]
-    fn populated_unmarked_stores_are_not_reinterpreted_as_v8() {
+    fn populated_unmarked_stores_are_not_reinterpreted_as_v9() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::create(directory.path().join("pre-v8.redb")).unwrap();
+        let database = Database::create(directory.path().join("pre-v9.redb")).unwrap();
         let locator = Locator::from_bytes([0x91; 32]);
 
         let txn = database.begin_write().unwrap();
@@ -4669,12 +4603,12 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v8"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v9"))
         );
     }
 
     #[test]
-    fn a_non_v8_schema_marker_is_rejected() {
+    fn a_non_v9_schema_marker_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::create(directory.path().join("wrong-schema.redb")).unwrap();
 
@@ -4684,7 +4618,7 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v8"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v9"))
         );
     }
 

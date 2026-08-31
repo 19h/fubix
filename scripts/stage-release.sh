@@ -13,7 +13,30 @@ if [[ -e "$output" ]] && [[ -n "$(find "$output" -mindepth 1 -print -quit 2>/dev
   exit 2
 fi
 : "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is required}"
-: "${FUBIX_SOURCE_REVISION:?FUBIX_SOURCE_REVISION is required}"
+
+cd "$root"
+revision="$(git rev-parse --verify HEAD)"
+if [[ -n "${FUBIX_SOURCE_REVISION:-}" && "$FUBIX_SOURCE_REVISION" != "$revision" ]]; then
+  printf 'FUBIX_SOURCE_REVISION does not match the checked-out commit\n' >&2
+  exit 2
+fi
+if ! git diff --quiet --ignore-submodules -- ||
+   ! git diff --cached --quiet --ignore-submodules -- ||
+   [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+  printf 'release staging requires a clean, committed source tree\n' >&2
+  exit 2
+fi
+export FUBIX_SOURCE_REVISION="$revision"
+export FUBIX_SOURCE_TREE
+FUBIX_SOURCE_TREE="$(git rev-parse --verify 'HEAD^{tree}')"
+export FUBIX_SOURCE_REPOSITORY
+FUBIX_SOURCE_REPOSITORY="${FUBIX_SOURCE_REPOSITORY:-$(git config --get remote.origin.url || true)}"
+if [[ -z "$FUBIX_SOURCE_REPOSITORY" ]]; then
+  printf 'release staging requires FUBIX_SOURCE_REPOSITORY or an origin remote\n' >&2
+  exit 2
+fi
+export FUBIX_BUILD_WORKFLOW_SHA256
+FUBIX_BUILD_WORKFLOW_SHA256="$(sha256sum .github/workflows/security.yml | cut -d ' ' -f 1)"
 
 mkdir -p "$output/web"
 target_root="${CARGO_TARGET_DIR:-$root/target}"
@@ -22,7 +45,6 @@ remap_flag="--remap-path-prefix=$root=/usr/src/fubix"
 export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,--build-id=none"
 export RUSTFLAGS="$FUBIX_REPRO_FLAGS"
 
-cd "$root"
 cargo build --locked --release -p fubix-cli -p fubix-server
 FUBIX_REPRO_FLAGS="$remap_flag" \
   FUBIX_WEB_OUTPUT="$output/web/fubix_web.wasm" \

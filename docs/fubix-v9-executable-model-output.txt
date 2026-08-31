@@ -1,0 +1,12 @@
+protocol-v9 policy, checkpoint, and proof-quota model
+policy-laundering transition rejected: True
+historical root replacement rejected: True
+multi-step Delegate/Revoke policy replay accepted: True
+expired delegated ancestor rejected: True
+revoked delegated ancestor rejected: True
+temporary invalid root then restoration rejected: True
+all exact local/device/witness checkpoints accepted on their branch: True
+higher-generation alternate fork rejected: True
+dual-branch witness cannot override ancestry: True
+malicious branch selection preserves clean-client correspondence: True
+store/client proof quota agreement through 4097: True

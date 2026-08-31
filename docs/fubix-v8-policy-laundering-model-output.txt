@@ -1,0 +1,11 @@
+protocol-v8 historical policy-laundering model
+proof 1 accepted by v8 clean verifier: True
+proof 2 accepted by v8 clean verifier: True
+proof 3 accepted by v8 clean verifier: True
+proof 4 accepted by v8 clean verifier: True
+final current policy fully valid: True
+forged controller envelope present in final policy: False
+controller-only historical operation accepted: True
+corrected verifier accepts forged first policy transition: False
+historical pinned-root replacement chain accepted: True
+fake root remains in final current policy: False

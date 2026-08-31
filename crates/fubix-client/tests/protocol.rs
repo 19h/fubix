@@ -648,7 +648,7 @@ async fn a_countersigned_grant_produces_a_working_editor() {
     );
 }
 
-/// v8 keeps storage authorization independent from content attribution: every
+/// v9 keeps storage authorization independent from content attribution: every
 /// attribution mode still installs a dual-signed, pairwise-scoped API Grant and
 /// can perform an authenticated edit.
 #[tokio::test]
@@ -858,7 +858,7 @@ async fn controller_repair_quarantines_prior_history() {
     assert_eq!(reopened.document().unwrap(), document("repaired"));
 }
 
-/// Binary regression for the v8 repair-rollback model. A stale predecessor
+/// Binary regression for the v9 repair-rollback model. A stale predecessor
 /// below the highest local/witnessed checkpoint is rejected while the client is
 /// still read-only; the same authenticated anchors permit repair once storage
 /// serves the current Head, and are committed into the repair certificate.
@@ -910,7 +910,7 @@ async fn anchored_repair_rejects_a_withheld_newer_checkpoint_before_signing() {
     let highest = Checkpoint {
         generation: owner.head().generation,
         manifest_digest: owner.head_manifest().unwrap(),
-        grant_state_hash: owner.head().grant_state_hash(),
+        authority_commitment: owner.head().authority_commitment(),
         absolute_max_expiry: owner.head().absolute_max_expiry,
         observed_at: T0,
         witness_tree_heads: owner
@@ -1220,9 +1220,7 @@ async fn a_rollback_is_detected_only_against_a_local_checkpoint() {
 
     drop.edit(&document("two")).await.unwrap();
     drop.edit(&document("three")).await.unwrap();
-    shelf
-        .observe(drop.head(), drop.head_manifest().unwrap(), scope, T0)
-        .unwrap();
+    shelf.observe_authenticated(&drop, T0).unwrap();
     let seen = drop.head().generation;
 
     // The service now serves the previous answer instead of the current one.

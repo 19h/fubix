@@ -42,10 +42,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 
-      - name: Execute and compare the v8 security model
+      - name: Execute and compare the v9 security model
         run: |
-          ./formal/fubix-v8-executable-model.py > "$RUNNER_TEMP/fubix-v8-model-output.txt"
-          diff -u docs/fubix-v8-executable-model-output.txt "$RUNNER_TEMP/fubix-v8-model-output.txt"
+          ./formal/fubix-v9-executable-model.py > "$RUNNER_TEMP/fubix-v9-model-output.txt"
+          diff -u docs/fubix-v9-executable-model-output.txt "$RUNNER_TEMP/fubix-v9-model-output.txt"
           ./scripts/verify-tla-model.sh
 
       - name: Execute the proof-carrying authorization model
@@ -55,7 +55,9 @@ jobs:
           ./scripts/verify-proverif-model.sh
 
       - name: Exercise offline release trust enforcement
-        run: ./scripts/test-release-verification.py
+        run: |
+          ./scripts/test-release-verification.py
+          ./scripts/test-source-export.py
 
       - name: Audit advisories, licenses, sources, and dependency policy
         run: |
@@ -66,6 +68,9 @@ jobs:
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
           echo "FUBIX_SOURCE_REVISION=${GITHUB_SHA}" >> "$GITHUB_ENV"
+          echo "FUBIX_SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_ENV"
+          echo "FUBIX_SOURCE_REPOSITORY=$(git config --get remote.origin.url)" >> "$GITHUB_ENV"
+          echo "FUBIX_BUILD_WORKFLOW_SHA256=$(sha256sum .github/workflows/security.yml | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
 
       - name: Build and stage native and browser artifacts
         run: |
@@ -112,7 +117,7 @@ jobs:
       - name: Publish binaries and SBOMs from this run
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v8.0.1
         with:
-          name: fubix-v8-${{ github.sha }}
+          name: fubix-v9-${{ github.sha }}
           path: dist/
           if-no-files-found: error
 
@@ -147,7 +152,7 @@ jobs:
       - name: Upload independent rebuild
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v8.0.1
         with:
-          name: fubix-v8-rebuild-${{ matrix.builder }}
+          name: fubix-v9-rebuild-${{ matrix.builder }}
           path: dist/
           if-no-files-found: error
 
@@ -161,13 +166,13 @@ jobs:
       - name: Download rebuild one
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v8.0.0
         with:
-          name: fubix-v8-rebuild-one
+          name: fubix-v9-rebuild-one
           path: rebuilds/one
 
       - name: Download rebuild two
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v8.0.0
         with:
-          name: fubix-v8-rebuild-two
+          name: fubix-v9-rebuild-two
           path: rebuilds/two
 
       - name: Require byte-identical complete release trees

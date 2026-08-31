@@ -82,7 +82,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         }
         self.policy.write_text(json.dumps(policy), encoding="ascii")
 
-    def write_manifest(self, version: str = "0.8.0") -> None:
+    def write_manifest(self, version: str = "0.9.0") -> None:
         assets = []
         for relative in REQUIRED:
             path = self.dist / relative
@@ -99,12 +99,15 @@ class ReleaseVerificationTests(unittest.TestCase):
         manifest = {
             "assets": assets,
             "linker": "test-linker",
-            "manifest_version": 1,
+            "build_workflow_sha256": "b" * 64,
+            "manifest_version": 2,
             "package_version": version,
-            "protocol_version": 8,
+            "protocol_version": 9,
             "rustc": "test-rustc",
             "source_date_epoch": 1_700_000_000,
             "source_revision": "a" * 40,
+            "source_repository": "https://example.invalid/fubix.git",
+            "source_tree": "c" * 40,
         }
         encoded = json.dumps(
             manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True
@@ -171,13 +174,39 @@ class ReleaseVerificationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing required assets", result.stdout)
 
+    def test_malformed_source_attestation_is_rejected(self) -> None:
+        manifest_path = self.dist / "release-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+        manifest["source_tree"] = "caller-controlled-description"
+        encoded = json.dumps(
+            manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        manifest_path.write_text(encoded + "\n", encoding="ascii", newline="\n")
+        self.sign()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid source_tree", result.stdout)
+
+    def test_malformed_workflow_digest_is_rejected(self) -> None:
+        manifest_path = self.dist / "release-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+        manifest["build_workflow_sha256"] = "b" * 63
+        encoded = json.dumps(
+            manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        manifest_path.write_text(encoded + "\n", encoding="ascii", newline="\n")
+        self.sign()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid build_workflow_sha256", result.stdout)
+
     def test_manifest_swaps_cannot_mix_a_signature_quorum(self) -> None:
         manifest_path = self.dist / "release-manifest.json"
         manifest_a = manifest_path.read_bytes()
         signature_a = (self.dist / "release-manifest.one.sig").read_bytes()
 
         (self.dist / "fubix").write_bytes(b"release B\n")
-        self.write_manifest("0.8.1")
+        self.write_manifest("0.9.1")
         self.sign()
         manifest_b = manifest_path.read_bytes()
         signature_b = (self.dist / "release-manifest.two.sig").read_bytes()

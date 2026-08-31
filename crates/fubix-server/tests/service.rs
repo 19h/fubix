@@ -411,8 +411,15 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
     next.header.discriminator = Discriminator::from_generation(2);
     next.ciphertext = cells.to_canonical();
     let successor = next.header.head_manifest.unwrap();
-    let authorization =
-        HeadAuthorization::sign(intent, predecessor, successor, authorities.clone(), &key);
+    let authorization = HeadAuthorization::sign(
+        intent,
+        predecessor,
+        successor,
+        authorities.clone(),
+        authorities.clone(),
+        fubix_proto::objects::PolicyTransitionEvidence::None,
+        &key,
+    );
     let grant_commitment =
         fubix_proto::objects::GrantRecord::from_server_authority(&authorities[0])
             .attribution_commitment();

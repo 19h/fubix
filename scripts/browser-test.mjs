@@ -181,7 +181,7 @@ for (let attempt = 0; attempt < 200; attempt += 1) {
   await sleep(250);
 }
 report.fragmentAfterOpen = await evaluate("location.hash");
-report.fragmentCarriesKey = await evaluate("location.href.includes('v8/')");
+report.fragmentCarriesKey = await evaluate("location.href.includes('v9/')");
 report.openedContent = await evaluate(
   "document.querySelector('.read').textContent.trim().slice(0, 40)",
 );
@@ -208,7 +208,7 @@ chrome.kill();
 
 const failures = [];
 if (!report.painted) failures.push("the interface did not paint");
-if (!report.link.startsWith(`${ORIGIN}/#v8/`)) failures.push("no capability link was produced");
+if (!report.link.startsWith(`${ORIGIN}/#v9/`)) failures.push("no capability link was produced");
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
 if (report.locationHash === "" && report.link === "") failures.push("no route");
 if (consoleErrors.length > 0) failures.push("console errors");

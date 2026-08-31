@@ -1,11 +1,11 @@
 # fubix
 
 fubix is an experimental, capability-addressed encrypted Drop service. Protocol
-v8 integrates the v7 adversarial review and is wire, link, ciphertext,
+v9 integrates the v8 adversarial review and is wire, link, ciphertext,
 cryptographic-domain, endpoint, local-state, and populated-store incompatible
-with every pre-v8 version.
+with every pre-v9 version.
 
-Do not use this repository for real secrets until protocol v8 has received an
+Do not use this repository for real secrets until protocol v9 has received an
 independent audit, the formal models have been independently executed, and the
 intended release/witness deployment has been reviewed. Passing local tests is
 not an independent security assessment.
@@ -19,22 +19,22 @@ Recovery is possible only with the Recovery Key; losing it is permanent.
 
 | Property | Current status |
 |---|---|
-| Content encryption | XChaCha20-Poly1305 with a fresh random nonce per seal; pre-v8 envelopes are rejected. |
-| Authorization | Every post-genesis Head mutation carries a persisted operation-authorized proof binding exact signed predecessor/successor manifests, complete predecessor policy, Grant ancestry/validity/revocation, required right, semantic transition, and monotonic epochs. Every capability pins the creator's genesis authority; clean clients replay the chain to that exact key. |
+| Content encryption | XChaCha20-Poly1305 with a fresh random nonce per seal; pre-v9 envelopes are rejected. |
+| Authorization | Every post-genesis Head mutation carries a persisted proof binding exact signed predecessor/successor manifests, both complete authority vectors, typed Grant/revocation evidence, the required right, semantic transition, and monotonic epochs. Store and client use one policy verifier and replay to the capability-pinned genesis key. |
 | Read sharing | A copied current-state Read Link carries one epoch key. An authenticated full-snapshot cutover opens live state without prior keys and receives no future epoch automatically. |
 | History | Public authenticated child semantics are the single topology authority; encrypted bodies cannot contradict them, and non-repair child relations must match the Head state observed at permit issue. Each semantic CAS consumes exact child/certificate permits, with one active transition reservation per child. |
 | Concurrent edits | A stale sequential writer rebases on the current tips; a genuine race preserves the losing revision as a reachable branch. All 32 reachable tips can be merged or rotated. |
-| Rollback | Exact signed-manifest checkpoints are checked before history opens. Rollback-safe repair additionally requires local and independently witnessed checkpoints before signing; the no-anchor API is explicitly destructive recovery. Multi-witness verification exists, but no independent operators ship here. |
+| Rollback | Every retained checkpoint must match the exact manifest and policy at its generation in the served authorization ancestry; a merely newer alternate fork fails. Rollback-safe repair requires local and independently witnessed ancestors before signing, and readers recheck committed evidence. The no-anchor API is explicitly destructive recovery. |
 | Deletion | Whole-Drop Delete freezes creates and uses the service's authoritative inventory—not a client traversal—to remove persisted and pending children before burying the Head. Cross-shard pending children receive anchor-specific target fences before inventory retirement. No signed status receipt or proof about backups/copies is provided. |
 | Recovery | Recoverable Shelf scans are complete-or-error and are groupable by the service. |
-| Native client | Deterministic all-asset manifests, multi-operator offline Ed25519 policy verification, monotonic state, and two isolated CI-runner rebuild comparisons ship; same-administration CI is not independent, and a local binary remains unverified until checked through an independently distributed trust policy. |
+| Native client | Deterministic manifest v2 binds the clean source commit/tree/repository, workflow hash, toolchain, and every asset. Multi-operator offline Ed25519 verification and two isolated CI-runner rebuild comparisons ship; same-administration CI is not independent. |
 | Browser client | Trusts the origin on every load. No browser setting in fubix removes that trust. |
 | Source address | Visible on direct connections. The repository does not deploy Tor, onion, OHTTP, relay, or operator separation. |
 | Attribution | Audit signs content with a Persona; Group Content Ambiguous is forgeable by any read-key holder; Content Unattributed makes no content-authorship claim. The service still sees the scoped Grant/API publisher in every mode. |
 | Admission | Size-weighted, object-bound BLAKE3 proof of work with one fixed-cost verification. Public listeners are disabled until global storage/egress budgets and one-use admission exist; PoW alone is not claimed as equitable abuse resistance. |
 
 The service also sees the clear control-anchor that groups a Drop's immutable
-children with its Head. This is an intentional v8 tradeoff: it removes stale
+children with its Head. This is an intentional v9 tradeoff: it removes stale
 per-child ACL copies and lets the service enforce current create, expiry, and
 purge authority, but it does not provide within-Drop unlinkability. It also sees
 public semantic topology, current selected revision digests and their count,
@@ -92,14 +92,17 @@ countersigned Grant workflow; it is never produced by relabelling a Control Link
 cargo test --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
-./formal/fubix-v8-executable-model.py
+./formal/fubix-v9-executable-model.py
 ./scripts/verify-tla-model.sh
 ./scripts/verify-proverif-model.sh
 cargo audit --deny warnings
 cargo deny --locked check
+./scripts/test-release-verification.py
+./scripts/test-source-export.py
 ./scripts/build-web.sh
 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
 FUBIX_SOURCE_REVISION="$(git rev-parse HEAD)" \
+FUBIX_SOURCE_REPOSITORY="$(git config --get remote.origin.url)" \
 ./scripts/reproducible-build.sh dist
 node scripts/browser-test.mjs http://127.0.0.1:8788
 ```
@@ -107,13 +110,13 @@ node scripts/browser-test.mjs http://127.0.0.1:8788
 The WebAssembly build verifies its host import surface. The browser test needs a
 Chromium-compatible browser. The SHA-pinned CI workflow generates CycloneDX
 SBOMs, attests the canonical release manifest, rebuilds on two isolated runners,
-and rejects any byte mismatch. It also output-compares the executable v8 model,
+and rejects any byte mismatch. It also output-compares the executable v9 model,
 exhausts the checksum-pinned bounded TLA+ configuration, builds checksum-pinned
 ProVerif 2.05 and compares its proof results, and exercises offline release-policy
 regressions. Local verification cannot produce that hosted
-identity or independent offline signatures. The v7 findings and exact residual
+identity or independent offline signatures. The v8 findings and exact residual
 release gates are reported in
-[`docs/FUBIX-v8-SECURITY-DISPOSITION.md`](docs/FUBIX-v8-SECURITY-DISPOSITION.md).
+[`docs/FUBIX-v9-SECURITY-DISPOSITION.md`](docs/FUBIX-v9-SECURITY-DISPOSITION.md).
 
 ## What remains outside the code
 

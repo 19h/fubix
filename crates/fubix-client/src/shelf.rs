@@ -299,6 +299,22 @@ impl Shelf {
         manifest: Digest,
         previous: &Checkpoint,
     ) -> Result<()> {
+        Self::verify_checkpoint_floor(head, manifest, previous)?;
+        if head.generation != previous.generation {
+            return Err(ClientError::Verification(
+                "a newer Head requires an authenticated authorization-chain ancestry proof".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks rollback/witness metadata before the caller authenticates exact
+    /// ancestry through the authorization chain.
+    pub(crate) fn verify_checkpoint_floor(
+        head: &HeadState,
+        manifest: Digest,
+        previous: &Checkpoint,
+    ) -> Result<()> {
         if head.absolute_max_expiry != previous.absolute_max_expiry {
             return Err(ClientError::Tampered);
         }
@@ -310,7 +326,7 @@ impl Shelf {
         }
         if head.generation == previous.generation
             && (manifest != previous.manifest_digest
-                || head.grant_state_hash() != previous.grant_state_hash)
+                || head.authority_commitment() != previous.authority_commitment)
         {
             return Err(ClientError::Verification(
                 "the service returned a different Head at an already observed generation".into(),
@@ -346,11 +362,37 @@ impl Shelf {
         Ok(())
     }
 
+    /// Advances a Shelf checkpoint from a fully authenticated open Drop.
+    pub fn observe_authenticated(
+        &mut self,
+        drop: &crate::drop::Drop<'_>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let scope = drop.capability().scope;
+        let manifest = drop.head_manifest()?;
+        if let Some(previous) = self
+            .entries
+            .get(&scope)
+            .and_then(|entry| entry.checkpoint.as_ref())
+        {
+            Self::verify_checkpoint_floor(drop.head(), manifest, previous)?;
+            drop.authenticates_checkpoint(previous)?;
+        }
+        let Some(entry) = self.entries.get_mut(&scope) else {
+            return Ok(());
+        };
+        entry.expiry = drop.head().expiry;
+        entry.checkpoint = Some(Self::checkpoint(drop.head(), manifest, now));
+        let created_at = entry.created_at;
+        self.mark_dirty(scope, created_at);
+        Ok(())
+    }
+
     fn checkpoint(head: &HeadState, manifest: Digest, now: Timestamp) -> Checkpoint {
         Checkpoint {
             generation: head.generation,
             manifest_digest: manifest,
-            grant_state_hash: head.grant_state_hash(),
+            authority_commitment: head.authority_commitment(),
             absolute_max_expiry: head.absolute_max_expiry,
             observed_at: now,
             witness_tree_heads: head
@@ -925,16 +967,15 @@ mod tests {
 
     /// §5.2.3: a local checkpoint is what makes a rollback detectable.
     #[test]
-    fn an_older_generation_than_the_local_checkpoint_is_refused() {
+    fn raw_checkpoint_updates_cannot_assert_unproved_forward_ancestry() {
         let recovery = RecoveryKey::generate().unwrap();
         let mut shelf = Shelf::recoverable(&recovery);
         let (capability, mut head) = recorded(&mut shelf);
 
         head.generation = 9;
         let manifest = head.checkpoint_digest();
-        shelf
-            .observe(&head, manifest, capability.scope, NOW)
-            .unwrap();
+        shelf.entries.get_mut(&capability.scope).unwrap().checkpoint =
+            Some(Shelf::checkpoint(&head, manifest, NOW));
 
         let mut rolled_back = head.clone();
         rolled_back.generation = 4;
@@ -948,11 +989,13 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ClientError::Verification(_)));
 
-        // Moving forwards is accepted.
+        // A raw higher generation is also refused: generation alone is not
+        // ancestry evidence.
         head.generation = 10;
-        shelf
+        let error = shelf
             .observe(&head, manifest, capability.scope, NOW)
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Verification(_)));
         assert_eq!(
             shelf
                 .get(capability.scope)
@@ -961,7 +1004,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .generation,
-            10
+            9
         );
     }
 

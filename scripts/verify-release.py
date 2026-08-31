@@ -17,7 +17,7 @@ manifest = json.loads(raw)
 canonical = json.dumps(manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii") + b"\n"
 if raw != canonical:
     raise SystemExit("release manifest is not canonical")
-if manifest.get("manifest_version") != 1 or manifest.get("protocol_version") != 8:
+if manifest.get("manifest_version") != 2 or manifest.get("protocol_version") != 9:
     raise SystemExit("unsupported release manifest")
 
 required = {
@@ -30,9 +30,18 @@ required = {
     "web/index.html",
     "web/security-headers.txt",
 }
-for field in ("rustc", "linker", "source_revision"):
+for field in ("rustc", "linker", "source_revision", "source_tree", "source_repository"):
     if not isinstance(manifest.get(field), str) or not manifest[field]:
         raise SystemExit(f"release manifest has no {field}")
+for field in ("source_revision", "source_tree", "build_workflow_sha256"):
+    value = manifest.get(field)
+    expected_lengths = {64} if field == "build_workflow_sha256" else {40, 64}
+    if (
+        not isinstance(value, str)
+        or len(value) not in expected_lengths
+        or any(c not in "0123456789abcdef" for c in value)
+    ):
+        raise SystemExit(f"release manifest has an invalid {field}")
 if not isinstance(manifest.get("source_date_epoch"), int) or manifest["source_date_epoch"] < 0:
     raise SystemExit("release manifest has an invalid source epoch")
 

@@ -1,0 +1,107 @@
+# Fubix v8 independent verification command output
+UTC 2026-08-31T05:49:31Z
+
+## Archive
+8bfddd7bcf52a743bc9137b976465c74c972160a722be0fd3b090b5e9a4405db  /mnt/data/xcy.zip
+bytes=3753310
+entries=755 duplicates=0 unsafe_paths=0 symlinks=0 testzip=None
+
+## Tool availability
+rustc=unavailable
+cargo=unavailable
+node=/opt/nvm/versions/node/v22.16.0/bin/node
+v22.16.0
+python3=/opt/pyvenv/bin/python3
+Python 3.13.5
+java=/usr/bin/java
+openjdk 21.0.11 2026-04-21
+OpenJDK Runtime Environment (build 21.0.11+10-1-deb13u2-Debian)
+go=/usr/local/go/bin/go
+flag provided but not defined: -version
+Go is a tool for managing Go source code.
+tlc=unavailable
+proverif=unavailable
+tamarin-prover=unavailable
+wasm-tools=unavailable
+
+## Git state
+bbf81a10e1c752717d5395e0b9c546e23adffbd2
+bbf81a1 feat: implement protocol v6
+dirty_paths=114
+
+## Static Rust test inventory
+rust_test_attributes=483
+
+## JavaScript syntax
+javascript_syntax_failures=0
+
+## Python syntax
+python_files=24 failures=0
+
+## Shell syntax
+shell_syntax_failures=0
+
+## WebAssembly
+99a5a14b5db09b1c309016233e11cc6500049f40681263e5b3df5732e77c5f63  /mnt/data/xcy_review/src/web/fubix_web.wasm
+bytes=1208956
+magic=0061736d version=1
+imports=[('fubix', 'host_random', 0)]
+export_count=33
+exports=['memory', 'fubix_alloc', 'fubix_free', 'fubix_take_error', 'fubix_engine_new', 'fubix_engine_free', 'fubix_engine_set_time', 'fubix_identity_generate', 'fubix_identity_import', 'fubix_identity_forget', 'fubix_identity_json', 'fubix_identity_reveal', 'fubix_shelf_json', 'fubix_shelf_export', 'fubix_shelf_import', 'fubix_capability_json', 'fubix_honesty_statement', 'fubix_doc_new', 'fubix_doc_title', 'fubix_doc_file', 'fubix_doc_free', 'fubix_op_create', 'fubix_op_open', 'fubix_op_edit', 'fubix_op_remove', 'fubix_op_recover', 'fubix_op_publish', 'fubix_op_respond', 'fubix_op_poll', 'fubix_op_free', '__getrandom_v03_custom', '__data_end', '__heap_base']
+
+## Supplied v8 model
+protocol-v8 adversarial transition model
+candidate states checked: 147456
+server-accepted states: 64
+server accepted with pinned genesis => clean client accepted: true
+writer/server genesis substitution rejected by clean client: true
+v7 epoch substitution rejected: true
+v7 authority laundering rejected: true
+v7 stale repair permit rejected: true
+v7 stale repair view rejected: true
+repair invalidates every prior-lineage permit: true
+checked_output_diff:
+
+## Release-verification regression tests
+......
+----------------------------------------------------------------------
+Ran 6 tests in 7.354s
+
+OK
+
+## Independent adversarial models
+### fubix-v8-policy-laundering-model.py
+protocol-v8 historical policy-laundering model
+proof 1 accepted by v8 clean verifier: True
+proof 2 accepted by v8 clean verifier: True
+proof 3 accepted by v8 clean verifier: True
+proof 4 accepted by v8 clean verifier: True
+final current policy fully valid: True
+forged controller envelope present in final policy: False
+controller-only historical operation accepted: True
+corrected verifier accepts forged first policy transition: False
+historical pinned-root replacement chain accepted: True
+fake root remains in final current policy: False
+### fubix-v8-checkpoint-fork-model.py
+protocol-v8 higher-generation checkpoint bypass model
+local checkpoint: generation 10, manifest A10
+served alternate fork: generation 11, manifest B11
+v8 checkpoint comparison accepts: True
+alternate chain valid to pinned genesis: True
+alternate chain contains checkpointed manifest: False
+history after the fork point silently excluded: ['A6', 'A7', 'A8', 'A9', 'A10']
+revocation on observed branch bypassed by alternate fork: True
+corrected ancestry-aware verifier accepts: False
+### fubix-v8-authorization-chain-liveness-model.py
+protocol-v8 authorization-chain liveness model
+final valid policy authorities: 5
+immutable Drop children consumed: 2053/4096
+history objects consumed: 0/2048
+authorization proofs reachable from current Head: 2049
+per-Grant immutable-object use: {'root': 417, 'delegate-1': 409, 'delegate-2': 409, 'delegate-3': 409, 'delegate-4': 409}
+honest store remains within every modeled quota: True
+clean client accepts complete authorization chain: False
+single-Grant upper bound for three-child semantic edits: 170
+average over 180 days: 0.944 edits/day
+
+## Diff whitespace check

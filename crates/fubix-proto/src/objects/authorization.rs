@@ -13,7 +13,10 @@ use crate::suite::Version;
 use crate::time::Timestamp;
 use crate::wire::{MAX_AUTHORITIES, ServerAuthority, canonical_authority_set_hash};
 
-use super::{HeadChange, HeadManifest, TransitionRef};
+use super::grant::{MAX_DELEGATION_DEPTH, MAX_GRANTS};
+use super::{
+    AttributionMode, Grant, GrantAuthorityPolicy, HeadChange, HeadManifest, TransitionRef,
+};
 
 /// Stable reference carried by a successor manifest and the next authorization.
 ///
@@ -150,6 +153,66 @@ impl Decode for AuthorizedOperation {
         Self::from_code(reader.uint()?).ok_or(codec::CodecError::Invalid(
             "unknown authorized Head operation",
         ))
+    }
+}
+
+/// Operation-specific evidence for an exact authority-policy transition.
+///
+/// Ordinary Head mutations carry [`Self::None`]. A delegation embeds the
+/// complete countersigned Grant whose canonical record is added; a revocation
+/// names the one record whose revocation bit changes. Keeping this evidence in
+/// the authorization chain lets a clean client replay policy history without
+/// trusting the service's current ACL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyTransitionEvidence {
+    /// No authority-policy mutation.
+    None,
+    /// Exactly one countersigned Grant is installed.
+    Delegate(Box<Grant>),
+    /// Exactly one existing Grant subtree root is revoked.
+    Revoke(GrantId),
+}
+
+impl Encode for PolicyTransitionEvidence {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(2);
+        match self {
+            Self::None => {
+                map.key(1).uint(0);
+                map.key(2).null();
+            }
+            Self::Delegate(grant) => {
+                map.key(1).uint(1);
+                grant.encode(map.key(2));
+            }
+            Self::Revoke(grant) => {
+                map.key(1).uint(2);
+                grant.encode(map.key(2));
+            }
+        }
+        map.finish();
+    }
+}
+
+impl Decode for PolicyTransitionEvidence {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let tag = map.key(1)?.uint()?;
+        let value = match tag {
+            0 => {
+                map.key(2)?.null()?;
+                Self::None
+            }
+            1 => Self::Delegate(Box::new(Grant::decode(map.key(2)?)?)),
+            2 => Self::Revoke(GrantId::decode(map.key(2)?)?),
+            _ => {
+                return Err(codec::CodecError::Invalid(
+                    "unknown policy-transition evidence",
+                ));
+            }
+        };
+        map.end()?;
+        Ok(value)
     }
 }
 
@@ -351,6 +414,10 @@ pub struct HeadAuthorization {
     pub successor: HeadManifest,
     /// Complete policy in force at the predecessor.
     pub predecessor_authorities: Vec<ServerAuthority>,
+    /// Complete intended policy at the successor.
+    pub successor_authorities: Vec<ServerAuthority>,
+    /// Typed evidence for the exact policy mutation, if any.
+    pub policy_evidence: PolicyTransitionEvidence,
     /// Operation-authorized signature over the complete proof.
     pub signature: Signature,
 }
@@ -358,7 +425,7 @@ pub struct HeadAuthorization {
 impl HeadAuthorization {
     fn unsigned_bytes(&self) -> Vec<u8> {
         let mut writer = Writer::with_capacity(4096);
-        let mut map = writer.map(4);
+        let mut map = writer.map(6);
         self.intent.encode(map.key(1));
         self.predecessor.encode(map.key(2));
         self.successor.encode(map.key(3));
@@ -367,6 +434,12 @@ impl HeadAuthorization {
             authority.encode(authorities.item());
         }
         authorities.finish();
+        let mut successor_authorities = map.key(5).array(self.successor_authorities.len());
+        for authority in &self.successor_authorities {
+            authority.encode(successor_authorities.item());
+        }
+        successor_authorities.finish();
+        self.policy_evidence.encode(map.key(6));
         map.finish();
         writer.into_vec()
     }
@@ -377,6 +450,8 @@ impl HeadAuthorization {
         predecessor: HeadManifest,
         successor: HeadManifest,
         predecessor_authorities: Vec<ServerAuthority>,
+        successor_authorities: Vec<ServerAuthority>,
+        policy_evidence: PolicyTransitionEvidence,
         signer: &SigningKey,
     ) -> Self {
         let mut proof = Self {
@@ -384,6 +459,8 @@ impl HeadAuthorization {
             predecessor,
             successor,
             predecessor_authorities,
+            successor_authorities,
+            policy_evidence,
             signature: Signature::from_bytes([0; 64]),
         };
         proof.signature = signer.sign(
@@ -414,6 +491,8 @@ impl HeadAuthorization {
             || self.successor.authority_commitment != self.intent.successor_policy
             || canonical_authority_set_hash(&self.predecessor_authorities)
                 != self.intent.predecessor_policy
+            || canonical_authority_set_hash(&self.successor_authorities)
+                != self.intent.successor_policy
             || self.predecessor.authorization != self.intent.previous
             || self.successor.authorization != Some(expected)
             || self.predecessor.key_epoch != self.intent.predecessor_key_epoch
@@ -432,6 +511,15 @@ impl HeadAuthorization {
                 && self.successor.transition != self.predecessor.transition)
             || !manifest_delta_valid(&self.predecessor, &self.successor, self.intent.operation)
             || !monotonic_epochs_valid(&self.intent)
+            || !policy_transition_valid(
+                &self.predecessor_authorities,
+                &self.successor_authorities,
+                self.intent.operation,
+                &self.policy_evidence,
+                self.intent.authorizer,
+                self.intent.authorized_at,
+                &self.predecessor,
+            )
             || !authority_valid(
                 &self.predecessor_authorities,
                 self.intent.authorizer,
@@ -612,6 +700,11 @@ impl Decode for HeadAuthorization {
             .key(4)?
             .array(MAX_AUTHORITIES)?
             .collect(ServerAuthority::decode)?;
+        let successor_authorities = fields
+            .key(5)?
+            .array(MAX_AUTHORITIES)?
+            .collect(ServerAuthority::decode)?;
+        let policy_evidence = PolicyTransitionEvidence::decode(fields.key(6)?)?;
         fields.end()?;
         unsigned.finish()?;
         Ok(Self {
@@ -619,9 +712,226 @@ impl Decode for HeadAuthorization {
             predecessor,
             successor,
             predecessor_authorities,
+            successor_authorities,
+            policy_evidence,
             signature,
         })
     }
+}
+
+/// Validates a complete authority state and its exact operation-specific
+/// transition. This is the one policy predicate used by proof verification in
+/// both the store and clean clients.
+pub fn policy_transition_valid(
+    before: &[ServerAuthority],
+    after: &[ServerAuthority],
+    operation: AuthorizedOperation,
+    evidence: &PolicyTransitionEvidence,
+    authorizer: GrantId,
+    at: Timestamp,
+    predecessor: &HeadManifest,
+) -> bool {
+    if !authorities_well_formed(before, predecessor.attribution)
+        || !authorities_well_formed(after, predecessor.attribution)
+    {
+        return false;
+    }
+    let Some(actor) = before
+        .iter()
+        .find(|authority| authority.grant_id == authorizer)
+    else {
+        return false;
+    };
+    match (operation, evidence) {
+        (AuthorizedOperation::Delegate, PolicyTransitionEvidence::Delegate(grant)) => {
+            delegated_authorities(before, after, actor, grant, at, predecessor)
+        }
+        (AuthorizedOperation::Revoke, PolicyTransitionEvidence::Revoke(target)) => {
+            revoked_authorities(before, after, actor, *target)
+        }
+        (AuthorizedOperation::Delegate | AuthorizedOperation::Revoke, _) => false,
+        (_, PolicyTransitionEvidence::None) => before == after,
+        _ => false,
+    }
+}
+
+/// Validates the canonical authority tree, including the unique immutable-shape
+/// controller root and every attenuation edge.
+pub fn authorities_well_formed(
+    authorities: &[ServerAuthority],
+    attribution: AttributionMode,
+) -> bool {
+    let Some(root) = authorities
+        .iter()
+        .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+    else {
+        return false;
+    };
+    if root.grant_hash != Digest::default()
+        || root.envelope.is_some()
+        || root.parent_grant_hash.is_some()
+        || root.depth != MAX_DELEGATION_DEPTH
+        || root.rights != Rights::CONTROLLER
+        || root.valid_from != Timestamp::EPOCH
+        || root.revoked
+        || authorities.len() > MAX_GRANTS
+        || authorities
+            .windows(2)
+            .any(|pair| pair[0].grant_id >= pair[1].grant_id)
+        || authorities.iter().any(|authority| {
+            authority.valid_from >= authority.valid_until
+                || authority.depth > MAX_DELEGATION_DEPTH
+                || match attribution {
+                    AttributionMode::Audit => authority.delegate_persona.is_none(),
+                    _ => authority.delegate_persona.is_some(),
+                }
+                || (authority.grant_id != ROOT_GRANT_ID
+                    && (authority.grant_hash == Digest::default()
+                        || authority.envelope.is_none()
+                        || authority.parent_grant_hash == Some(Digest::default())))
+        })
+    {
+        return false;
+    }
+    for (index, authority) in authorities.iter().enumerate() {
+        if authority.grant_id == ROOT_GRANT_ID {
+            continue;
+        }
+        if authorities[..index]
+            .iter()
+            .any(|candidate| candidate.grant_hash == authority.grant_hash)
+        {
+            return false;
+        }
+        let parent = match authority.parent_grant_hash {
+            None => root,
+            Some(parent_hash) => {
+                let Some(parent) = authorities
+                    .iter()
+                    .find(|candidate| candidate.grant_hash == parent_hash)
+                else {
+                    return false;
+                };
+                parent
+            }
+        };
+        let depth_ok = if parent.grant_id == ROOT_GRANT_ID {
+            authority.depth <= parent.depth
+        } else {
+            authority.depth < parent.depth
+        };
+        if !parent.rights.contains(Rights::DELEGATE)
+            || !parent.rights.attenuates_to(authority.rights)
+            || authority.valid_from < parent.valid_from
+            || authority.valid_until > parent.valid_until
+            || !depth_ok
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn delegated_authorities(
+    old: &[ServerAuthority],
+    new: &[ServerAuthority],
+    delegator: &ServerAuthority,
+    grant: &Grant,
+    at: Timestamp,
+    predecessor: &HeadManifest,
+) -> bool {
+    if new.len() != old.len().saturating_add(1)
+        || !old.iter().all(|authority| new.contains(authority))
+    {
+        return false;
+    }
+    let Some(child) = new.iter().find(|candidate| !old.contains(candidate)) else {
+        return false;
+    };
+    let Some(envelope) = child.envelope else {
+        return false;
+    };
+    let expected = grant.record().with_envelope(envelope).server_authority();
+    let parent = (delegator.grant_id != ROOT_GRANT_ID).then_some(delegator);
+    let Some(root) = old
+        .iter()
+        .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+    else {
+        return false;
+    };
+    *child == expected
+        && grant.offer.grantor_api_public_key == delegator.public_key
+        && grant
+            .verify_for_authority(
+                parent,
+                GrantAuthorityPolicy {
+                    root_rights: root.rights,
+                    version: predecessor.version,
+                    scope: predecessor.scope,
+                    attribution: predecessor.attribution,
+                    current_epoch: predecessor.key_epoch,
+                    now: at,
+                },
+            )
+            .is_ok()
+}
+
+fn is_descendant_of(
+    authorities: &[ServerAuthority],
+    candidate: &ServerAuthority,
+    ancestor: &ServerAuthority,
+) -> bool {
+    if ancestor.grant_id == ROOT_GRANT_ID {
+        return candidate.grant_id != ROOT_GRANT_ID;
+    }
+    let mut parent_hash = candidate.parent_grant_hash;
+    for _ in 0..authorities.len() {
+        let Some(hash) = parent_hash else {
+            return false;
+        };
+        if hash == ancestor.grant_hash {
+            return true;
+        }
+        let Some(parent) = authorities
+            .iter()
+            .find(|authority| authority.grant_hash == hash)
+        else {
+            return false;
+        };
+        parent_hash = parent.parent_grant_hash;
+    }
+    false
+}
+
+fn revoked_authorities(
+    old: &[ServerAuthority],
+    new: &[ServerAuthority],
+    revoker: &ServerAuthority,
+    target_id: GrantId,
+) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut changed = None;
+    for before in old {
+        let Some(after) = new
+            .iter()
+            .find(|candidate| candidate.grant_id == before.grant_id)
+        else {
+            return false;
+        };
+        let mut expected = *before;
+        if before.grant_id == target_id && !before.revoked {
+            expected.revoked = true;
+            changed = Some(before);
+        }
+        if *after != expected {
+            return false;
+        }
+    }
+    changed.is_some_and(|target| {
+        target.grant_id != revoker.grant_id && is_descendant_of(old, target, revoker)
+    })
 }
 
 fn monotonic_epochs_valid(intent: &AuthorizationIntent) -> bool {
@@ -803,6 +1113,10 @@ mod tests {
         .sign(root)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the proof fixture constructs every closed Head-operation delta"
+    )]
     fn proof(
         operation: AuthorizedOperation,
         actor_id: GrantId,
@@ -903,12 +1217,20 @@ mod tests {
         }
         successor = successor.sign(actor);
         (
-            HeadAuthorization::sign(intent, predecessor, successor, proof_authorities, actor),
+            HeadAuthorization::sign(
+                intent,
+                predecessor,
+                successor,
+                proof_authorities.clone(),
+                proof_authorities,
+                PolicyTransitionEvidence::None,
+                actor,
+            ),
             reference,
         )
     }
 
-    /// Binary regression for the pre-v8 transition-authority-laundering shape.
+    /// Binary regression for the pre-v9 transition-authority-laundering shape.
     #[test]
     fn an_editor_signature_cannot_launder_a_controller_only_repair() {
         let root = key(1);
@@ -997,5 +1319,64 @@ mod tests {
             stale,
         );
         assert!(!stale_policy.verify(reference));
+    }
+
+    /// Regression for F8-01: a limited live delegator cannot temporarily swap
+    /// in a fake controller root and later restore the honest policy.
+    #[test]
+    fn temporary_policy_and_root_laundering_is_rejected() {
+        let root = key(1);
+        let delegator = key(2);
+        let fake_root = key(3);
+        let delegator_id = GrantId::from_bytes([2; 16]);
+        let valid = vec![
+            authority(ROOT_GRANT_ID, &root, Rights::CONTROLLER, None, 100, false),
+            authority(
+                delegator_id,
+                &delegator,
+                Rights::READER | Rights::DELEGATE,
+                None,
+                90,
+                false,
+            ),
+        ];
+        let mut replaced = valid.clone();
+        replaced[0] = authority(
+            ROOT_GRANT_ID,
+            &fake_root,
+            Rights::CONTROLLER,
+            None,
+            100,
+            false,
+        );
+        let predecessor = genesis(&valid, &root);
+
+        assert!(authorities_well_formed(&valid, AttributionMode::Audit));
+        assert!(authorities_well_formed(&replaced, AttributionMode::Audit));
+        assert!(!policy_transition_valid(
+            &valid,
+            &replaced,
+            AuthorizedOperation::Delegate,
+            &PolicyTransitionEvidence::None,
+            delegator_id,
+            AT,
+            &predecessor,
+        ));
+        assert!(!policy_transition_valid(
+            &replaced,
+            &valid,
+            AuthorizedOperation::Delegate,
+            &PolicyTransitionEvidence::None,
+            ROOT_GRANT_ID,
+            AT,
+            &predecessor,
+        ));
+        assert!(authority_valid(
+            &replaced,
+            ROOT_GRANT_ID,
+            fake_root.verifying_key(),
+            Rights::CONTROLLER,
+            AT,
+        ));
     }
 }

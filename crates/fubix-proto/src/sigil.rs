@@ -1,7 +1,7 @@
 //! Sigils: deterministic local identicons and aliases for a Persona (§12).
 //!
 //! ```text
-//! sigil_seed = SHA-256("drop-sigil-v8" || persona_public_key)
+//! sigil_seed = SHA-256("drop-sigil-v9" || persona_public_key)
 //! ```
 //!
 //! Everything here is rendered locally from that seed. Nothing is fetched, and no
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn the_seed_matches_the_specified_derivation() {
         let key = persona(7);
-        let expected = hash::sha256(&[b"drop-sigil-v8", &key.to_bytes()]);
+        let expected = hash::sha256(&[b"drop-sigil-v9", &key.to_bytes()]);
         assert_eq!(Sigil::from_persona(key).seed(), &expected);
     }
 

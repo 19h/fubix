@@ -240,7 +240,7 @@ mod tests {
         let transport = Arc::new(StepTransport::new("https://drop.example"));
         let inner = Arc::clone(&transport);
         let mut operation = Operation::new(transport, async move {
-            let response = inner.send("/v8/object/fetch", vec![1, 2, 3]).await?;
+            let response = inner.send("/v9/object/fetch", vec![1, 2, 3]).await?;
             Ok::<_, TransportError>(response.len())
         });
 
@@ -248,7 +248,7 @@ mod tests {
             panic!("expected a request");
         };
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/v8/object/fetch");
+        assert_eq!(requests[0].path, "/v9/object/fetch");
         assert_eq!(requests[0].body, vec![1, 2, 3]);
 
         operation.respond(requests[0].id, Ok(vec![0; 9]));
@@ -265,7 +265,7 @@ mod tests {
         let mut operation = Operation::new(transport, async move {
             let mut total = 0;
             for index in 0..3u8 {
-                let response = inner.send("/v8/object/fetch", vec![index]).await?;
+                let response = inner.send("/v9/object/fetch", vec![index]).await?;
                 total += response.len();
             }
             Ok::<_, TransportError>(total)
@@ -290,7 +290,7 @@ mod tests {
         let transport = Arc::new(StepTransport::new("https://drop.example"));
         let inner = Arc::clone(&transport);
         let mut operation = Operation::new(transport, async move {
-            inner.send("/v8/object/fetch", Vec::new()).await
+            inner.send("/v9/object/fetch", Vec::new()).await
         });
         let Some(Step::Requests(requests)) = operation.step() else {
             panic!("expected a request");
@@ -312,7 +312,7 @@ mod tests {
             let probes = (0..4u8)
                 .map(|index| {
                     let transport = &inner;
-                    async move { transport.send("/v8/object/fetch", vec![index]).await }
+                    async move { transport.send("/v9/object/fetch", vec![index]).await }
                 })
                 .collect();
             fubix_client::join::join_all(probes).await

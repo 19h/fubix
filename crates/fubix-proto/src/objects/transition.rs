@@ -23,6 +23,11 @@ use super::head::MAX_HEADS;
 /// reservations expire, and only a successful semantic Head CAS commits one to
 /// this counter.
 pub const MAX_HISTORY_OBJECTS: u32 = 2_048;
+/// Maximum number of operation-authorization proofs in one Drop lineage.
+///
+/// This is independent of semantic history: expiry, policy, witness, and other
+/// non-semantic Head mutations also append authorization proofs.
+pub const MAX_AUTHORIZATION_PROOFS: u32 = 4_096;
 /// Maximum reconciled local/device checkpoints committed by one repair.
 pub const MAX_REPAIR_CHECKPOINTS: usize = 16;
 

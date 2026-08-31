@@ -1,4 +1,4 @@
-//! Minimal benchmark harness for the actual protocol-v8 BLAKE3 admission path.
+//! Minimal benchmark harness for the actual protocol-v9 BLAKE3 admission path.
 //!
 //! This is intentionally dependency-free so the same source can be run on each
 //! candidate desktop/server target. Browser, phone, GPU, and ASIC measurements

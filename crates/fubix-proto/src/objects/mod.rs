@@ -43,6 +43,7 @@ use crate::suite::Version;
 
 pub use authorization::{
     AuthorizationIntent, AuthorizationRef, AuthorizedOperation, HeadAuthorization,
+    PolicyTransitionEvidence, authorities_well_formed, policy_transition_valid,
 };
 pub use catalog::{
     CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, SlotAddress, catalog_epochs,
@@ -59,8 +60,8 @@ pub use revision::{
     AttachmentRef, Attestation, AttributionMode, PayloadKind, Revision, RevisionBody, RevisionError,
 };
 pub use transition::{
-    HeadTransition, MAX_HISTORY_OBJECTS, RepairEvidence, TransitionError, TransitionKind,
-    TransitionRef,
+    HeadTransition, MAX_AUTHORIZATION_PROOFS, MAX_HISTORY_OBJECTS, RepairEvidence, TransitionError,
+    TransitionKind, TransitionRef,
 };
 pub use visibility::{
     Audience, VisibilityBody, VisibilityEvent, VisibilityTimeSource, replay as replay_visibility,
@@ -2403,11 +2404,11 @@ mod tests {
         assert!(matches!(result, Err(ObjectError::Aead(_))));
     }
 
-    /// Binary regression for the pre-v8 epoch-substitution shape: a semantic child
+    /// Binary regression for the pre-v9 epoch-substitution shape: a semantic child
     /// has one epoch claim, and its enclosing header must repeat that exact
     /// value or fail canonical decoding before storage authorization.
     #[test]
-    fn v8_rejects_the_pre_v8_child_epoch_substitution_shape() {
+    fn v9_rejects_the_pre_v9_child_epoch_substitution_shape() {
         let malformed = ObjectHeader::new(
             Version::CURRENT,
             ObjectKind::Revision,

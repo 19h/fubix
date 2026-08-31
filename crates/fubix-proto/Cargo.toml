@@ -1,6 +1,6 @@
 [package]
 name = "fubix-proto"
-description = "Sans-I/O protocol core for the fubix capability-addressed encrypted Drop service (protocol v8)."
+description = "Sans-I/O protocol core for the fubix capability-addressed encrypted Drop service (protocol v9)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

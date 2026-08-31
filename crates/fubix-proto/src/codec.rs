@@ -32,7 +32,7 @@ use core::fmt;
 
 /// Maximum structural nesting depth accepted by the decoder.
 ///
-/// The deepest object in protocol v8 nests only a few levels; the limit exists to
+/// The deepest object in protocol v9 nests only a few levels; the limit exists to
 /// bound decoder stack usage on hostile input, not to constrain the schema.
 pub const MAX_DEPTH: u32 = 16;
 

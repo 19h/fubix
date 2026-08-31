@@ -48,10 +48,11 @@ use fubix_proto::objects::head::MAX_WITNESSES;
 use fubix_proto::objects::{
     AttributionMode, Audience, AuthorizationIntent, AuthorizedOperation, Checkpoint, ChildContext,
     Discriminator, Document, DocumentPatch, EpochCutover, GrantAuthorityPolicy, GrantRecord,
-    HeadAuthorization, HeadChange, HeadState, HeadTransition, MAX_HISTORY_OBJECTS, ObjectHeader,
-    ObjectKind, PayloadKind, PriorHistoryPolicy, RepairEvidence, Revision, RevisionBody,
-    SealedObject, TransitionKind, TransitionRef, VisibilityBody, VisibilityEvent, VisibilityMark,
-    VisibilityTimeSource, WitnessCheckpoint,
+    HeadAuthorization, HeadChange, HeadState, HeadTransition, MAX_AUTHORIZATION_PROOFS,
+    MAX_HISTORY_OBJECTS, ObjectHeader, ObjectKind, PayloadKind, PolicyTransitionEvidence,
+    PriorHistoryPolicy, RepairEvidence, Revision, RevisionBody, SealedObject, TransitionKind,
+    TransitionRef, VisibilityBody, VisibilityEvent, VisibilityMark, VisibilityTimeSource,
+    WitnessCheckpoint,
 };
 use fubix_proto::padding::Profile;
 use fubix_proto::rights::Rights;
@@ -166,7 +167,9 @@ pub struct Drop<'a> {
     child_evidence: BTreeMap<Digest, ChildEvidence>,
     transition_locators: BTreeSet<Locator>,
     authorization_locators: BTreeSet<Locator>,
+    authorization_manifests: BTreeMap<u64, (Digest, Digest)>,
     pending_repair_evidence: Option<RepairEvidence>,
+    pending_policy_evidence: PolicyTransitionEvidence,
     options: DropOptions,
 }
 
@@ -307,7 +310,9 @@ impl<'a> Drop<'a> {
             child_evidence: BTreeMap::new(),
             transition_locators: BTreeSet::new(),
             authorization_locators: BTreeSet::new(),
+            authorization_manifests: BTreeMap::new(),
             pending_repair_evidence: None,
+            pending_policy_evidence: PolicyTransitionEvidence::None,
             options,
         };
         let revision_hash = drop
@@ -340,7 +345,7 @@ impl<'a> Drop<'a> {
         anchors: RepairAnchors,
     ) -> Result<RepairDrop<'a>> {
         let mut handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
-        handle.drop.repair_evidence(&anchors)?;
+        handle.drop.repair_evidence(&anchors).await?;
         handle.anchors = Some(anchors);
         Ok(handle)
     }
@@ -386,7 +391,9 @@ impl<'a> Drop<'a> {
             child_evidence: BTreeMap::new(),
             transition_locators: BTreeSet::new(),
             authorization_locators: BTreeSet::new(),
+            authorization_manifests: BTreeMap::new(),
             pending_repair_evidence: None,
+            pending_policy_evidence: PolicyTransitionEvidence::None,
             options,
         };
         drop.verify_authorization_chain().await?;
@@ -417,13 +424,13 @@ impl<'a> Drop<'a> {
         checkpoint: Option<Checkpoint>,
     ) -> Result<Self> {
         let (head, head_sealed) = fetch_head(session, &capability).await?;
-        if let Some(previous) = checkpoint {
+        if let Some(previous) = &checkpoint {
             let manifest = head_sealed
                 .header
                 .head_manifest
                 .ok_or(ClientError::Tampered)?
                 .commitment();
-            crate::shelf::Shelf::verify_checkpoint(&head, manifest, &previous)?;
+            crate::shelf::Shelf::verify_checkpoint_floor(&head, manifest, previous)?;
         }
         let options = DropOptions {
             version: head.version,
@@ -444,9 +451,22 @@ impl<'a> Drop<'a> {
             child_evidence: BTreeMap::new(),
             transition_locators: BTreeSet::new(),
             authorization_locators: BTreeSet::new(),
+            authorization_manifests: BTreeMap::new(),
             pending_repair_evidence: None,
+            pending_policy_evidence: PolicyTransitionEvidence::None,
             options,
         };
+        if let Some(previous) = checkpoint.as_ref() {
+            let (locators, manifests) = drop
+                .authenticate_authorization_chain(
+                    &drop.head,
+                    &drop.head_sealed,
+                    core::slice::from_ref(previous),
+                )
+                .await?;
+            drop.authorization_locators.extend(locators);
+            drop.authorization_manifests = manifests;
+        }
         drop.load_history().await?;
         Ok(drop)
     }
@@ -454,6 +474,34 @@ impl<'a> Drop<'a> {
     /// Re-reads the Head and the history.
     pub async fn refresh(&mut self) -> Result<()> {
         let (head, head_sealed) = fetch_head(self.session, &self.capability).await?;
+        let retained_manifest = self
+            .head_sealed
+            .header
+            .head_manifest
+            .ok_or(ClientError::Tampered)?
+            .commitment();
+        let retained = Checkpoint {
+            generation: self.head.generation,
+            manifest_digest: retained_manifest,
+            authority_commitment: self.head.authority_commitment(),
+            absolute_max_expiry: self.head.absolute_max_expiry,
+            observed_at: self.session.now(),
+            witness_tree_heads: self
+                .head
+                .witnesses
+                .iter()
+                .map(|receipt| receipt.tree_head)
+                .collect(),
+        };
+        let served_manifest = head_sealed
+            .header
+            .head_manifest
+            .ok_or(ClientError::Tampered)?
+            .commitment();
+        crate::shelf::Shelf::verify_checkpoint_floor(&head, served_manifest, &retained)?;
+        let (authorization_locators, authorization_manifests) = self
+            .authenticate_authorization_chain(&head, &head_sealed, core::slice::from_ref(&retained))
+            .await?;
         if head.absolute_max_expiry != self.head.absolute_max_expiry
             || head.generation < self.head.generation
             || (head.generation == self.head.generation
@@ -476,7 +524,8 @@ impl<'a> Drop<'a> {
         self.events.clear();
         self.child_evidence.clear();
         self.transition_locators.clear();
-        self.authorization_locators.clear();
+        self.authorization_locators = authorization_locators;
+        self.authorization_manifests = authorization_manifests;
         self.load_history().await
     }
 
@@ -502,6 +551,19 @@ impl<'a> Drop<'a> {
             .head_manifest
             .map(|manifest| manifest.commitment())
             .ok_or(ClientError::Tampered)
+    }
+
+    pub(crate) fn authenticates_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        if !checkpoint_matches_authenticated_lineage(
+            checkpoint,
+            self.head.absolute_max_expiry,
+            &self.authorization_manifests,
+        ) {
+            return Err(ClientError::Verification(
+                "checkpoint conflicts with the authenticated Head lineage".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the Drop currently has concurrent branches awaiting a merge.
@@ -872,7 +934,7 @@ impl<'a> Drop<'a> {
         document: &Document,
         anchors: &RepairAnchors,
     ) -> Result<Digest> {
-        let evidence = self.repair_evidence(anchors)?;
+        let evidence = self.repair_evidence(anchors).await?;
         self.repair_with_evidence(document, evidence).await
     }
 
@@ -898,7 +960,7 @@ impl<'a> Drop<'a> {
         self.repair_with_evidence(document, evidence).await
     }
 
-    fn repair_evidence(&self, anchors: &RepairAnchors) -> Result<RepairEvidence> {
+    async fn repair_evidence(&self, anchors: &RepairAnchors) -> Result<RepairEvidence> {
         if anchors.witnessed.witness_tree_heads.is_empty() {
             return Err(ClientError::Verification(
                 "rollback-safe repair requires an independently witnessed checkpoint".into(),
@@ -920,8 +982,15 @@ impl<'a> Drop<'a> {
             .chain(trusted_devices.iter())
             .chain(core::iter::once(&anchors.witnessed))
         {
-            crate::shelf::Shelf::verify_checkpoint(&self.head, predecessor, checkpoint)?;
+            crate::shelf::Shelf::verify_checkpoint_floor(&self.head, predecessor, checkpoint)?;
         }
+        let checkpoints: Vec<_> = core::iter::once(&anchors.local)
+            .chain(trusted_devices.iter())
+            .chain(core::iter::once(&anchors.witnessed))
+            .cloned()
+            .collect();
+        self.authenticate_authorization_chain(&self.head, &self.head_sealed, &checkpoints)
+            .await?;
         let evidence = RepairEvidence {
             local_checkpoint: Some(anchors.local.clone()),
             trusted_device_checkpoints: trusted_devices,
@@ -1508,7 +1577,10 @@ impl<'a> Drop<'a> {
             state.grants.push(record);
             state.policy_epoch = state.policy_epoch.saturating_add(1);
         });
-        self.commit(Operation::HeadDelegate, next).await.map(|_| ())
+        self.pending_policy_evidence = PolicyTransitionEvidence::Delegate(Box::new(grant.clone()));
+        let committed = self.commit(Operation::HeadDelegate, next).await;
+        self.pending_policy_evidence = PolicyTransitionEvidence::None;
+        committed.map(|_| ())
     }
 
     /// Revokes a Grant.
@@ -1540,7 +1612,10 @@ impl<'a> Drop<'a> {
             state.policy_epoch = state.policy_epoch.saturating_add(1);
             state.revocation_epoch = state.revocation_epoch.saturating_add(1);
         });
-        self.commit(Operation::HeadRevoke, next).await.map(|_| ())
+        self.pending_policy_evidence = PolicyTransitionEvidence::Revoke(grant);
+        let committed = self.commit(Operation::HeadRevoke, next).await;
+        self.pending_policy_evidence = PolicyTransitionEvidence::None;
+        committed.map(|_| ())
     }
 
     /// Every immutable child address this client observed for the Drop.
@@ -1775,11 +1850,14 @@ impl<'a> Drop<'a> {
             let successor = sealed.header.head_manifest.ok_or(ClientError::Tampered)?;
             let predecessor_authorities: Vec<_> =
                 self.head.grants.iter().map(authority_from).collect();
+            let successor_authorities: Vec<_> = next.grants.iter().map(authority_from).collect();
             let authorization = HeadAuthorization::sign(
                 intent,
                 predecessor,
                 successor,
                 predecessor_authorities,
+                successor_authorities,
+                self.pending_policy_evidence.clone(),
                 &signer,
             );
             let grant_commitment = self
@@ -1854,6 +1932,13 @@ impl<'a> Drop<'a> {
             }
             self.authorization_locators
                 .insert(authorization_ref.locator);
+            self.authorization_manifests
+                .entry(predecessor.generation)
+                .or_insert((predecessor.commitment(), predecessor.authority_commitment));
+            self.authorization_manifests.insert(
+                successor.generation,
+                (successor.commitment(), successor.authority_commitment),
+            );
             Ok(accepted.expiry)
         })
     }
@@ -2272,6 +2357,28 @@ impl<'a> Drop<'a> {
                 cursor,
                 self.capability.scope,
             )?;
+            if transition.repair_evidence.as_ref().is_some_and(|evidence| {
+                evidence
+                    .local_checkpoint
+                    .iter()
+                    .chain(evidence.trusted_device_checkpoints.iter())
+                    .chain(evidence.witnessed_checkpoint.iter())
+                    .any(|checkpoint| {
+                        checkpoint.absolute_max_expiry != self.head.absolute_max_expiry
+                            || self
+                                .authorization_manifests
+                                .get(&checkpoint.generation)
+                                .is_none_or(|(manifest, policy)| {
+                                    *manifest != checkpoint.manifest_digest
+                                        || *policy != checkpoint.authority_commitment
+                                })
+                    })
+            }) {
+                return Err(ClientError::Verification(
+                    "repair evidence contains a checkpoint outside the authenticated Head lineage"
+                        .into(),
+                ));
+            }
             if first
                 && (transition.next_heads != self.head.heads
                     || transition.next_visibility != self.head.visibility_tip
@@ -2360,25 +2467,39 @@ impl<'a> Drop<'a> {
     /// This is independent of the semantic child walk so a fabricated repair,
     /// revocation, expiry change, or policy transition cannot hide below a later
     /// legitimately signed edit.
-    async fn verify_authorization_chain(&mut self) -> Result<()> {
-        let mut successor = self
-            .head_sealed
+    async fn authenticate_authorization_chain(
+        &self,
+        head: &HeadState,
+        head_sealed: &SealedObject,
+        checkpoints: &[Checkpoint],
+    ) -> Result<(BTreeSet<Locator>, BTreeMap<u64, (Digest, Digest)>)> {
+        let mut successor = head_sealed
             .header
             .head_manifest
             .ok_or(ClientError::Tampered)?;
-        if successor.generation == 1 {
-            return if self.pinned_genesis(&successor) {
-                Ok(())
-            } else {
-                Err(ClientError::Tampered)
-            };
+        let mut locators = BTreeSet::new();
+        let mut manifests = BTreeMap::new();
+        let mut expected_authorities: Vec<_> = head.grants.iter().map(authority_from).collect();
+        let pins_root = |authorities: &[ServerAuthority]| {
+            authorities
+                .iter()
+                .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+                .is_some_and(|root| root.public_key == self.capability.genesis_authority)
+        };
+        if !pins_root(&expected_authorities) {
+            return Err(ClientError::Tampered);
         }
+        manifests.insert(
+            successor.generation,
+            (successor.commitment(), successor.authority_commitment),
+        );
         let locator_key = self.locator_key()?;
         let mut seen = BTreeSet::new();
         let mut latest_authorization_time = self.session.now();
-        loop {
+        while successor.generation != 1 {
             let reference = successor.authorization.ok_or(ClientError::Tampered)?;
-            if !seen.insert(reference.commitment) || seen.len() > MAX_TRAVERSAL {
+            if !seen.insert(reference.commitment) || seen.len() > MAX_AUTHORIZATION_PROOFS as usize
+            {
                 return Err(ClientError::Tampered);
             }
             let stored = self
@@ -2393,23 +2514,55 @@ impl<'a> Drop<'a> {
                 reference,
                 self.capability.scope,
             )?;
-            if authorization.successor != successor {
+            if authorization.successor != successor
+                || authorization.successor_authorities != expected_authorities
+                || !pins_root(&authorization.predecessor_authorities)
+                || !pins_root(&authorization.successor_authorities)
+            {
                 return Err(ClientError::Tampered);
             }
             if authorization.intent.authorized_at > latest_authorization_time {
                 return Err(ClientError::Tampered);
             }
             latest_authorization_time = authorization.intent.authorized_at;
-            self.authorization_locators.insert(reference.locator);
+            locators.insert(reference.locator);
+            expected_authorities.clone_from(&authorization.predecessor_authorities);
             successor = authorization.predecessor;
-            if successor.generation == 1 {
-                return if self.pinned_genesis(&successor) {
-                    Ok(())
-                } else {
-                    Err(ClientError::Tampered)
-                };
+            if manifests
+                .insert(
+                    successor.generation,
+                    (successor.commitment(), successor.authority_commitment),
+                )
+                .is_some()
+            {
+                return Err(ClientError::Tampered);
             }
         }
+        if !self.pinned_genesis(&successor) {
+            return Err(ClientError::Tampered);
+        }
+        for checkpoint in checkpoints {
+            if !checkpoint_matches_authenticated_lineage(
+                checkpoint,
+                head.absolute_max_expiry,
+                &manifests,
+            ) {
+                return Err(ClientError::Verification(format!(
+                    "checkpoint generation {} is on a conflicting Head lineage",
+                    checkpoint.generation
+                )));
+            }
+        }
+        Ok((locators, manifests))
+    }
+
+    async fn verify_authorization_chain(&mut self) -> Result<()> {
+        let (locators, manifests) = self
+            .authenticate_authorization_chain(&self.head, &self.head_sealed, &[])
+            .await?;
+        self.authorization_locators.extend(locators);
+        self.authorization_manifests = manifests;
+        Ok(())
     }
 
     /// The capability, rather than the server-selected proof graph, supplies
@@ -2634,6 +2787,7 @@ async fn fetch_head(
         .ok_or(ClientError::Tampered)?;
     if manifest.authority_commitment
         != fubix_proto::wire::canonical_authority_set_hash(&stored.authorities)
+        || !fubix_proto::objects::authorities_well_formed(&stored.authorities, head.attribution)
         || stored
             .authorities
             .iter()
@@ -2710,6 +2864,20 @@ async fn fetch_head(
     head.grants = grants;
     head.validate().map_err(|_| ClientError::Tampered)?;
     Ok((head, stored.payload))
+}
+
+fn checkpoint_matches_authenticated_lineage(
+    checkpoint: &Checkpoint,
+    absolute_max_expiry: Timestamp,
+    manifests: &BTreeMap<u64, (Digest, Digest)>,
+) -> bool {
+    checkpoint.absolute_max_expiry == absolute_max_expiry
+        && manifests
+            .get(&checkpoint.generation)
+            .is_some_and(|(manifest, policy)| {
+                *manifest == checkpoint.manifest_digest
+                    && *policy == checkpoint.authority_commitment
+            })
 }
 
 /// Merges branch documents deterministically, preserving every version.
@@ -2806,5 +2974,45 @@ mod tests {
     #[test]
     fn merging_nothing_yields_an_empty_document() {
         assert_eq!(merge_documents(&[]), Document::default());
+    }
+
+    /// F8-02: witness logging of both branches cannot make a conflicting exact
+    /// checkpoint an ancestor of a served higher-generation fork.
+    #[test]
+    fn higher_generation_and_dual_witnesses_do_not_override_exact_ancestry() {
+        let expiry = Timestamp::from_secs(999);
+        let checkpoint = Checkpoint {
+            generation: 10,
+            manifest_digest: Digest::from_bytes([10; 32]),
+            authority_commitment: Digest::from_bytes([20; 32]),
+            absolute_max_expiry: expiry,
+            observed_at: Timestamp::from_secs(100),
+            witness_tree_heads: Vec::new(),
+        };
+        let honest = BTreeMap::from([(
+            10,
+            (checkpoint.manifest_digest, checkpoint.authority_commitment),
+        )]);
+        let alternate_higher_fork = BTreeMap::from([
+            (
+                10,
+                (Digest::from_bytes([11; 32]), Digest::from_bytes([21; 32])),
+            ),
+            (
+                11,
+                (Digest::from_bytes([12; 32]), Digest::from_bytes([22; 32])),
+            ),
+        ]);
+
+        assert!(checkpoint_matches_authenticated_lineage(
+            &checkpoint,
+            expiry,
+            &honest,
+        ));
+        assert!(!checkpoint_matches_authenticated_lineage(
+            &checkpoint,
+            expiry,
+            &alternate_higher_fork,
+        ));
     }
 }

@@ -12,8 +12,8 @@
 //! Sharding replaces the single object with a fixed grid of candidate slots:
 //!
 //! ```text
-//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v8"     || u64be(e) || u16be(i))
-//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v8" || u64be(e) || u16be(i), 32)
+//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v9"     || u64be(e) || u16be(i))
+//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v9" || u64be(e) || u16be(i), 32)
 //! ```
 //!
 //! With weekly epochs across the 180-day maximum lifetime there are
@@ -231,8 +231,8 @@ pub struct Checkpoint {
     pub generation: u64,
     /// Digest of the signed canonical Head manifest observed at this generation.
     pub manifest_digest: Digest,
-    /// The `grant_state_hash` observed at that generation.
-    pub grant_state_hash: Digest,
+    /// The canonical service-visible authority-policy hash at that generation.
+    pub authority_commitment: Digest,
     /// The immutable lifetime boundary observed for the Drop.
     pub absolute_max_expiry: Timestamp,
     /// When the observation was made, by the client's own clock.
@@ -246,7 +246,7 @@ impl Encode for Checkpoint {
         let mut map = writer.map(6);
         map.key(1).uint(self.generation);
         self.manifest_digest.encode(map.key(2));
-        self.grant_state_hash.encode(map.key(3));
+        self.authority_commitment.encode(map.key(3));
         self.absolute_max_expiry.encode(map.key(4));
         self.observed_at.encode(map.key(5));
         let mut witnesses = map.key(6).array(self.witness_tree_heads.len());
@@ -263,7 +263,7 @@ impl Decode for Checkpoint {
         let mut map = reader.map()?;
         let generation = map.key(1)?.uint()?;
         let manifest_digest = Digest::decode(map.key(2)?)?;
-        let grant_state_hash = Digest::decode(map.key(3)?)?;
+        let authority_commitment = Digest::decode(map.key(3)?)?;
         let absolute_max_expiry = Timestamp::decode(map.key(4)?)?;
         let observed_at = Timestamp::decode(map.key(5)?)?;
         let witness_tree_heads = map
@@ -274,7 +274,7 @@ impl Decode for Checkpoint {
         Ok(Self {
             generation,
             manifest_digest,
-            grant_state_hash,
+            authority_commitment,
             absolute_max_expiry,
             observed_at,
             witness_tree_heads,
@@ -513,7 +513,7 @@ mod tests {
             authority: CatalogAuthority {
                 rights: Rights::READER,
                 grant_id: crate::ids::ROOT_GRANT_ID,
-                capability: "v8/abc".into(),
+                capability: "v9/abc".into(),
             },
             title: Some("notes".into()),
             tags: vec!["work".into()],
@@ -543,7 +543,7 @@ mod tests {
         let expected_locator = Locator::from_bytes(kdf::hmac_sha256(
             roots.locator.expose_slice(),
             &[
-                b"catalog-slot-v8",
+                b"catalog-slot-v9",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],
@@ -553,7 +553,7 @@ mod tests {
         let expected_key = kdf::derive::<32>(
             &roots.catalog,
             &[
-                b"catalog-slot-key-v8",
+                b"catalog-slot-key-v9",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],
@@ -709,7 +709,7 @@ mod tests {
         entry.checkpoint = Some(Checkpoint {
             generation: 12,
             manifest_digest: Digest::from_bytes([3; 32]),
-            grant_state_hash: Digest::from_bytes([4; 32]),
+            authority_commitment: Digest::from_bytes([4; 32]),
             absolute_max_expiry: entry.absolute_max_expiry,
             observed_at: NOW,
             witness_tree_heads: Vec::new(),

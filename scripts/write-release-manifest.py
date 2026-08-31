@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the canonical fubix v8 release manifest for an already staged tree."""
+"""Write the canonical fubix v9 release manifest for an already staged tree."""
 
 from __future__ import annotations
 
@@ -44,7 +44,10 @@ epoch = os.environ.get("SOURCE_DATE_EPOCH", "")
 rustc = os.environ.get("FUBIX_RUSTC_ID", "")
 linker = os.environ.get("FUBIX_LINKER_ID", "")
 version = os.environ.get("FUBIX_PACKAGE_VERSION", "")
-if not all((revision, epoch, rustc, linker, version)):
+source_tree = os.environ.get("FUBIX_SOURCE_TREE", "")
+source_repository = os.environ.get("FUBIX_SOURCE_REPOSITORY", "")
+workflow = os.environ.get("FUBIX_BUILD_WORKFLOW_SHA256", "")
+if not all((revision, epoch, rustc, linker, version, source_tree, source_repository, workflow)):
     fail("release identity environment is incomplete")
 if not epoch.isascii() or not epoch.isdecimal():
     fail("SOURCE_DATE_EPOCH must be an unsigned decimal integer")
@@ -64,12 +67,15 @@ for relative in sorted(files):
 manifest = {
     "assets": assets,
     "linker": linker,
-    "manifest_version": 1,
+    "build_workflow_sha256": workflow,
+    "manifest_version": 2,
     "package_version": version,
-    "protocol_version": 8,
+    "protocol_version": 9,
     "rustc": rustc,
     "source_date_epoch": int(epoch),
     "source_revision": revision,
+    "source_repository": source_repository,
+    "source_tree": source_tree,
 }
 encoded = json.dumps(manifest, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 (dist / "release-manifest.json").write_text(encoded + "\n", encoding="ascii", newline="\n")

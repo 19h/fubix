@@ -357,7 +357,7 @@ async fn head_transition(
     )
 }
 
-/// Builds and persists the proof-carrying authorization required by a v8 Head
+/// Builds and persists the proof-carrying authorization required by a v9 Head
 /// expiry CAS, returning the exact successor Head named by that proof.
 async fn authorized_head_expiry(
     store: &Store,
@@ -431,6 +431,8 @@ async fn authorized_head_expiry(
         predecessor,
         successor,
         fetched.record.authorities.clone(),
+        fetched.record.authorities.clone(),
+        fubix_proto::objects::PolicyTransitionEvidence::None,
         signer,
     );
     assert!(proof.verify(authorization_ref));
@@ -1442,7 +1444,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
     assert!(store.fetch(bob_head, T0).await.unwrap().is_some());
 }
 
-/// v8 genesis accepts only the root authority; delegates arrive as envelopes.
+/// v9 genesis accepts only the root authority; delegates arrive as envelopes.
 #[tokio::test]
 async fn genesis_rejects_preseeded_editor_and_reader_authorities() {
     let directory = tempfile::tempdir().unwrap();
@@ -1492,7 +1494,7 @@ async fn genesis_rejects_preseeded_editor_and_reader_authorities() {
         .unwrap();
     assert_eq!(seeded, Outcome::Unavailable);
     if seeded == Outcome::Unavailable {
-        // The legacy post-seeding scenario below is unreachable in v8.
+        // The legacy post-seeding scenario below is unreachable in v9.
         return;
     }
 
@@ -1658,7 +1660,7 @@ async fn genesis_rejects_a_preseeded_delegator_authority() {
         .unwrap();
     assert_eq!(seeded, Outcome::Unavailable);
     if seeded == Outcome::Unavailable {
-        // The legacy post-seeding scenario below is unreachable in v8.
+        // The legacy post-seeding scenario below is unreachable in v9.
         return;
     }
 
@@ -1775,7 +1777,7 @@ async fn genesis_rejects_a_preseeded_nested_authority_subtree() {
         .unwrap();
     assert_eq!(seeded, Outcome::Unavailable);
     if seeded == Outcome::Unavailable {
-        // The legacy post-seeding scenario below is unreachable in v8.
+        // The legacy post-seeding scenario below is unreachable in v9.
         return;
     }
 
@@ -2446,7 +2448,7 @@ async fn genesis_rejects_a_preseeded_purge_authority() {
         .unwrap();
     assert_eq!(seeded, Outcome::Unavailable);
     if seeded == Outcome::Unavailable {
-        // The legacy post-seeding scenario below is unreachable in v8.
+        // The legacy post-seeding scenario below is unreachable in v9.
         return;
     }
 

@@ -4,12 +4,12 @@
 //!
 //! ```text
 //! R                <- 256 random bits, the Recovery Key
-//! PRK              = HKDF-Extract(salt = "drop-root-v8", IKM = R)
-//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v8",    32)
-//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v8", 32)
-//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v8",    32)
-//! K_device_root    = HKDF-Expand(PRK, "device-grants-v8",   32)
-//! K_check          = HKDF-Expand(PRK, "recovery-check-v8",  32)
+//! PRK              = HKDF-Extract(salt = "drop-root-v9", IKM = R)
+//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v9",    32)
+//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v9", 32)
+//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v9",    32)
+//! K_device_root    = HKDF-Expand(PRK, "device-grants-v9",   32)
+//! K_check          = HKDF-Expand(PRK, "recovery-check-v9",  32)
 //! ```
 //!
 //! The eight rules attached to that derivation in §8 are enforced by the *shape*
@@ -41,7 +41,7 @@
 //! single place where "which Drops are mine" is recorded.
 //!
 //! The Persona is the deliberate exception: §12 specifies it as
-//! `HKDF-Expand(K_persona_root, "drop-persona-v8" || D, 32)` so that a recovered
+//! `HKDF-Expand(K_persona_root, "drop-persona-v9" || D, 32)` so that a recovered
 //! Shelf reproduces the same signing identity, and therefore the same Sigil, that
 //! collaborators already recognise.
 
