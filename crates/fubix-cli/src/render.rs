@@ -261,9 +261,12 @@ pub(crate) fn shelf(shelf: &Shelf, now: Timestamp, style: Style) -> String {
 
 fn entry_line(entry: &CatalogDescriptor, now: Timestamp, style: Style) -> String {
     let title = entry.title.as_deref().unwrap_or("untitled");
-    let tier = fubix_proto::capability::Tier::of(entry.authority.rights);
+    let authority = entry.best_authority();
+    let tier = authority.map_or(fubix_proto::capability::Tier::Read, |authority| {
+        fubix_proto::capability::Tier::of(authority.rights)
+    });
     format!(
-        "  {}  {}  {}  {}",
+        "  {}  {}  {}  {}  {}",
         style.dim(&entry.scope.short()),
         style.accent(&format!("{title:<28}")),
         style.dim(&format!("{:<8}", tier.name())),
@@ -271,7 +274,12 @@ fn entry_line(entry: &CatalogDescriptor, now: Timestamp, style: Style) -> String
             "{} left (at most {})",
             humanize(entry.time_remaining(now)),
             humanize(entry.maximum_remaining(now))
-        ))
+        )),
+        if entry.freshness == fubix_proto::objects::CheckpointFreshness::Unanchored {
+            style.warn(entry.freshness.statement())
+        } else {
+            style.dim(entry.freshness.statement())
+        }
     )
 }
 

@@ -47,6 +47,7 @@ pub mod drop;
 pub mod error;
 pub mod grants;
 pub mod join;
+pub mod mutation;
 // Durable local state needs a filesystem, which the web does not have.
 #[cfg(not(target_family = "wasm"))]
 pub mod local;
@@ -55,11 +56,12 @@ pub mod shelf;
 pub mod status;
 pub mod transport;
 
-pub use drop::{Drop, DropOptions, RepairAnchors, RepairDrop, RevisionView};
+pub use drop::{DeletionDrop, Drop, DropOptions, RepairAnchors, RepairDrop, RevisionView};
 pub use error::{ClientError, Result};
 pub use grants::{Delegate, OfferTerms};
 #[cfg(not(target_family = "wasm"))]
-pub use local::{JournalEntry, LocalStore, Phase};
+pub use local::{FileMutationJournal, JournalEntry, LocalStore, Phase};
+pub use mutation::{MutationJournal, MutationPhase, PendingMutation};
 pub use session::{Accepted, Clock, Session};
 pub use shelf::{Shelf, ShelfProfile};
 pub use status::{ClientIntegrity, SecurityState, StatusRow, WitnessState};

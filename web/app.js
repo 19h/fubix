@@ -22,9 +22,10 @@
  */
 
 const WASM_URL = "./fubix_web.wasm";
-const STORAGE_SHELF = "fubix.shelf.v9";
+const STORAGE_SHELF = "fubix.shelf.v10";
+const STORAGE_MUTATIONS = "fubix.mutations.v10";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
-const FRAGMENT_PREFIX = "v9/";
+const FRAGMENT_PREFIX = "v10/";
 
 /* ------------------------------------------------------------------ engine */
 
@@ -152,6 +153,21 @@ async function run(startOperation) {
        */
       await Promise.all(
         reply.requests.map(async (item) => {
+          if (item.path === "fubix-local:durable-shelf") {
+            localStorage.setItem(STORAGE_SHELF, item.body);
+            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
+            return;
+          }
+          if (item.path === "fubix-local:durable-mutations") {
+            localStorage.setItem(STORAGE_MUTATIONS, item.body);
+            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
+            return;
+          }
+          if (item.path === "fubix-local:clear-mutations") {
+            localStorage.removeItem(STORAGE_MUTATIONS);
+            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
+            return;
+          }
           const outcome = await request(item.path, base64urlDecode(item.body));
           withBytes(outcome.body, (pointer, length) =>
             wasm.fubix_op_respond(operation, item.id, outcome.status, pointer, length),
@@ -216,14 +232,25 @@ function persistShelf() {
 
 function restoreShelf() {
   const stored = localStorage.getItem(STORAGE_SHELF);
-  if (!stored) return;
-  const bytes = base64urlDecode(stored);
-  const result = withBytes(bytes, (pointer, length) =>
-    takeJson(wasm.fubix_shelf_import(state.engine, pointer, length)),
-  );
-  if (result && result.state === "error") {
-    /* §6.2.19: fail closed. The stored ciphertext is left exactly where it is. */
-    toast("Stored Shelf state did not decrypt. It has been left untouched.", "warn");
+  if (stored) {
+    const bytes = base64urlDecode(stored);
+    const result = withBytes(bytes, (pointer, length) =>
+      takeJson(wasm.fubix_shelf_import(state.engine, pointer, length)),
+    );
+    if (result && result.state === "error") {
+      /* §6.2.19: fail closed. The stored ciphertext is left exactly where it is. */
+      toast("Stored Shelf state did not decrypt. It has been left untouched.", "warn");
+    }
+  }
+  const pending = localStorage.getItem(STORAGE_MUTATIONS);
+  if (pending) {
+    const mutationBytes = base64urlDecode(pending);
+    const mutationResult = withBytes(mutationBytes, (pointer, length) =>
+      takeJson(wasm.fubix_mutations_import(state.engine, pointer, length)),
+    );
+    if (mutationResult && mutationResult.state === "error") {
+      toast("Stored mutation recovery state did not decrypt. It has been left untouched.", "warn");
+    }
   }
 }
 
@@ -655,6 +682,9 @@ function dropView() {
   if (drop.rights.includes("edit")) {
     button(foot, "[ edit ]", () => beginEdit(drop));
   }
+  if (drop.rights.includes("delegate")) {
+    button(foot, "[ install grant ]", () => installGrantSheet(drop));
+  }
   if (drop.rights.includes("delete")) {
     button(foot, "[ remove from service ]", () => removeSheet(drop), "action-danger");
   }
@@ -773,6 +803,43 @@ function shareSheet(drop) {
     const buttons = el("div", "buttons");
     button(buttons, "[ copy read link ]", () => copy(drop.readLink));
     button(buttons, "[ copy full link ]", () => copy(drop.link));
+    body.appendChild(buttons);
+  });
+}
+
+function installGrantSheet(drop) {
+  sheet("install a countersigned grant", (body) => {
+    note(
+      body,
+      "Paste the completed fbxgrt token returned by the recipient. The engine verifies the invitation, both signatures, policy, scope, epoch, and current Head before installing it.",
+    );
+    const token = el("textarea", "field-value");
+    token.rows = 6;
+    token.placeholder = "fbxgrt1…";
+    token.setAttribute("aria-label", "Countersigned Grant token");
+    body.appendChild(token);
+    const buttons = el("div", "buttons");
+    button(buttons, "[ verify and install ]", () =>
+      guard(async () => {
+        const reply = await run(() =>
+          withText(drop.link, (linkPointer, linkLength) =>
+            withText(token.value.trim(), (tokenPointer, tokenLength) =>
+              wasm.fubix_op_grant_install(
+                state.engine,
+                linkPointer,
+                linkLength,
+                tokenPointer,
+                tokenLength,
+              ),
+            ),
+          ),
+        );
+        adopt(reply.drop);
+        await publish();
+        closeSheet();
+        toast("Grant verified and installed.");
+      }),
+    );
     body.appendChild(buttons);
   });
 }
@@ -1029,13 +1096,9 @@ async function publish() {
   persistShelf();
   refreshShelf();
   if (state.identity && state.identity.profile === "recoverable") {
-    try {
-      await run(() => wasm.fubix_op_publish(state.engine));
-      persistShelf();
-      refreshShelf();
-    } catch (error) {
-      toast(`The Shelf could not be published: ${String(error.message ?? error)}`, "warn");
-    }
+    await run(() => wasm.fubix_op_publish(state.engine));
+    persistShelf();
+    refreshShelf();
   }
 }
 

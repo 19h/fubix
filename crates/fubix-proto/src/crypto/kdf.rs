@@ -34,7 +34,7 @@ pub fn extract(salt: &[u8], ikm: &[u8]) -> Prk {
 ///
 /// `info` is supplied as a sequence of parts that are concatenated without
 /// framing, matching the way the specification writes labels such as
-/// `"catalog-slot-key-v9" || u64be(e) || u16be(i)`.
+/// `"catalog-slot-key-v10" || u64be(e) || u16be(i)`.
 ///
 /// # Panics
 ///

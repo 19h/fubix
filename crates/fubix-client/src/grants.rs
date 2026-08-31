@@ -29,8 +29,8 @@ use fubix_proto::crypto::{Signature, SymmetricKey, VerifyingKey, hpke, kdf};
 use fubix_proto::ids::{GrantId, InvitationId};
 use fubix_proto::keys::{AuthoritySeed, PersonaKeys};
 use fubix_proto::objects::{
-    AttributionMode, Grant, GrantAcceptance, GrantOffer, GrantRecord, Invitation, TargetScope,
-    WrappedCapabilities,
+    AttributionMode, Grant, GrantAcceptance, GrantOffer, GrantQuota, GrantRecord, Invitation,
+    TargetScope, WrappedCapabilities,
 };
 use fubix_proto::rights::Rights;
 use fubix_proto::sigil::Sigil;
@@ -235,6 +235,8 @@ pub struct OfferTerms {
     pub valid_until: Timestamp,
     /// How many further levels of delegation this Grant permits.
     pub max_delegation_depth: u8,
+    /// Per-Grant total and operation-class resource ceilings.
+    pub quota: GrantQuota,
     /// Which content epochs the delegate may read.
     ///
     /// An explicit set, never a root: a delegate added after a rotation receives
@@ -251,6 +253,7 @@ impl OfferTerms {
             valid_from: Timestamp::EPOCH,
             valid_until,
             max_delegation_depth: 0,
+            quota: GrantQuota::FAIR,
             epochs: vec![epoch],
         }
     }
@@ -262,6 +265,7 @@ impl OfferTerms {
             valid_from: Timestamp::EPOCH,
             valid_until,
             max_delegation_depth: 0,
+            quota: GrantQuota::FAIR,
             epochs: vec![epoch],
         }
     }
@@ -329,15 +333,23 @@ pub fn make_suboffer(
     now: Timestamp,
     parent: &Grant,
 ) -> Result<(GrantOffer, Signature)> {
-    if parent.record().grant_id == grant_id
+    if version != parent.offer.version
+        || parent.record().grant_id == grant_id
         || parent.offer.target != TargetScope::Drop(scope)
+        || parent.offer.attribution != attribution
+        || parent.acceptance.delegate_api_public_key != grantor_authority.public()
         || !parent.offer.rights.contains(Rights::DELEGATE)
         || parent.offer.max_delegation_depth == 0
         || now < parent.offer.valid_from
         || now.is_at_or_after(parent.offer.valid_until)
+        || terms.valid_from < parent.offer.valid_from
+        || terms.valid_until > parent.offer.valid_until
+        || terms.max_delegation_depth > parent.offer.max_delegation_depth.saturating_sub(1)
+        || content_key_epoch < parent.offer.content_key_epoch
+        || !parent.offer.quota.attenuates_to(terms.quota)
     {
         return Err(ClientError::Verification(
-            "nested Grant parent does not match this Drop".into(),
+            "nested Grant exceeds its verified parent's scope or resource quota".into(),
         ));
     }
     make_offer_inner(
@@ -408,6 +420,7 @@ fn make_offer_inner(
         terms.valid_from,
         terms.valid_until,
         terms.max_delegation_depth,
+        terms.quota,
         invitation,
         grantor_authority.public(),
         now,
@@ -555,6 +568,7 @@ mod tests {
         let root_persona = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let parent_delegate = delegate(21, Rights::EDITOR | Rights::DELEGATE, Suite::Classical);
         let parent_terms = OfferTerms {
+            quota: GrantQuota::FAIR,
             rights: Rights::EDITOR | Rights::DELEGATE,
             valid_from: Timestamp::EPOCH,
             valid_until: later(2400),
@@ -579,6 +593,27 @@ mod tests {
         let child_terms = OfferTerms::read_only(later(1800), 0);
         let mut epoch_keys = BTreeMap::new();
         epoch_keys.insert(0, parent_capability.content.epoch_key(0).unwrap());
+        let mut amplified_terms = child_terms.clone();
+        amplified_terms.quota = GrantQuota::CONTROLLER;
+        assert!(matches!(
+            make_suboffer(
+                Version::CURRENT,
+                GrantId::from_bytes([23; 16]),
+                secrets.scope,
+                parent_capability.genesis_authority,
+                &secrets.root.locator_key(),
+                &epoch_keys,
+                AttributionMode::Audit,
+                &child_delegate.invitation,
+                &amplified_terms,
+                parent_capability.rights,
+                0,
+                &parent_capability.authority.as_ref().unwrap().seed,
+                NOW,
+                &parent,
+            ),
+            Err(ClientError::Verification(_))
+        ));
         let (offer, signature) = make_suboffer(
             Version::CURRENT,
             GrantId::from_bytes([22; 16]),
@@ -613,6 +648,7 @@ mod tests {
         let grantor = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let delegate = delegate(4, Rights::CONTROLLER, Suite::Classical);
         let terms = OfferTerms {
+            quota: GrantQuota::FAIR,
             rights: Rights::CONTROLLER,
             valid_from: Timestamp::EPOCH,
             valid_until: later(1800),
@@ -632,6 +668,7 @@ mod tests {
         let grantor = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let delegate = delegate(5, Rights::EDITOR, Suite::Classical);
         let terms = OfferTerms {
+            quota: GrantQuota::FAIR,
             rights: Rights::DELETE,
             valid_from: Timestamp::EPOCH,
             valid_until: later(1800),

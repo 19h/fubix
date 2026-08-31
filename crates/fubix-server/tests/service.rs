@@ -150,6 +150,7 @@ fn sealed(kind: ObjectKind, generation: u64, content: &str) -> fubix_proto::obje
                 rights: Rights::CONTROLLER,
                 valid_from: Timestamp::EPOCH,
                 valid_until: T0.saturating_add(MAX_LIFETIME),
+                quota: fubix_proto::objects::GrantQuota::CONTROLLER,
                 revoked: false,
             }]),
             ROOT_GRANT_ID,
@@ -300,6 +301,7 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
+        quota: fubix_proto::objects::GrantQuota::CONTROLLER,
         revoked: false,
     }];
     let request = CreateRequest {
@@ -570,6 +572,7 @@ async fn denials_are_indistinguishable_in_status_content_and_length() {
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
+        quota: fubix_proto::objects::GrantQuota::CONTROLLER,
         revoked: false,
     }];
     let challenge = state
@@ -809,6 +812,7 @@ async fn an_admission_solution_admits_exactly_one_object() {
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
+        quota: fubix_proto::objects::GrantQuota::CONTROLLER,
         revoked: false,
     }];
 
@@ -1016,6 +1020,7 @@ async fn an_authorized_client_receives_a_specific_conflict() {
         rights: Rights::CONTROLLER,
         valid_from: Timestamp::EPOCH,
         valid_until: T0.saturating_add(MAX_LIFETIME),
+        quota: fubix_proto::objects::GrantQuota::CONTROLLER,
         revoked: false,
     }];
     call(

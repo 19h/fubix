@@ -262,6 +262,7 @@ mod tests {
             rights: Rights::EDITOR,
             valid_from: Timestamp::EPOCH,
             valid_until: Timestamp::EPOCH.saturating_add(Duration::from_days(1)),
+            quota: fubix_proto::objects::GrantQuota::FAIR,
             revoked: false,
         }
     }

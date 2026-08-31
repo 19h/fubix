@@ -29,22 +29,26 @@
 //! is the part that matters — retains the capability link, so an interrupted
 //! creation can be *surfaced* rather than silently abandoned.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fubix_proto::codec::{Decode, Encode, Reader, Writer};
 use fubix_proto::crypto::{SymmetricKey, aead};
-use fubix_proto::ids::{Locator, OperationId};
+use fubix_proto::ids::{Locator, OperationId, RequestNonce};
 use fubix_proto::keys::RootKeys;
 use fubix_proto::time::Timestamp;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 
 use crate::error::{ClientError, Result};
+use crate::mutation::{MutationJournal, MutationPhase, PendingMutation};
 use crate::shelf::{Shelf, ShelfProfile};
 
 /// Encrypted client state, keyed by a short name.
 const STATE: TableDefinition<'static, &str, &[u8]> = TableDefinition::new("state");
 /// Journal entries, keyed by operation identifier.
 const JOURNAL: TableDefinition<'static, &[u8; 16], &[u8]> = TableDefinition::new("journal");
+/// Exact expected successors, keyed by their signed request nonce.
+const MUTATIONS: TableDefinition<'static, &[u8; 16], &[u8]> =
+    TableDefinition::new("pending_mutations");
 
 const SHELF_KEY: &str = "shelf";
 /// How far a multi-object operation has progressed.
@@ -169,6 +173,80 @@ pub struct LocalStore {
     poisoned: bool,
 }
 
+/// Re-openable native mutation journal used by a [`crate::Drop`].
+///
+/// It retains no open database handle, so ordinary CLI Shelf operations can use
+/// the same file between callbacks without lock-order surprises.
+#[derive(Debug, Clone)]
+pub struct FileMutationJournal {
+    path: PathBuf,
+    key: SymmetricKey,
+    profile: ShelfProfile,
+    roots: Option<RootKeys>,
+}
+
+impl FileMutationJournal {
+    /// Describes the encrypted local state that must be updated around CAS.
+    pub fn new(
+        path: PathBuf,
+        key: SymmetricKey,
+        profile: ShelfProfile,
+        roots: Option<RootKeys>,
+    ) -> Self {
+        Self {
+            path,
+            key,
+            profile,
+            roots,
+        }
+    }
+
+    fn open(&self) -> Result<LocalStore> {
+        LocalStore::open(&self.path, self.key.clone())
+    }
+}
+
+impl MutationJournal for FileMutationJournal {
+    fn prepare<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + 'a>> {
+        Box::pin(async move { self.open()?.prepare_mutation(mutation) })
+    }
+
+    fn accepted<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + 'a>> {
+        Box::pin(async move {
+            self.open()?
+                .anchor_mutation(mutation, self.profile, self.roots.clone())
+        })
+    }
+
+    fn rejected<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + 'a>> {
+        Box::pin(async move { self.open()?.complete_mutation(mutation.request_nonce) })
+    }
+}
+
+fn seal_mutation(key: &SymmetricKey, mutation: &PendingMutation) -> Result<Vec<u8>> {
+    Ok(aead::seal(
+        key,
+        fubix_proto::labels::LOCAL_MUTATION_AAD,
+        &mutation.to_canonical(),
+    )?)
+}
+
+fn open_mutation(key: &SymmetricKey, sealed: &[u8]) -> Result<PendingMutation> {
+    let plaintext = aead::open(key, fubix_proto::labels::LOCAL_MUTATION_AAD, sealed)
+        .map_err(|_| ClientError::LocalState("mutation journal did not decrypt".into()))?;
+    PendingMutation::from_canonical(&plaintext)
+        .map_err(|_| ClientError::LocalState("mutation journal is malformed".into()))
+}
+
 impl LocalStore {
     /// Opens (or creates) a local store at `path`, encrypted under `key`.
     pub fn open(path: &Path, key: SymmetricKey) -> Result<Self> {
@@ -181,6 +259,8 @@ impl LocalStore {
             txn.open_table(STATE)
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
             txn.open_table(JOURNAL)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            txn.open_table(MUTATIONS)
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
             txn.commit()
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
@@ -223,6 +303,107 @@ impl LocalStore {
         }
         let sealed = crate::shelf::export(shelf, &self.key)?;
         self.write(STATE, SHELF_KEY, &sealed)
+    }
+
+    /// Persists an exact expected successor before its CAS is sent.
+    pub fn prepare_mutation(&self, mutation: &PendingMutation) -> Result<()> {
+        let sealed = seal_mutation(&self.key, mutation)?;
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.open_table(MUTATIONS)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .insert(mutation.request_nonce.as_bytes(), sealed.as_slice())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically advances the local Shelf anchor and the mutation phase after
+    /// CAS acknowledgement.
+    pub fn anchor_mutation(
+        &mut self,
+        mutation: &PendingMutation,
+        profile: ShelfProfile,
+        roots: Option<RootKeys>,
+    ) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
+        let mut shelf = match self.load_shelf(profile, roots.clone())? {
+            Some(shelf) => shelf,
+            None => match profile {
+                ShelfProfile::LocalOnly | ShelfProfile::Recoverable => {
+                    Shelf::with_roots(profile, roots)?
+                }
+                ShelfProfile::Ephemeral => {
+                    return Err(ClientError::LocalState(
+                        "ephemeral mutations cannot satisfy durable success".into(),
+                    ));
+                }
+            },
+        };
+        shelf.anchor_mutation(mutation)?;
+        let shelf_sealed = crate::shelf::export(&shelf, &self.key)?;
+        let mut anchored = mutation.clone();
+        anchored.phase = MutationPhase::LocallyAnchored;
+        let mutation_sealed = seal_mutation(&self.key, &anchored)?;
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.open_table(STATE)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .insert(SHELF_KEY, shelf_sealed.as_slice())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.open_table(MUTATIONS)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .insert(
+                anchored.request_nonce.as_bytes(),
+                mutation_sealed.as_slice(),
+            )
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Every exact-successor intent that has not completed publication.
+    pub fn pending_mutations(&self) -> Result<Vec<PendingMutation>> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let table = txn
+            .open_table(MUTATIONS)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let mut pending = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+        {
+            let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+            pending.push(open_mutation(&self.key, value.value())?);
+        }
+        pending.sort_by_key(|mutation| mutation.successor.generation);
+        Ok(pending)
+    }
+
+    /// Removes one mutation only after its local/catalog durability work is done.
+    pub fn complete_mutation(&self, nonce: RequestNonce) -> Result<()> {
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.open_table(MUTATIONS)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .remove(nonce.as_bytes())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(())
     }
 
     /// The raw stored Shelf ciphertext, so a user can export what did not open.
@@ -394,7 +575,12 @@ impl LocalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fubix_proto::keys::RecoveryKey;
+    use fubix_proto::capability::Capability;
+    use fubix_proto::crypto::Digest;
+    use fubix_proto::ids::RequestNonce;
+    use fubix_proto::keys::{DropSecrets, RecoveryKey};
+    use fubix_proto::objects::Checkpoint;
+    use fubix_proto::suite::Version;
 
     const NOW: Timestamp = Timestamp::from_secs(1_700_000_000);
 
@@ -427,6 +613,60 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.len(), shelf.len());
         assert!(!store.is_poisoned());
+    }
+
+    #[test]
+    fn accepted_mutation_atomically_anchors_the_exact_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let recovery = RecoveryKey::generate().unwrap();
+        let secrets = DropSecrets::generate().unwrap();
+        let capability = Capability::owner(
+            Version::CURRENT,
+            secrets.scope,
+            secrets.root,
+            secrets.authority,
+        );
+        let successor = Checkpoint {
+            generation: 7,
+            manifest_digest: Digest::from_bytes([0x31; 32]),
+            authority_commitment: Digest::from_bytes([0x32; 32]),
+            absolute_max_expiry: NOW.saturating_add(fubix_proto::time::MAX_LIFETIME),
+            observed_at: NOW,
+            witness_tree_heads: Vec::new(),
+        };
+        let mutation = PendingMutation::new(
+            RequestNonce::from_bytes([0x33; 16]),
+            "edit",
+            &capability,
+            None,
+            successor.clone(),
+            NOW.saturating_add(fubix_proto::time::Duration::from_days(30)),
+        );
+        let mut store = store(&directory, 1);
+
+        store.prepare_mutation(&mutation).unwrap();
+        assert_eq!(
+            store.pending_mutations().unwrap()[0].phase,
+            MutationPhase::Prepared
+        );
+        store
+            .anchor_mutation(&mutation, ShelfProfile::LocalOnly, Some(recovery.roots()))
+            .unwrap();
+
+        let pending = store.pending_mutations().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].phase, MutationPhase::LocallyAnchored);
+        let shelf = store
+            .load_shelf(ShelfProfile::LocalOnly, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shelf.get(capability.scope).unwrap().checkpoint.as_ref(),
+            Some(&successor)
+        );
+
+        store.complete_mutation(mutation.request_nonce).unwrap();
+        assert!(store.pending_mutations().unwrap().is_empty());
     }
 
     /// §6.2.19: unreadable state must poison the store, not empty it.
@@ -485,13 +725,13 @@ mod tests {
         assert_eq!(entry.phase, Phase::Intended);
         entry.locators.push(Locator::from_bytes([1; 32]));
         store.advance(&mut entry, Phase::ObjectsWritten).unwrap();
-        entry.capability = Some("v9/abc".into());
+        entry.capability = Some("v10/abc".into());
         store.advance(&mut entry, Phase::HeadWritten).unwrap();
 
         let pending = store.pending().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].phase, Phase::HeadWritten);
-        assert_eq!(pending[0].capability.as_deref(), Some("v9/abc"));
+        assert_eq!(pending[0].capability.as_deref(), Some("v10/abc"));
         assert!(pending[0].phase.left_something_reachable());
         assert!(pending[0].phase.recovery().contains("link is recorded"));
 
@@ -514,14 +754,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory, 1);
         let mut entry = store.begin("create drop", NOW).unwrap();
-        entry.capability = Some("v9/a-very-distinctive-capability".into());
+        entry.capability = Some("v10/a-very-distinctive-capability".into());
         store.advance(&mut entry, Phase::HeadWritten).unwrap();
         drop(store);
 
         let raw = std::fs::read(directory.path().join("state.redb")).unwrap();
         assert!(
             !raw.windows(31)
-                .any(|window| window == b"v9/a-very-distinctive-capabilit"),
+                .any(|window| window == b"v10/a-very-distinctive-capabilit"),
             "a capability link appeared in plaintext on disk"
         );
     }

@@ -333,6 +333,30 @@ pub unsafe extern "C" fn fubix_shelf_import(engine: u32, bytes: *const u8, len: 
     })
 }
 
+/// Restores the encrypted exact-successor journal after a browser crash.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialised bytes,
+/// which must remain valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_mutations_import(
+    engine: u32,
+    bytes: *const u8,
+    len: usize,
+) -> *mut u8 {
+    // SAFETY: delegated to this function's own safety contract.
+    let Some(bytes) = (unsafe { input(bytes, len) }) else {
+        return into_json(&render_error(&ClientError::ShelfCorrupt));
+    };
+    with_engine(engine, |engine| {
+        match engine.import_pending_mutations(bytes) {
+            Ok(()) => into_json("{\"state\":\"ok\"}"),
+            Err(error) => into_json(&render_error(&error)),
+        }
+    })
+}
+
 /// A link's authority and Sigil, without contacting the service.
 ///
 /// # Safety
@@ -539,6 +563,30 @@ pub unsafe extern "C" fn fubix_op_edit(engine: u32, link: *const u8, len: usize,
         return 0;
     };
     start(engine, move |engine| engine.edit(link, document))
+}
+
+/// Starts verification and installation of a countersigned Grant token.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialised bytes,
+/// which must remain valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_op_grant_install(
+    engine: u32,
+    link: *const u8,
+    link_len: usize,
+    token: *const u8,
+    token_len: usize,
+) -> u32 {
+    // SAFETY: delegated to this function's own safety contract.
+    let (Some(link), Some(token)) =
+        (unsafe { (input_str(link, link_len), input_str(token, token_len)) })
+    else {
+        set_error("the link or Grant token is not valid UTF-8");
+        return 0;
+    };
+    start(engine, |engine| engine.install_grant(link, token))
 }
 
 /// Starts removing a Drop from the service.
@@ -785,7 +833,7 @@ mod tests {
 
     #[test]
     fn operations_against_a_missing_engine_fail_rather_than_panic() {
-        let (link, len) = bytes_of("v9/nonsense");
+        let (link, len) = bytes_of("v10/nonsense");
         // SAFETY: the pointer addresses a live string literal.
         assert_eq!(unsafe { fubix_op_open(4242, link, len) }, 0);
         let error = text(fubix_take_error());

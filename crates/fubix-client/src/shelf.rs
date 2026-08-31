@@ -37,8 +37,8 @@ use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{AuthoritySeed, RecoveryKey, RootKeys};
 use fubix_proto::objects::catalog::EPOCH_SECS;
 use fubix_proto::objects::{
-    CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, Discriminator, HeadState,
-    ObjectHeader, ObjectKind, SlotAddress,
+    CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, CheckpointFreshness,
+    Discriminator, HeadState, ObjectHeader, ObjectKind, SlotAddress,
 };
 use fubix_proto::padding::Profile;
 use fubix_proto::rights::Rights;
@@ -47,6 +47,7 @@ use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::ServerAuthority;
 
 use crate::error::{ClientError, Result};
+use crate::mutation::PendingMutation;
 
 /// How many slot probes a recovery scan keeps in flight.
 pub const RECOVERY_CONCURRENCY: usize = 24;
@@ -151,6 +152,16 @@ impl Shelf {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn with_roots(profile: ShelfProfile, roots: Option<RootKeys>) -> Result<Self> {
+        if profile != ShelfProfile::Ephemeral && roots.is_none() {
+            return Err(ClientError::LocalState(
+                "durable Shelf profile has no root keys".into(),
+            ));
+        }
+        Ok(Self::with(profile, roots))
+    }
+
     /// Which profile this Shelf is in.
     pub const fn profile(&self) -> ShelfProfile {
         self.profile
@@ -200,6 +211,7 @@ impl Shelf {
         self.verify_observation(head, manifest, capability.scope)?;
         let head_locator = capability.head_locator()?;
         let checkpoint = Some(Self::checkpoint(head, manifest, now));
+        let authority = catalog_authority(capability);
         let descriptor = if let Some(existing) = self.entries.get(&capability.scope) {
             if existing.head_locator != head_locator
                 || existing.absolute_max_expiry != head.absolute_max_expiry
@@ -209,41 +221,44 @@ impl Shelf {
             CatalogDescriptor {
                 scope: capability.scope,
                 head_locator,
-                authority: CatalogAuthority {
-                    rights: capability.rights,
-                    grant_id: capability
-                        .authority
-                        .as_ref()
-                        .map_or(fubix_proto::ids::ROOT_GRANT_ID, |authority| authority.grant),
-                    capability: capability.to_fragment(),
-                },
+                authorities: merge_authorities(
+                    existing.authorities.clone(),
+                    core::iter::once(authority),
+                    capability.scope,
+                    head_locator,
+                )?,
                 title: existing.title.clone(),
                 tags: existing.tags.clone(),
                 created_at: existing.created_at,
                 expiry: head.expiry,
                 absolute_max_expiry: existing.absolute_max_expiry,
                 checkpoint,
+                recovery_checkpoints: existing.recovery_checkpoints.clone(),
+                freshness: if head.witnesses.is_empty() {
+                    existing.freshness
+                } else {
+                    CheckpointFreshness::WitnessAnchored
+                },
             }
         } else {
             CatalogDescriptor {
                 scope: capability.scope,
                 head_locator,
-                authority: CatalogAuthority {
-                    rights: capability.rights,
-                    grant_id: capability
-                        .authority
-                        .as_ref()
-                        .map_or(fubix_proto::ids::ROOT_GRANT_ID, |authority| authority.grant),
-                    capability: capability.to_fragment(),
-                },
+                authorities: vec![authority],
                 title: None,
                 tags: Vec::new(),
-                created_at: now.coarse(),
+                created_at: creation_time(head.absolute_max_expiry),
                 // §6.2.31: both horizons are taken from the Head, never fabricated
                 // as "now + 180 days" on import.
                 expiry: head.expiry,
                 absolute_max_expiry: head.absolute_max_expiry,
                 checkpoint,
+                recovery_checkpoints: Vec::new(),
+                freshness: if head.witnesses.is_empty() {
+                    CheckpointFreshness::RollbackAnchored
+                } else {
+                    CheckpointFreshness::WitnessAnchored
+                },
             }
         };
         let created_at = descriptor.created_at;
@@ -270,6 +285,9 @@ impl Shelf {
         };
         entry.expiry = head.expiry;
         entry.checkpoint = Some(Self::checkpoint(head, manifest, now));
+        if !head.witnesses.is_empty() {
+            entry.freshness = CheckpointFreshness::WitnessAnchored;
+        }
         let created_at = entry.created_at;
         self.mark_dirty(scope, created_at);
         Ok(())
@@ -383,6 +401,9 @@ impl Shelf {
         };
         entry.expiry = drop.head().expiry;
         entry.checkpoint = Some(Self::checkpoint(drop.head(), manifest, now));
+        if !drop.head().witnesses.is_empty() {
+            entry.freshness = CheckpointFreshness::WitnessAnchored;
+        }
         let created_at = entry.created_at;
         self.mark_dirty(scope, created_at);
         Ok(())
@@ -418,21 +439,236 @@ impl Shelf {
     /// Used when merging a recovered Shelf into a live one: the recovered copy
     /// may be older than what this device has already seen, and a checkpoint that
     /// moved backwards would disarm the rollback check that depends on it.
-    pub fn merge_entry(&mut self, incoming: CatalogDescriptor) {
-        let keep_local = self
-            .entries
-            .get(&incoming.scope)
-            .and_then(|existing| existing.checkpoint.clone())
-            .zip(incoming.checkpoint.clone())
-            .is_some_and(|(existing, incoming)| existing.generation >= incoming.generation);
-        if keep_local {
-            return;
+    pub fn merge_entry(&mut self, mut incoming: CatalogDescriptor) -> Result<()> {
+        validate_descriptor_authorities(&incoming)?;
+        incoming
+            .recovery_checkpoints
+            .extend(incoming.checkpoint.take());
+        incoming.freshness = CheckpointFreshness::Unanchored;
+        canonicalize_checkpoints(&mut incoming.recovery_checkpoints)?;
+        incoming.created_at = creation_time(incoming.absolute_max_expiry);
+
+        let Some(existing) = self.entries.get(&incoming.scope).cloned() else {
+            self.mark_dirty(incoming.scope, incoming.created_at);
+            self.entries.insert(incoming.scope, incoming);
+            return Ok(());
+        };
+        if existing.head_locator != incoming.head_locator
+            || existing.absolute_max_expiry != incoming.absolute_max_expiry
+        {
+            return Err(ClientError::Verification(
+                "recovered catalog descriptors disagree on immutable Drop identity".into(),
+            ));
         }
-        if let Some(existing) = self.entries.get(&incoming.scope) {
-            self.mark_dirty(existing.scope, existing.created_at);
+        if let Some(trusted) = &existing.checkpoint {
+            for candidate in &incoming.recovery_checkpoints {
+                reject_equal_generation_fork(trusted, candidate)?;
+            }
         }
+        let mut recovered = existing.recovery_checkpoints.clone();
+        recovered.extend(incoming.recovery_checkpoints);
+        canonicalize_checkpoints(&mut recovered)?;
+        let authorities = merge_authorities(
+            existing.authorities.clone(),
+            incoming.authorities,
+            existing.scope,
+            existing.head_locator,
+        )?;
+        self.mark_dirty(existing.scope, existing.created_at);
         self.mark_dirty(incoming.scope, incoming.created_at);
-        self.entries.insert(incoming.scope, incoming);
+        self.entries.insert(
+            existing.scope,
+            CatalogDescriptor {
+                scope: existing.scope,
+                head_locator: existing.head_locator,
+                authorities,
+                recovery_checkpoints: recovered,
+                // Title and tags are local policy. Recovery never overwrites a
+                // value already chosen by this device.
+                title: existing.title,
+                tags: existing.tags,
+                created_at: creation_time(existing.absolute_max_expiry),
+                checkpoint: existing.checkpoint,
+                freshness: existing.freshness,
+                expiry: existing.expiry.max(incoming.expiry),
+                absolute_max_expiry: existing.absolute_max_expiry,
+            },
+        );
+        Ok(())
+    }
+
+    /// Merges a recovered catalog only after one current Drop open proves exact
+    /// ancestry for every retained local and recovered checkpoint.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "recovery merge keeps candidate collection, multi-authority open, and trust promotion in one audit boundary"
+    )]
+    pub async fn merge_recovered(
+        &mut self,
+        session: &Session,
+        recovered: &Shelf,
+        recovery: &RecoveryKey,
+        now: Timestamp,
+    ) -> Result<()> {
+        for incoming in recovered.entries.values() {
+            validate_descriptor_authorities(incoming)?;
+            let existing = self.entries.get(&incoming.scope).cloned();
+            if let Some(existing) = &existing
+                && (existing.head_locator != incoming.head_locator
+                    || existing.absolute_max_expiry != incoming.absolute_max_expiry)
+            {
+                return Err(ClientError::Verification(
+                    "recovery conflicts with the retained Drop identity".into(),
+                ));
+            }
+
+            let mut checkpoints = Vec::new();
+            if let Some(existing) = &existing {
+                checkpoints.extend(existing.checkpoint.clone());
+                checkpoints.extend(existing.recovery_checkpoints.clone());
+            }
+            checkpoints.extend(incoming.checkpoint.clone());
+            checkpoints.extend(incoming.recovery_checkpoints.clone());
+            canonicalize_checkpoints(&mut checkpoints)?;
+
+            let authorities = merge_authorities(
+                existing
+                    .as_ref()
+                    .map_or_else(Vec::new, |entry| entry.authorities.clone()),
+                incoming.authorities.clone(),
+                incoming.scope,
+                incoming.head_locator,
+            )?;
+            let mut sorted = authorities.clone();
+            sorted.sort_unstable_by_key(|authority| {
+                core::cmp::Reverse((
+                    authority.rights.contains(Rights::CONTROLLER),
+                    authority.rights.bits().count_ones(),
+                ))
+            });
+            let mut opened = None;
+            for authority in sorted {
+                let capability = Capability::parse(&authority.capability)?;
+                match crate::drop::Drop::open_checked_many(
+                    session,
+                    capability,
+                    recovery.roots().persona(incoming.scope),
+                    checkpoints.clone(),
+                )
+                .await
+                {
+                    Ok(drop) => {
+                        opened = Some(drop);
+                        break;
+                    }
+                    Err(ClientError::Unauthorized | ClientError::Unavailable) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let drop = opened.ok_or_else(|| {
+                ClientError::Verification(
+                    "no retained capability authenticated every recovery anchor".into(),
+                )
+            })?;
+
+            let freshness = existing.as_ref().map_or(incoming.freshness, |entry| {
+                if entry.freshness == CheckpointFreshness::Unanchored {
+                    incoming.freshness
+                } else {
+                    entry.freshness
+                }
+            });
+            let created_at = creation_time(incoming.absolute_max_expiry);
+            self.entries.insert(
+                incoming.scope,
+                CatalogDescriptor {
+                    scope: incoming.scope,
+                    head_locator: incoming.head_locator,
+                    authorities,
+                    title: existing
+                        .as_ref()
+                        .and_then(|entry| entry.title.clone())
+                        .or_else(|| incoming.title.clone()),
+                    tags: existing
+                        .as_ref()
+                        .map_or_else(|| incoming.tags.clone(), |entry| entry.tags.clone()),
+                    created_at,
+                    expiry: drop.head().expiry,
+                    absolute_max_expiry: incoming.absolute_max_expiry,
+                    checkpoint: existing.as_ref().and_then(|entry| entry.checkpoint.clone()),
+                    recovery_checkpoints: checkpoints,
+                    freshness,
+                },
+            );
+            self.record(drop.capability(), drop.head(), drop.head_manifest()?, now)?;
+            let entry = self
+                .entries
+                .get_mut(&incoming.scope)
+                .ok_or(ClientError::Tampered)?;
+            entry.freshness = if drop.head().witnesses.is_empty() {
+                freshness
+            } else {
+                CheckpointFreshness::WitnessAnchored
+            };
+            self.mark_dirty(incoming.scope, created_at);
+        }
+        Ok(())
+    }
+
+    /// Anchors an accepted mutation using only the exact locally constructed
+    /// successor recorded before CAS.
+    pub fn anchor_mutation(&mut self, mutation: &PendingMutation) -> Result<()> {
+        let capability = Capability::parse(&mutation.capability)?;
+        if capability.scope != mutation.scope {
+            return Err(ClientError::Tampered);
+        }
+        if let Some(existing) = self.entries.get(&mutation.scope)
+            && let (Some(current), Some(predecessor)) =
+                (existing.checkpoint.as_ref(), mutation.predecessor.as_ref())
+        {
+            reject_equal_generation_fork(current, predecessor)?;
+            if current.generation > predecessor.generation {
+                return Err(ClientError::Verification(
+                    "mutation journal predecessor is older than the durable Shelf anchor".into(),
+                ));
+            }
+        }
+        let authority = catalog_authority(&capability);
+        let created_at = creation_time(mutation.successor.absolute_max_expiry);
+        let existing = self.entries.get(&mutation.scope).cloned();
+        let authorities = merge_authorities(
+            existing
+                .as_ref()
+                .map_or_else(Vec::new, |entry| entry.authorities.clone()),
+            core::iter::once(authority),
+            mutation.scope,
+            capability.head_locator()?,
+        )?;
+        self.entries.insert(
+            mutation.scope,
+            CatalogDescriptor {
+                scope: mutation.scope,
+                head_locator: capability.head_locator()?,
+                authorities,
+                title: existing.as_ref().and_then(|entry| entry.title.clone()),
+                tags: existing
+                    .as_ref()
+                    .map_or_else(Vec::new, |entry| entry.tags.clone()),
+                created_at,
+                expiry: mutation.expiry,
+                absolute_max_expiry: mutation.successor.absolute_max_expiry,
+                checkpoint: Some(mutation.successor.clone()),
+                recovery_checkpoints: existing
+                    .map_or_else(Vec::new, |entry| entry.recovery_checkpoints),
+                freshness: if mutation.successor.witness_tree_heads.is_empty() {
+                    CheckpointFreshness::RollbackAnchored
+                } else {
+                    CheckpointFreshness::WitnessAnchored
+                },
+            },
+        );
+        self.mark_dirty(mutation.scope, created_at);
+        Ok(())
     }
 
     /// Forgets a Drop locally. Does not touch the service.
@@ -467,13 +703,14 @@ impl Shelf {
             self.dirty.clear();
             return Ok(0);
         }
-        let Some(roots) = self.roots.as_ref() else {
+        let Some(roots) = self.roots.clone() else {
             return Ok(0);
         };
 
+        self.prune(session.now());
         let mut written = 0;
         for (address, scopes) in self.dirty.clone() {
-            self.write_slot(session, roots, address, &scopes).await?;
+            self.write_slot(session, &roots, address, &scopes).await?;
             self.dirty.remove(&address);
             written += 1;
         }
@@ -499,7 +736,7 @@ impl Shelf {
                 locator,
                 &slot_key,
             )?;
-            (decoded, stored.generation)
+            (decoded.prune(session.now()), stored.generation)
         } else {
             // The first mutation creates generation one. Starting from the
             // public `empty()` value (already generation one) would seal a
@@ -511,12 +748,21 @@ impl Shelf {
 
         for scope in scopes {
             slot = match self.entries.get(scope) {
-                Some(descriptor) => slot
-                    .upsert(descriptor.clone())
-                    .map_err(|error| ClientError::Verification(error.to_string()))?,
-                None => slot.remove(*scope),
+                Some(descriptor)
+                    if SlotAddress::for_drop(&roots.locator, *scope, descriptor.created_at)
+                        == address =>
+                {
+                    slot.upsert(descriptor.clone())
+                        .map_err(|error| ClientError::Verification(error.to_string()))?
+                }
+                _ => slot.remove(*scope),
             };
         }
+        // One catalog publication is one mutable-object CAS, regardless of how
+        // many colliding descriptors or pruned entries were folded into it.
+        // `upsert`/`remove` advance their standalone value, so normalize the
+        // aggregate batch to the store's exact successor generation here.
+        slot.generation = generation.saturating_add(1);
 
         let sealed = fubix_proto::objects::seal(
             ObjectHeader::new(
@@ -534,9 +780,16 @@ impl Shelf {
             &slot,
         )?;
 
-        let expiry = session
-            .now()
-            .saturating_add(MAX_LIFETIME.saturating_add(Duration::from_secs(EPOCH_SECS)));
+        // A slot lives only as long as its latest live descriptor, plus one
+        // epoch of overlap for boundary scans. Empty removal slots become
+        // short-lived authenticated tombstones and are collected promptly.
+        let expiry = slot
+            .descriptors
+            .iter()
+            .map(|entry| entry.absolute_max_expiry)
+            .max()
+            .unwrap_or_else(|| session.now())
+            .saturating_add(Duration::from_secs(EPOCH_SECS));
         let authorities = vec![ServerAuthority {
             grant_id: fubix_proto::ids::ROOT_GRANT_ID,
             grant_hash: Digest::default(),
@@ -548,6 +801,7 @@ impl Shelf {
             rights: Rights::CONTROLLER,
             valid_from: Timestamp::EPOCH,
             valid_until: expiry,
+            quota: fubix_proto::objects::GrantQuota::CONTROLLER,
             revoked: false,
         }];
 
@@ -646,9 +900,9 @@ impl Shelf {
                 }
                 while let Some(joined) = tasks.join_next().await {
                     match joined {
-                        Ok((_, ProbeResult::Slot(slot))) => {
+                        Ok((address, ProbeResult::Slot(slot))) => {
                             successful_slots = successful_slots.saturating_add(1);
-                            shelf.absorb(slot, now);
+                            shelf.absorb(slot, now, address)?;
                         }
                         Ok((_, ProbeResult::Absent)) => {
                             confirmed_absences = confirmed_absences.saturating_add(1);
@@ -707,7 +961,7 @@ impl Shelf {
                     match result {
                         ProbeResult::Slot(slot) => {
                             successful_slots = successful_slots.saturating_add(1);
-                            shelf.absorb(slot, now);
+                            shelf.absorb(slot, now, address)?;
                         }
                         ProbeResult::Absent => {
                             confirmed_absences = confirmed_absences.saturating_add(1);
@@ -720,6 +974,9 @@ impl Shelf {
                 }
             }
         }
+        shelf
+            .authenticate_recovered_entries(session, recovery, now)
+            .await?;
         Ok(RecoveryReport {
             shelf,
             successful_slots,
@@ -729,12 +986,88 @@ impl Shelf {
     }
 
     /// Folds a recovered slot's live descriptors into the Shelf.
-    fn absorb(&mut self, slot: CatalogSlot, now: Timestamp) {
-        for descriptor in slot.descriptors {
+    fn absorb(&mut self, slot: CatalogSlot, now: Timestamp, source: SlotAddress) -> Result<()> {
+        for mut descriptor in slot.descriptors {
             if descriptor.is_live(now) {
-                self.entries.insert(descriptor.scope, descriptor);
+                validate_descriptor_authorities(&descriptor)?;
+                descriptor
+                    .recovery_checkpoints
+                    .extend(descriptor.checkpoint.take());
+                descriptor.freshness = CheckpointFreshness::Unanchored;
+                descriptor.created_at = creation_time(descriptor.absolute_max_expiry);
+                let canonical = SlotAddress::for_drop(
+                    &self.roots.as_ref().ok_or(ClientError::Tampered)?.locator,
+                    descriptor.scope,
+                    descriptor.created_at,
+                );
+                if source != canonical {
+                    self.dirty
+                        .entry(source)
+                        .or_default()
+                        .insert(descriptor.scope);
+                }
+                canonicalize_checkpoints(&mut descriptor.recovery_checkpoints)?;
+                self.merge_entry(descriptor)?;
             }
         }
+        Ok(())
+    }
+
+    async fn authenticate_recovered_entries(
+        &mut self,
+        session: &Session,
+        recovery: &RecoveryKey,
+        now: Timestamp,
+    ) -> Result<()> {
+        let scopes: Vec<_> = self.entries.keys().copied().collect();
+        for scope in scopes {
+            let descriptor = self
+                .entries
+                .get(&scope)
+                .cloned()
+                .ok_or(ClientError::Tampered)?;
+            let mut authorities = descriptor.authorities.clone();
+            authorities.sort_unstable_by_key(|authority| {
+                core::cmp::Reverse((
+                    authority.rights.contains(Rights::CONTROLLER),
+                    authority.rights.bits().count_ones(),
+                ))
+            });
+            let mut authenticated = None;
+            for authority in authorities {
+                let capability = Capability::parse(&authority.capability)?;
+                let persona = recovery.roots().persona(scope);
+                match crate::drop::Drop::open_checked_many(
+                    session,
+                    capability,
+                    persona,
+                    descriptor.recovery_checkpoints.clone(),
+                )
+                .await
+                {
+                    Ok(drop) => {
+                        authenticated = Some(drop);
+                        break;
+                    }
+                    Err(ClientError::Unauthorized | ClientError::Unavailable) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let drop = authenticated.ok_or_else(|| {
+                ClientError::Verification(
+                    "no recovered capability authenticated the catalog entry".into(),
+                )
+            })?;
+            self.record(drop.capability(), drop.head(), drop.head_manifest()?, now)?;
+            if let Some(entry) = self.entries.get_mut(&scope)
+                && entry.freshness != CheckpointFreshness::WitnessAnchored
+            {
+                // The catalog and the Drop were both served by the same mutable
+                // service. This establishes ancestry, not independent freshness.
+                entry.freshness = CheckpointFreshness::Unanchored;
+            }
+        }
+        Ok(())
     }
 
     /// The number of lookups a recovery scan performs, for the interface to state
@@ -742,6 +1075,103 @@ impl Shelf {
     pub const fn recovery_scan_size() -> u64 {
         SlotAddress::scan_size()
     }
+}
+
+fn creation_time(absolute_max_expiry: Timestamp) -> Timestamp {
+    Timestamp::from_secs(
+        absolute_max_expiry
+            .as_secs()
+            .saturating_sub(MAX_LIFETIME.as_secs()),
+    )
+    .coarse()
+}
+
+fn catalog_authority(capability: &Capability) -> CatalogAuthority {
+    CatalogAuthority {
+        rights: capability.rights,
+        grant_id: capability
+            .authority
+            .as_ref()
+            .map_or(fubix_proto::ids::ROOT_GRANT_ID, |authority| authority.grant),
+        capability: capability.to_fragment(),
+    }
+}
+
+fn validate_authority(
+    authority: &CatalogAuthority,
+    scope: DropScope,
+    head_locator: fubix_proto::ids::Locator,
+) -> Result<()> {
+    let capability = Capability::parse(&authority.capability)?;
+    let grant_id = capability
+        .authority
+        .as_ref()
+        .map_or(fubix_proto::ids::ROOT_GRANT_ID, |value| value.grant);
+    if capability.scope != scope
+        || capability.head_locator()? != head_locator
+        || capability.rights != authority.rights
+        || grant_id != authority.grant_id
+    {
+        return Err(ClientError::Verification(
+            "catalog authority does not match its capability".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_descriptor_authorities(descriptor: &CatalogDescriptor) -> Result<()> {
+    if descriptor.authorities.is_empty() {
+        return Err(ClientError::Verification(
+            "catalog descriptor has no capability".into(),
+        ));
+    }
+    for authority in &descriptor.authorities {
+        validate_authority(authority, descriptor.scope, descriptor.head_locator)?;
+    }
+    Ok(())
+}
+
+fn merge_authorities(
+    mut retained: Vec<CatalogAuthority>,
+    incoming: impl IntoIterator<Item = CatalogAuthority>,
+    scope: DropScope,
+    head_locator: fubix_proto::ids::Locator,
+) -> Result<Vec<CatalogAuthority>> {
+    for authority in incoming {
+        validate_authority(&authority, scope, head_locator)?;
+        if !retained.contains(&authority) {
+            retained.push(authority);
+        }
+    }
+    retained.sort_unstable_by(|left, right| {
+        left.grant_id
+            .cmp(&right.grant_id)
+            .then_with(|| left.rights.cmp(&right.rights))
+            .then_with(|| left.capability.cmp(&right.capability))
+    });
+    retained.dedup();
+    Ok(retained)
+}
+
+fn reject_equal_generation_fork(left: &Checkpoint, right: &Checkpoint) -> Result<()> {
+    if left.generation == right.generation
+        && (left.manifest_digest != right.manifest_digest
+            || left.authority_commitment != right.authority_commitment)
+    {
+        return Err(ClientError::Verification(
+            "catalog checkpoints conflict at the same generation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn canonicalize_checkpoints(checkpoints: &mut Vec<Checkpoint>) -> Result<()> {
+    checkpoints.sort_unstable_by_key(|checkpoint| checkpoint.generation);
+    for pair in checkpoints.windows(2) {
+        reject_equal_generation_fork(&pair[0], &pair[1])?;
+    }
+    checkpoints.dedup();
+    Ok(())
 }
 
 /// The per-slot authorization identity.
@@ -920,8 +1350,8 @@ mod tests {
             .record(&reader, &head, head.checkpoint_digest(), NOW)
             .unwrap();
         let entry = shelf.get(secrets.scope).unwrap();
-        assert_eq!(entry.authority.rights, Rights::READER);
-        assert!(!entry.authority.capability.is_empty());
+        assert_eq!(entry.best_authority().unwrap().rights, Rights::READER);
+        assert!(!entry.best_authority().unwrap().capability.is_empty());
     }
 
     /// §6.2.31: the recorded horizon is the Drop's real one.
@@ -963,6 +1393,54 @@ mod tests {
         assert_eq!(reopened.tags, vec!["kept-tag"]);
         assert_eq!(reopened.created_at, original.created_at);
         assert!(shelf.dirty.contains_key(&old_address));
+    }
+
+    #[test]
+    fn recovered_catalog_merge_never_downgrades_authority_or_local_metadata() {
+        let recovery = RecoveryKey::generate().unwrap();
+        let mut shelf = Shelf::recoverable(&recovery);
+        let (owner, _) = recorded(&mut shelf);
+        shelf.annotate(
+            owner.scope,
+            Some("local title".into()),
+            vec!["local-tag".into()],
+        );
+        let mut recovered = shelf.get(owner.scope).unwrap().clone();
+        recovered.authorities = vec![catalog_authority(&owner.to_read_only(0).unwrap())];
+        recovered.title = Some("remote title".into());
+        recovered.tags = vec!["remote-tag".into()];
+
+        shelf.merge_entry(recovered).unwrap();
+        let merged = shelf.get(owner.scope).unwrap();
+        assert!(
+            merged
+                .authorities
+                .iter()
+                .any(|authority| authority.rights == Rights::CONTROLLER)
+        );
+        assert!(
+            merged
+                .authorities
+                .iter()
+                .any(|authority| authority.rights == Rights::READER)
+        );
+        assert_eq!(merged.title.as_deref(), Some("local title"));
+        assert_eq!(merged.tags, vec!["local-tag"]);
+    }
+
+    #[test]
+    fn recovered_equal_generation_checkpoint_fork_is_a_hard_error() {
+        let recovery = RecoveryKey::generate().unwrap();
+        let mut shelf = Shelf::recoverable(&recovery);
+        let (owner, _) = recorded(&mut shelf);
+        let mut recovered = shelf.get(owner.scope).unwrap().clone();
+        recovered.checkpoint.as_mut().unwrap().manifest_digest =
+            fubix_proto::crypto::Digest::from_bytes([0x7f; 32]);
+
+        assert!(matches!(
+            shelf.merge_entry(recovered),
+            Err(ClientError::Verification(_))
+        ));
     }
 
     /// §5.2.3: a local checkpoint is what makes a rollback detectable.

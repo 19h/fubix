@@ -274,7 +274,7 @@ fn share_envelope_checksum(share: &Share) -> [u8; 16] {
     let digest = hash::tagged(
         labels::RECOVERY_SHARE_ENVELOPE,
         &[
-            b"shamir-share-envelope-v9",
+            b"shamir-share-envelope-v10",
             &[
                 SHARE_ENCODING_VERSION,
                 share.threshold,

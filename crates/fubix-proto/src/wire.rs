@@ -11,11 +11,11 @@
 //! padded request body:
 //!
 //! ```text
-//! POST /v9/object/fetch
-//! POST /v9/object/create
-//! POST /v9/object/cas
-//! POST /v9/object/purge
-//! POST /v9/quota/redeem
+//! POST /v10/object/fetch
+//! POST /v10/object/create
+//! POST /v10/object/cas
+//! POST /v10/object/purge
+//! POST /v10/quota/redeem
 //! ```
 //!
 //! This reduces accidental retention. It does not hide anything from the running
@@ -32,7 +32,7 @@
 //! hash, the requested expiry, the Grant, and the key epoch:
 //!
 //! ```text
-//! request_signature = Sign(sk_grant_api, "drop-api-request-v9" || RequestContext)
+//! request_signature = Sign(sk_grant_api, "drop-api-request-v10" || RequestContext)
 //! ```
 //!
 //! A malicious server can still deny service or withhold state. It cannot
@@ -81,15 +81,15 @@ pub const MAX_PURGE_TOTAL_TARGETS: u32 = 65_536;
 /// The endpoint paths of §16.1.
 pub mod endpoint {
     /// Retrieve an object by locator.
-    pub const FETCH: &str = "/v9/object/fetch";
+    pub const FETCH: &str = "/v10/object/fetch";
     /// Create a new object.
-    pub const CREATE: &str = "/v9/object/create";
+    pub const CREATE: &str = "/v10/object/create";
     /// Compare-and-swap a mutable object.
-    pub const CAS: &str = "/v9/object/cas";
+    pub const CAS: &str = "/v10/object/cas";
     /// Purge ciphertext from active storage.
-    pub const PURGE: &str = "/v9/object/purge";
+    pub const PURGE: &str = "/v10/object/purge";
     /// Obtain the deployment's proof-of-work admission policy.
-    pub const QUOTA: &str = "/v9/quota/redeem";
+    pub const QUOTA: &str = "/v10/quota/redeem";
 }
 
 /// The operation a signed request authorises.
@@ -482,7 +482,7 @@ pub fn purge_body(
 /// This is the server's canonical authorization summary. The immutable public
 /// Grant envelope additionally exposes the signed Invitation, policy, optional
 /// Audit Persona, and countersignatures; only the HPKE-wrapped capabilities stay
-/// confidential. Protocol v9 does not claim to hide the delegation graph from
+/// confidential. Protocol v10 does not claim to hide the delegation graph from
 /// the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerAuthority {
@@ -506,6 +506,8 @@ pub struct ServerAuthority {
     pub valid_from: Timestamp,
     /// Not valid at or after.
     pub valid_until: Timestamp,
+    /// Signed per-Grant resource ceilings.
+    pub quota: crate::objects::GrantQuota,
     /// Whether the Grant has been revoked.
     pub revoked: bool,
 }
@@ -522,7 +524,7 @@ impl ServerAuthority {
 
 impl Encode for ServerAuthority {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(11);
+        let mut map = writer.map(12);
         self.grant_id.encode(map.key(1));
         self.grant_hash.encode(map.key(2));
         match self.parent_grant_hash {
@@ -543,6 +545,7 @@ impl Encode for ServerAuthority {
             None => map.key(11).null(),
             Some(persona) => persona.encode(map.key(11)),
         }
+        self.quota.encode(map.key(12));
         map.finish();
     }
 }
@@ -561,6 +564,7 @@ impl Decode for ServerAuthority {
         let revoked = map.key(9)?.bool()?;
         let envelope = map.key(10)?.option(Locator::decode)?;
         let delegate_persona = map.key(11)?.option(VerifyingKey::decode)?;
+        let quota = crate::objects::GrantQuota::decode(map.key(12)?)?;
         map.end()?;
         Ok(Self {
             grant_id,
@@ -573,6 +577,7 @@ impl Decode for ServerAuthority {
             rights,
             valid_from,
             valid_until,
+            quota,
             revoked,
         })
     }
@@ -1354,6 +1359,7 @@ mod tests {
             rights: Rights::EDITOR,
             valid_from: NOW,
             valid_until: Timestamp::from_secs(NOW.as_secs() + 100),
+            quota: crate::objects::GrantQuota::FAIR,
             revoked: false,
         };
         assert!(authority.permits(Rights::EDIT, NOW));
@@ -1378,6 +1384,7 @@ mod tests {
             rights: Rights::CONTROLLER,
             valid_from: NOW,
             valid_until: Timestamp::from_secs(NOW.as_secs() + 100),
+            quota: crate::objects::GrantQuota::CONTROLLER,
             revoked: false,
         };
 
@@ -1537,7 +1544,7 @@ mod tests {
             endpoint::PURGE,
             endpoint::QUOTA,
         ] {
-            assert!(path.starts_with("/v9/"));
+            assert!(path.starts_with("/v10/"));
             assert!(!path.contains('{'));
             assert!(!path.contains(':'));
         }

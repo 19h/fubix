@@ -648,7 +648,7 @@ async fn a_countersigned_grant_produces_a_working_editor() {
     );
 }
 
-/// v9 keeps storage authorization independent from content attribution: every
+/// v10 keeps storage authorization independent from content attribution: every
 /// attribution mode still installs a dual-signed, pairwise-scoped API Grant and
 /// can perform an authenticated edit.
 #[tokio::test]
@@ -858,7 +858,7 @@ async fn controller_repair_quarantines_prior_history() {
     assert_eq!(reopened.document().unwrap(), document("repaired"));
 }
 
-/// Binary regression for the v9 repair-rollback model. A stale predecessor
+/// Binary regression for the v10 repair-rollback model. A stale predecessor
 /// below the highest local/witnessed checkpoint is rejected while the client is
 /// still read-only; the same authenticated anchors permit repair once storage
 /// serves the current Head, and are committed into the repair certificate.
@@ -1129,9 +1129,22 @@ async fn a_shelf_recovers_from_the_recovery_key_alone() {
     let recovery = RecoveryKey::generate().unwrap();
     let mut shelf = Shelf::recoverable(&recovery);
 
-    let mut scopes = Vec::new();
-    for index in 0..3 {
+    // Exercise a real bucket collision: one catalog CAS must fold all three
+    // descriptors into one exact successor generation.
+    let roots = recovery.roots();
+    let mut buckets = std::collections::BTreeMap::<u16, Vec<DropSecrets>>::new();
+    let colliding = loop {
         let secrets = DropSecrets::generate().unwrap();
+        let index =
+            fubix_proto::objects::SlotAddress::for_drop(&roots.locator, secrets.scope, T0).index;
+        let bucket = buckets.entry(index).or_default();
+        bucket.push(secrets);
+        if bucket.len() == 3 {
+            break core::mem::take(bucket);
+        }
+    };
+    let mut scopes = Vec::new();
+    for (index, secrets) in colliding.into_iter().enumerate() {
         let persona = recovery.roots().persona(secrets.scope);
         scopes.push(secrets.scope);
         let drop = Drop::create(
@@ -1165,9 +1178,14 @@ async fn a_shelf_recovers_from_the_recovery_key_alone() {
     for scope in &scopes {
         let entry = recovered.get(*scope).expect("Drop missing from recovery");
         assert_eq!(entry.absolute_max_expiry, T0.saturating_add(MAX_LIFETIME));
+        assert_eq!(
+            entry.freshness,
+            fubix_proto::objects::CheckpointFreshness::Unanchored,
+            "the same mutable service proves ancestry, not independent freshness"
+        );
 
         // And the recovered capability actually opens the Drop.
-        let capability = Capability::parse(&entry.authority.capability).unwrap();
+        let capability = Capability::parse(&entry.best_authority().unwrap().capability).unwrap();
         let reopened = Drop::open(
             &harness.session,
             capability,
@@ -1356,7 +1374,7 @@ async fn the_security_panel_reports_this_session() {
         },
     );
     let rows = panel.rows();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     assert!(
         rows.iter()
             .any(|row| row.label == "authority" && row.value.contains("control"))
@@ -1546,7 +1564,8 @@ async fn expiry_moves_only_within_the_immutable_boundary() {
 #[tokio::test]
 async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     let harness = harness();
-    let (_, secrets, persona) = owner_identity();
+    let (recovery, secrets, persona) = owner_identity();
+    let deletion_persona = recovery.roots().persona(secrets.scope);
     let mut drop = Drop::create(
         &harness.session,
         secrets,
@@ -1556,6 +1575,8 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     )
     .await
     .unwrap();
+    let capability = drop.capability().clone();
+    let locator = drop.locator().unwrap();
     drop.edit(&document("two")).await.unwrap();
     let history = drop.reachable_locators().unwrap();
     assert!(history.len() >= 2);
@@ -1569,13 +1590,15 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
         .await
         .unwrap();
     assert!(head.is_some(), "purging history must not remove the Drop");
-    // Its revision ciphertext is gone.
+    // Content ciphertext is gone. Administrative authorization proofs remain
+    // so a fresh controller can authenticate deletion below.
+    let mut removed = 0;
     for locator in &history {
-        assert!(
-            harness.session.fetch(*locator).await.unwrap().is_none(),
-            "a revision survived a purge"
-        );
+        if harness.session.fetch(*locator).await.unwrap().is_none() {
+            removed += 1;
+        }
     }
+    assert!(removed >= 2, "semantic history survived a purge");
     // And a reader can no longer reconstruct the content, which is the point.
     let reopened = Drop::open(
         &harness.session,
@@ -1585,16 +1608,15 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     .await;
     assert!(matches!(reopened, Err(ClientError::IncompleteHistory)));
 
-    // Deleting then removes the Drop itself.
-    drop.delete().await.unwrap();
-    assert!(
-        harness
-            .session
-            .fetch(drop.locator().unwrap())
+    // A fresh process can still authenticate the live administrative state
+    // without accepting the now-missing semantic history, then delete it.
+    std::mem::drop(drop);
+    let mut deletion =
+        Drop::open_for_deletion(&harness.session, capability, deletion_persona, Vec::new())
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+    deletion.delete().await.unwrap();
+    assert!(harness.session.fetch(locator).await.unwrap().is_none());
 }
 
 /// Histories larger than one wire chunk are committed and accounted under one
@@ -1622,9 +1644,20 @@ async fn purge_manifests_span_more_than_256_history_objects() {
     assert!(targets.len() > fubix_proto::wire::MAX_PURGE_TARGETS);
 
     drop.purge_history().await.unwrap();
+    let mut removed = 0;
+    let mut retained = 0;
     for locator in targets {
-        assert!(harness.session.fetch(locator).await.unwrap().is_none());
+        if harness.session.fetch(locator).await.unwrap().is_none() {
+            removed += 1;
+        } else {
+            retained += 1;
+        }
     }
+    assert!(removed > fubix_proto::wire::MAX_PURGE_TARGETS);
+    assert!(
+        retained > 0,
+        "administrative authorization proofs must survive"
+    );
     assert!(
         harness
             .session

@@ -334,14 +334,14 @@ impl VisibilityEvent {
         }
         let grant = grants
             .iter()
-            .find(|grant| grant.grant_id == self.body.grant_id)
+            .find(|grant| {
+                grant.grant_id == self.body.grant_id
+                    && grant.attribution_commitment() == self.body.grant_commitment
+            })
             .ok_or(RevisionError::UnknownGrant)?;
         let persona_matches =
             expected != AttributionMode::Audit || grant.delegate_persona == Some(self.body.actor);
-        if grant.attribution_commitment() != self.body.grant_commitment
-            || !persona_matches
-            || !grant.rights.contains(crate::rights::Rights::HIDE)
-        {
+        if !persona_matches || !grant.rights.contains(crate::rights::Rights::HIDE) {
             return Err(RevisionError::GrantAttributionMismatch);
         }
         Ok(())
@@ -612,7 +612,7 @@ mod tests {
                 DropScope::from_bytes([3; 16]),
                 &[grant],
             ),
-            Err(RevisionError::GrantAttributionMismatch),
+            Err(RevisionError::UnknownGrant),
         );
     }
 

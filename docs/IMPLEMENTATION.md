@@ -1,22 +1,23 @@
-# Protocol v9 implementation map
+# Protocol v10 implementation map
 
 This document describes the source currently in this workspace. Earlier
 protocol and review artifacts remain historical evidence. The disposition of
-every v8 finding is recorded in
-[`FUBIX-v9-SECURITY-DISPOSITION.md`](FUBIX-v9-SECURITY-DISPOSITION.md); the
-normative security transition is [`PROTOCOL-v9.md`](PROTOCOL-v9.md).
+every v9 finding is recorded in
+[`FUBIX-v10-SECURITY-DISPOSITION.md`](FUBIX-v10-SECURITY-DISPOSITION.md); the
+normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 
 ## Load-bearing invariants
 
 | Invariant | Enforcement | Regression evidence |
 |---|---|---|
-| Child epoch has one authority | `ChildSemantic.key_epoch` is authenticated and the enclosing header must match. Store CAS compares persisted semantics, permit, transition, current manifest, and control state. | pre-v9 substitution decode test; honest-store stale-child-after-rotation test |
+| Reported mutation has a durable exact successor | Native and browser clients persist an encrypted `PendingMutation` with request nonce, predecessor, and exact successor before CAS. Acknowledgement atomically anchors the successor; recoverable catalog publication and post-publish persistence precede user-visible success. Native mutation commands refuse ephemeral mode before any request. | native atomic-anchor test; browser host-ack ordering test; browser end-to-end test; executable and TLA+ correspondence models |
+| Child epoch has one authority | `ChildSemantic.key_epoch` is authenticated and the enclosing header must match. Store CAS compares persisted semantics, permit, transition, current manifest, and control state. | pre-v10 substitution decode test; honest-store stale-child-after-rotation test |
 | Selection lineage is exact | Head state/manifest, child semantics/body, permits, inventory, reservations, transition, and authorization intent all carry the lineage. Ordinary operations require equality; Rotation and Repair advance exactly once. | store lineage tests; executable and TLA+ models |
 | Repair/rotation is a linearization barrier | The Head transaction calls `quarantine_prior_lineage_permits`, releases prior reservations/accounting, and marks persisted prior-lineage children quarantined. | `repair_atomically_quarantines_every_prior_lineage_permit` |
 | Every Head mutation proves historical authority | A persisted `HeadAuthorization` binds exact signed predecessor/successor manifests, both full authority vectors, typed policy evidence, operation/right, authorizer, validity/revocation/ancestry, transition, and monotonic epochs. Store verification and consumption are atomic with CAS. | policy-laundering, root-substitution, expired/revoked/ancestor/stale-policy tests |
 | Clean clients do not trust server history authorization | `Capability.genesis_authority` is preserved by read attenuation and countersigned Grant delivery. `verify_authorization_chain` follows every proof below semantic Repair/Historical Import boundaries to that exact root signer and checks nondecreasing declared times. | client open/reopen suite; laundering and substituted-genesis regressions |
 | Manifest deltas are operation-exact | `manifest_delta_valid` permits only the cells and policy/epoch counters assigned to each closed `AuthorizedOperation`. | authorization unit suite and store transition tests |
-| Every retained checkpoint is an exact ancestor | Open, refresh, Shelf advancement, and repair replay the authorization manifests and match exact generation, manifest digest, and policy hash. A higher alternate fork and conflicting same-generation anchors fail even if witnessed. | checkpoint-fork and dual-witness regressions; v9 model |
+| Every retained checkpoint is an exact ancestor | Open, refresh, Shelf advancement, and repair replay the authorization manifests and match exact generation, manifest digest, and policy hash. A higher alternate fork and conflicting same-generation anchors fail even if witnessed. | checkpoint-fork and dual-witness regressions; v10 model |
 | Anchored repair cannot sign below known state | `open_for_repair` validates local, trusted-device, and independently witnessed checkpoints against exact authenticated ancestry before yielding the safe repair handle. Future readers repeat that check for committed `RepairEvidence`. | withheld-newer-checkpoint and repair-fork tests |
 | Unanchored repair makes no rollback claim | Separate `open_for_unanchored_destructive_recovery` and `repair_unanchored_destructive` APIs; the safe `repair` method is unavailable without anchors. | damaged-history recovery integration tests |
 | Quarantined material needs fresh import | `HeadHistoricalImport` is controller-only and creates a new parentless snapshot in the current epoch/lineage; it never revives an old permit or ciphertext. | `quarantined_history_requires_a_fresh_controller_import` |
@@ -25,15 +26,15 @@ normative security transition is [`PROTOCOL-v9.md`](PROTOCOL-v9.md).
 | Every reachable tip set remains escapable | `MAX_PARENTS == MAX_HEADS == 32`; Merge and Rotation require every current tip as parent. | exact 32-tip merge and rotation tests |
 | Grant evidence proves scoped recipient consent | Complete signed Invitation, grantor offer, Invitation-key proof, fresh scoped-key proof, bounded times, one-use claim, and optional Audit Persona evidence are verified. | Grant signature-role, expiry, reuse, and chain tests |
 | There is one authoritative policy view | Every Head commits the canonical service ACL; every non-root entry names verified persisted Grant evidence. Policy and revocation epochs are signed and operation-monotonic. | authority commitment, ghost-authority, revocation, and proof tests |
-| Authorization liveness matches store admission | Authorization replay and transactional store admission share `MAX_AUTHORIZATION_PROOFS = 4096`, independently of semantic history. | exact boundary tests and v9 quota model |
-| Storage is resource-bounded | Pending permits expire; committed and pending history are separate; Drop/Grant byte/object/permit ceilings and controller reserves are transactional. The per-Grant object cap is 4096; byte and pending caps remain separate. | quota, expiry, collector, large-history, and model tests |
+| Authorization liveness matches store admission | Authorization replay and transactional store admission share `MAX_AUTHORIZATION_PROOFS = 4096`, independently of semantic history. | exact boundary tests and v10 executable model |
+| Storage is resource-bounded | Pending permits expire; committed and pending history are separate; Drop/Grant byte/object/permit ceilings and controller reserves are transactional. Per-Grant class ceilings are signed and fair by default; nested quotas attenuate, and descendants are also charged to their top-level delegation-subtree budget. | quota, nested-budget, expiry, collector, large-history, and model tests |
 | Releases bind immutable source | Staging requires clean committed `HEAD`; manifest v2 binds commit, tree, repository, workflow hash, toolchain, epoch, versions, and assets. Source export allowlists roots from `git archive HEAD` and refuses committed caches/databases. | release-policy and clean-export regressions |
 | Whole-Drop deletion is inventory-driven | Delete freezes creates, consumes authoritative inventory, cancels permits/reservations, fences cross-shard locators, and buries Head only after counters and inventory are empty. | deletion, purge, tombstone, collision, and model tests |
-| Populated legacy state is never reinterpreted | Protocol, endpoint, envelope, link, local-state, release-manifest, store-schema, and cryptographic-domain namespaces are v9. | schema, label uniqueness/suffix, envelope/link, and release tests |
+| Populated legacy state is never reinterpreted | Protocol, endpoint, envelope, link, local-state, release-manifest, store-schema, and cryptographic-domain namespaces are v10. | schema, label uniqueness/suffix, envelope/link, and release tests |
 
 ## Protocol and deployment truth
 
-- `PROTOCOL_VERSION` and the store schema are 9. Pre-v9 links, objects,
+- `PROTOCOL_VERSION` and the store schema are 10. Pre-v10 links, objects,
   requests, local state, release manifests, and populated stores are rejected;
   no automatic migration exists.
 - The service sees the control anchor, exact within-Drop membership and public
@@ -51,10 +52,10 @@ normative security transition is [`PROTOCOL-v9.md`](PROTOCOL-v9.md).
 - Browser code trusts its origin on every load. Native release verification is
   meaningful only with independently distributed policy and offline key
   custody. Same-administration CI rebuild jobs are not independent trust roots.
-- The executable v9 model output is checked byte-for-byte. Checksum-pinned TLC
-  1.8.0 exhausts 362,265 generated / 25,876 distinct states at depth 14 with no
-  error. Checksum-pinned ProVerif 2.05 proves both v9 correspondence queries;
-  neither result is inherited from v8.
+- The executable v10 model output is checked byte-for-byte. Checksum-pinned TLC
+  1.8.0 exhausts 312,099 generated / 37,984 distinct states at depth 24 with no
+  error. Checksum-pinned ProVerif 2.05 proves both v10 correspondence queries;
+  neither result is inherited from v9.
 
 ## Operational requirements outside unit tests
 

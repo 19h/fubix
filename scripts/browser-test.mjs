@@ -126,6 +126,26 @@ report.honesty = await evaluate("document.getElementById('honesty-text').textCon
 report.editorLabel = await evaluate("document.querySelector('.label').textContent");
 report.trustedTypes = await evaluate("typeof window.trustedTypes !== 'undefined'");
 
+/* Protocol v10 refuses browser mutation without an in-memory Recovery Key. */
+await evaluate("document.getElementById('identity-button').click()");
+await evaluate(`
+  [...document.querySelectorAll('#sheet-body .action')]
+    .find((button) => button.textContent.includes('generate')).click()
+`);
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  const title = await evaluate("document.getElementById('sheet-title').textContent");
+  if (title === "your Recovery Key") break;
+  await sleep(250);
+}
+report.recoveryGate = await evaluate("document.getElementById('sheet-title').textContent");
+report.recoveryKeyPresent = await evaluate(
+  "document.querySelector('#sheet-body .field-value')?.textContent.startsWith('fbxrk1') ?? false",
+);
+await evaluate(`
+  [...document.querySelectorAll('#sheet-body .action')]
+    .find((button) => button.textContent.includes('written it down')).click()
+`);
+
 /* Create a Drop through the page's own code path. */
 await evaluate(`
   (async () => {
@@ -145,7 +165,8 @@ await evaluate(`
 
 for (let attempt = 0; attempt < 200; attempt += 1) {
   const open = await evaluate("!document.getElementById('overlay').hidden");
-  if (open) break;
+  const title = await evaluate("document.getElementById('sheet-title').textContent");
+  if (open && title === "share this drop") break;
   await sleep(250);
 }
 
@@ -181,7 +202,7 @@ for (let attempt = 0; attempt < 200; attempt += 1) {
   await sleep(250);
 }
 report.fragmentAfterOpen = await evaluate("location.hash");
-report.fragmentCarriesKey = await evaluate("location.href.includes('v9/')");
+report.fragmentCarriesKey = await evaluate("location.href.includes('v10/')");
 report.openedContent = await evaluate(
   "document.querySelector('.read').textContent.trim().slice(0, 40)",
 );
@@ -208,7 +229,10 @@ chrome.kill();
 
 const failures = [];
 if (!report.painted) failures.push("the interface did not paint");
-if (!report.link.startsWith(`${ORIGIN}/#v9/`)) failures.push("no capability link was produced");
+if (report.recoveryGate !== "your Recovery Key" || !report.recoveryKeyPresent) {
+  failures.push("the Recovery Key gate was not completed");
+}
+if (!report.link.startsWith(`${ORIGIN}/#v10/`)) failures.push("no capability link was produced");
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
 if (report.locationHash === "" && report.link === "") failures.push("no route");
 if (consoleErrors.length > 0) failures.push("console errors");

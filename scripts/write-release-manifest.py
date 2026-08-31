@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the canonical fubix v9 release manifest for an already staged tree."""
+"""Write the canonical fubix v10 release manifest for an already staged tree."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ manifest = {
     "build_workflow_sha256": workflow,
     "manifest_version": 2,
     "package_version": version,
-    "protocol_version": 9,
+    "protocol_version": 10,
     "rustc": rustc,
     "source_date_epoch": int(epoch),
     "source_revision": revision,

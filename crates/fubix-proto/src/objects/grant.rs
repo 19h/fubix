@@ -57,6 +57,103 @@ pub const MAX_GRANTS: usize = 256;
 /// Largest note attached to an invitation, in bytes.
 pub const MAX_NOTE_LEN: usize = 256;
 
+/// Controller-selected resource ceilings for one Grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantQuota {
+    /// All live and pending immutable child objects.
+    pub child_objects: u32,
+    /// All live and pending immutable child bytes.
+    pub child_bytes: u64,
+    /// Revision and visibility objects.
+    pub history_objects: u32,
+    /// Attachment ciphertext bytes.
+    pub attachment_bytes: u64,
+    /// Grant-envelope objects.
+    pub grant_objects: u32,
+    /// Head-authorization proof objects.
+    pub authorization_objects: u32,
+}
+
+impl GrantQuota {
+    /// Fair default: one delegate cannot consume the Drop-wide capacity.
+    pub const FAIR: Self = Self {
+        child_objects: 512,
+        child_bytes: 32 * 1024 * 1024,
+        history_objects: 256,
+        attachment_bytes: 24 * 1024 * 1024,
+        grant_objects: 32,
+        authorization_objects: 256,
+    };
+
+    /// Root authority ceilings; Drop-wide controller reserves remain separate.
+    pub const CONTROLLER: Self = Self {
+        child_objects: 4_096,
+        child_bytes: 256 * 1024 * 1024,
+        history_objects: 4_096,
+        attachment_bytes: 256 * 1024 * 1024,
+        grant_objects: 256,
+        authorization_objects: 4_096,
+    };
+
+    /// Whether every class budget is non-zero and contained by the total.
+    pub const fn is_valid(self) -> bool {
+        self.child_objects > 0
+            && self.child_objects <= Self::CONTROLLER.child_objects
+            && self.child_bytes > 0
+            && self.child_bytes <= Self::CONTROLLER.child_bytes
+            && self.history_objects > 0
+            && self.history_objects <= self.child_objects
+            && self.attachment_bytes > 0
+            && self.attachment_bytes <= self.child_bytes
+            && self.grant_objects > 0
+            && self.grant_objects <= self.child_objects
+            && self.authorization_objects > 0
+            && self.authorization_objects <= self.child_objects
+    }
+
+    /// Whether `child` stays within every resource ceiling of this Grant.
+    pub const fn attenuates_to(self, child: Self) -> bool {
+        child.child_objects <= self.child_objects
+            && child.child_bytes <= self.child_bytes
+            && child.history_objects <= self.history_objects
+            && child.attachment_bytes <= self.attachment_bytes
+            && child.grant_objects <= self.grant_objects
+            && child.authorization_objects <= self.authorization_objects
+    }
+}
+
+impl Encode for GrantQuota {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(6);
+        map.key(1).uint(u64::from(self.child_objects));
+        map.key(2).uint(self.child_bytes);
+        map.key(3).uint(u64::from(self.history_objects));
+        map.key(4).uint(self.attachment_bytes);
+        map.key(5).uint(u64::from(self.grant_objects));
+        map.key(6).uint(u64::from(self.authorization_objects));
+        map.finish();
+    }
+}
+
+impl Decode for GrantQuota {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let quota = Self {
+            child_objects: map.key(1)?.u32()?,
+            child_bytes: map.key(2)?.uint()?,
+            history_objects: map.key(3)?.u32()?,
+            attachment_bytes: map.key(4)?.uint()?,
+            grant_objects: map.key(5)?.u32()?,
+            authorization_objects: map.key(6)?.u32()?,
+        };
+        map.end()?;
+        if !quota.is_valid() {
+            return Err(codec::CodecError::Invalid("invalid Grant resource quota"));
+        }
+        Ok(quota)
+    }
+}
+
 /// What a Grant covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetScope {
@@ -365,6 +462,8 @@ pub struct GrantOffer {
     pub valid_until: Timestamp,
     /// How many further levels of delegation this Grant permits.
     pub max_delegation_depth: u8,
+    /// Signed per-Grant resource and operation-class ceilings.
+    pub quota: GrantQuota,
     /// Complete signed one-time Invitation this offer answers.
     pub invitation: Invitation,
     /// API authority that signed this offer. It is independent of content
@@ -393,6 +492,7 @@ impl GrantOffer {
         valid_from: Timestamp,
         valid_until: Timestamp,
         max_delegation_depth: u8,
+        quota: GrantQuota,
         invitation: &Invitation,
         grantor_api_public_key: VerifyingKey,
         issued_at: Timestamp,
@@ -408,6 +508,7 @@ impl GrantOffer {
             || issued_at.is_at_or_after(valid_until)
             || (rights.contains(Rights::READ)
                 && !capabilities.epochs.contains_key(&content_key_epoch))
+            || !quota.is_valid()
             || capabilities
                 .epochs
                 .keys()
@@ -431,6 +532,7 @@ impl GrantOffer {
             valid_from,
             valid_until,
             max_delegation_depth: max_delegation_depth.min(MAX_DELEGATION_DEPTH),
+            quota,
             invitation: invitation.clone(),
             grantor_api_public_key,
             issued_at,
@@ -503,7 +605,7 @@ fn offer_associated_data(
 
 impl Encode for GrantOffer {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(13);
+        let mut map = writer.map(14);
         self.version.encode(map.key(1));
         self.grant_id.encode(map.key(2));
         self.target.encode(map.key(3));
@@ -525,6 +627,7 @@ impl Encode for GrantOffer {
         self.wrapped_capabilities.encode(map.key(11));
         map.key(12).uint(u64::from(self.attribution.code()));
         self.issued_at.encode(map.key(13));
+        self.quota.encode(map.key(14));
         map.finish();
     }
 }
@@ -552,6 +655,7 @@ impl Decode for GrantOffer {
         let attribution = AttributionMode::from_code(map.key(12)?.u16()?)
             .ok_or(codec::CodecError::Invalid("unknown Grant attribution mode"))?;
         let issued_at = Timestamp::decode(map.key(13)?)?;
+        let quota = GrantQuota::decode(map.key(14)?)?;
         map.end()?;
         if max_delegation_depth > MAX_DELEGATION_DEPTH {
             return Err(codec::CodecError::Invalid(
@@ -571,6 +675,7 @@ impl Decode for GrantOffer {
             valid_from,
             valid_until,
             max_delegation_depth,
+            quota,
             invitation,
             grantor_api_public_key,
             issued_at,
@@ -782,8 +887,13 @@ impl Grant {
                 if parent.offer.max_delegation_depth == 0 {
                     return Err(GrantError::DepthExhausted);
                 }
-                if self.offer.valid_until > parent.offer.valid_until {
+                if self.offer.valid_from < parent.offer.valid_from
+                    || self.offer.valid_until > parent.offer.valid_until
+                {
                     return Err(GrantError::OutlivesParent);
+                }
+                if !parent.offer.quota.attenuates_to(self.offer.quota) {
+                    return Err(GrantError::Amplification);
                 }
                 (
                     parent.offer.rights,
@@ -832,6 +942,9 @@ impl Grant {
                 || self.offer.valid_until > parent.valid_until
             {
                 return Err(GrantError::BrokenChain);
+            }
+            if !parent.quota.attenuates_to(self.offer.quota) {
+                return Err(GrantError::Amplification);
             }
             (parent.rights, parent.depth.saturating_sub(1))
         } else {
@@ -954,6 +1067,7 @@ impl Grant {
             api_public_key: self.acceptance.delegate_api_public_key,
             valid_from: self.offer.valid_from,
             valid_until: self.offer.valid_until,
+            quota: self.offer.quota,
             parent: self.offer.parent_grant_hash,
             depth: self.offer.max_delegation_depth,
             delegate_persona: self.acceptance.delegate_persona,
@@ -1002,6 +1116,8 @@ pub struct GrantRecord {
     pub valid_from: Timestamp,
     /// Not valid at or after.
     pub valid_until: Timestamp,
+    /// Authenticated per-Grant resource ceilings.
+    pub quota: GrantQuota,
     /// The parent Grant's hash, if delegated.
     pub parent: Option<Digest>,
     /// Remaining delegation depth.
@@ -1045,6 +1161,7 @@ impl GrantRecord {
             api_public_key,
             valid_from: Timestamp::EPOCH,
             valid_until,
+            quota: GrantQuota::CONTROLLER,
             parent: None,
             depth: MAX_DELEGATION_DEPTH,
             delegate_persona: (attribution == AttributionMode::Audit).then_some(owner_persona),
@@ -1082,6 +1199,7 @@ impl GrantRecord {
             rights: self.rights,
             valid_from: self.valid_from,
             valid_until: self.valid_until,
+            quota: self.quota,
             revoked: self.revoked,
         }
     }
@@ -1096,6 +1214,7 @@ impl GrantRecord {
             api_public_key: authority.public_key,
             valid_from: authority.valid_from,
             valid_until: authority.valid_until,
+            quota: authority.quota,
             parent: authority.parent_grant_hash,
             depth: authority.depth,
             delegate_persona: authority.delegate_persona,
@@ -1111,7 +1230,7 @@ impl GrantRecord {
     /// writes but must not retroactively invalidate revisions it validly signed.
     pub fn attribution_commitment(&self) -> Digest {
         let mut writer = Writer::with_capacity(288);
-        let mut map = writer.map(10);
+        let mut map = writer.map(11);
         self.grant_id.encode(map.key(1));
         self.rights.encode(map.key(2));
         self.api_public_key.encode(map.key(3));
@@ -1131,6 +1250,7 @@ impl GrantRecord {
             None => map.key(10).null(),
             Some(locator) => locator.encode(map.key(10)),
         }
+        self.quota.encode(map.key(11));
         map.finish();
         hash::tagged(labels::GRANT_RECORD, &[&writer.into_vec()])
     }
@@ -1138,7 +1258,7 @@ impl GrantRecord {
 
 impl Encode for GrantRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(11);
+        let mut map = writer.map(12);
         self.grant_id.encode(map.key(1));
         self.rights.encode(map.key(2));
         self.api_public_key.encode(map.key(3));
@@ -1159,6 +1279,7 @@ impl Encode for GrantRecord {
             None => map.key(11).null(),
             Some(locator) => locator.encode(map.key(11)),
         }
+        self.quota.encode(map.key(12));
         map.finish();
     }
 }
@@ -1177,6 +1298,7 @@ impl Decode for GrantRecord {
         let grant_hash = Digest::decode(map.key(9)?)?;
         let revoked = map.key(10)?.bool()?;
         let envelope = map.key(11)?.option(crate::ids::Locator::decode)?;
+        let quota = GrantQuota::decode(map.key(12)?)?;
         map.end()?;
         Ok(Self {
             grant_id,
@@ -1184,6 +1306,7 @@ impl Decode for GrantRecord {
             api_public_key,
             valid_from,
             valid_until,
+            quota,
             parent,
             depth,
             delegate_persona,
@@ -1206,8 +1329,8 @@ pub enum GrantError {
     /// The Grant or invitation is outside its validity window.
     #[error("grant is expired or not yet valid")]
     Expired,
-    /// The Grant claims rights its parent does not hold.
-    #[error("grant claims more authority than its parent")]
+    /// The Grant claims rights or resource quota its parent does not hold.
+    #[error("grant claims more authority or resource quota than its parent")]
     Amplification,
     /// The parent reference does not match the supplied parent.
     #[error("delegation chain is broken")]
@@ -1218,8 +1341,8 @@ pub enum GrantError {
     /// Delegation depth is exhausted.
     #[error("delegation depth is exhausted")]
     DepthExhausted,
-    /// The Grant outlives its parent.
-    #[error("grant outlives its parent")]
+    /// The Grant's validity window exceeds its parent's.
+    #[error("grant validity window exceeds its parent")]
     OutlivesParent,
     /// HPKE sealing or opening failed.
     #[error("grant capability envelope could not be sealed or opened")]
@@ -1310,6 +1433,26 @@ mod tests {
         depth: u8,
         parent: Option<&Grant>,
     ) -> Grant {
+        issue_with_quota(
+            secrets,
+            grantor,
+            delegate,
+            rights,
+            depth,
+            GrantQuota::FAIR,
+            parent,
+        )
+    }
+
+    fn issue_with_quota(
+        secrets: &DropSecrets,
+        grantor: &AuthoritySeed,
+        delegate: &Delegate,
+        rights: Rights,
+        depth: u8,
+        quota: GrantQuota,
+        parent: Option<&Grant>,
+    ) -> Grant {
         let offer = GrantOffer::create(
             delegate.invitation.version,
             GrantId::from_bytes([u8::try_from(rights.bits() & 0xFF).unwrap_or(0); 16]),
@@ -1318,6 +1461,7 @@ mod tests {
             NOW,
             later(1800),
             depth,
+            quota,
             &delegate.invitation,
             grantor.public(),
             NOW,
@@ -1522,6 +1666,52 @@ mod tests {
     }
 
     #[test]
+    fn delegation_cannot_amplify_any_resource_class() {
+        let secrets = DropSecrets::generate().unwrap();
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
+        let parent_delegate = delegate(25, Rights::EDITOR | Rights::DELEGATE, Suite::Classical);
+        let parent = issue(
+            &secrets,
+            &grantor,
+            &parent_delegate,
+            Rights::EDITOR | Rights::DELEGATE,
+            2,
+            None,
+        );
+        let child_delegate = delegate(26, Rights::EDITOR, Suite::Classical);
+        let child_grantor = parent_delegate.scoped_authority(secrets.scope, parent.offer.hash());
+        let child = issue_with_quota(
+            &secrets,
+            &child_grantor,
+            &child_delegate,
+            Rights::EDITOR,
+            1,
+            GrantQuota::CONTROLLER,
+            Some(&parent),
+        );
+
+        assert_eq!(
+            child.verify(Some(&parent), Rights::CONTROLLER, NOW),
+            Err(GrantError::Amplification)
+        );
+        let parent_authority = parent.record().server_authority();
+        assert_eq!(
+            child.verify_for_authority(
+                Some(&parent_authority),
+                GrantAuthorityPolicy {
+                    root_rights: Rights::CONTROLLER,
+                    version: Version::CURRENT,
+                    scope: secrets.scope,
+                    attribution: AttributionMode::Audit,
+                    current_epoch: 0,
+                    now: NOW,
+                },
+            ),
+            Err(GrantError::Amplification)
+        );
+    }
+
+    #[test]
     fn a_parent_without_delegate_rights_cannot_issue() {
         let secrets = DropSecrets::generate().unwrap();
         let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
@@ -1637,6 +1827,7 @@ mod tests {
                 NOW,
                 later(1800),
                 0,
+                GrantQuota::FAIR,
                 &delegate.invitation,
                 grantor.public(),
                 NOW,
@@ -1736,6 +1927,7 @@ mod tests {
             NOW,
             later(1800),
             0,
+            GrantQuota::FAIR,
             &delegate.invitation,
             grantor.public(),
             later(60),
@@ -1786,6 +1978,7 @@ mod tests {
                 NOW,
                 later(1800),
                 0,
+                GrantQuota::FAIR,
                 &delegate.invitation,
                 grantor.public(),
                 NOW,

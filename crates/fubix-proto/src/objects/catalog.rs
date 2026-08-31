@@ -12,8 +12,8 @@
 //! Sharding replaces the single object with a fixed grid of candidate slots:
 //!
 //! ```text
-//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v9"     || u64be(e) || u16be(i))
-//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v9" || u64be(e) || u16be(i), 32)
+//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v10"     || u64be(e) || u16be(i))
+//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v10" || u64be(e) || u16be(i), 32)
 //! ```
 //!
 //! With weekly epochs across the 180-day maximum lifetime there are
@@ -194,8 +194,11 @@ pub struct CatalogDescriptor {
     pub scope: DropScope,
     /// The Drop's Head address.
     pub head_locator: Locator,
-    /// What this Shelf may do with the Drop.
-    pub authority: CatalogAuthority,
+    /// Every validated, non-downgraded capability this Shelf holds.
+    ///
+    /// Different Grants can be incomparable.  Keeping a set avoids letting a
+    /// later read link overwrite an already retained controller capability.
+    pub authorities: Vec<CatalogAuthority>,
     /// A locally chosen title. Never leaves the client unencrypted.
     pub title: Option<String>,
     /// Locally chosen tags.
@@ -222,6 +225,54 @@ pub struct CatalogDescriptor {
     /// a server that later serves an older generation contradicts a value the
     /// client already recorded.
     pub checkpoint: Option<Checkpoint>,
+    /// Checkpoints recovered from mutable catalog records but not yet promoted
+    /// to trusted local observations.
+    pub recovery_checkpoints: Vec<Checkpoint>,
+    /// What independently supports the trusted checkpoint's freshness.
+    pub freshness: CheckpointFreshness,
+}
+
+/// Source of confidence in a Shelf checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointFreshness {
+    /// Observed and retained by this device before the current recovery.
+    RollbackAnchored = 1,
+    /// Corroborated by a separately configured quorum.
+    QuorumAnchored = 2,
+    /// Corroborated by an independently signed witness tree head.
+    WitnessAnchored = 3,
+    /// Recovered only from the same mutable service; freshness is unknown.
+    Unanchored = 4,
+}
+
+impl CheckpointFreshness {
+    /// Stable user-facing classification.
+    pub const fn statement(self) -> &'static str {
+        match self {
+            Self::RollbackAnchored => "rollback anchored by this device",
+            Self::QuorumAnchored => "freshness anchored by an independent quorum",
+            Self::WitnessAnchored => "freshness anchored by an independent witness",
+            Self::Unanchored => "unanchored; freshness unknown",
+        }
+    }
+}
+
+impl Encode for CheckpointFreshness {
+    fn encode(&self, writer: &mut Writer) {
+        writer.uint(*self as u64);
+    }
+}
+
+impl Decode for CheckpointFreshness {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        match reader.uint()? {
+            1 => Ok(Self::RollbackAnchored),
+            2 => Ok(Self::QuorumAnchored),
+            3 => Ok(Self::WitnessAnchored),
+            4 => Ok(Self::Unanchored),
+            _ => Err(codec::CodecError::Invalid("unknown checkpoint freshness")),
+        }
+    }
 }
 
 /// A locally recorded observation of a Drop's Head.
@@ -283,6 +334,17 @@ impl Decode for Checkpoint {
 }
 
 impl CatalogDescriptor {
+    /// The strongest display authority, without discarding incomparable ones.
+    pub fn best_authority(&self) -> Option<&CatalogAuthority> {
+        self.authorities.iter().max_by_key(|authority| {
+            (
+                authority.rights.contains(Rights::CONTROLLER),
+                authority.rights.bits().count_ones(),
+                authority.grant_id,
+            )
+        })
+    }
+
     /// Whether the Drop can still exist at `now`.
     pub fn is_live(&self, now: Timestamp) -> bool {
         !now.is_at_or_after(self.absolute_max_expiry)
@@ -303,10 +365,16 @@ impl CatalogDescriptor {
 
 impl Encode for CatalogDescriptor {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(9);
+        let mut map = writer.map(11);
         self.scope.encode(map.key(1));
         self.head_locator.encode(map.key(2));
-        self.authority.encode(map.key(3));
+        {
+            let mut authorities = map.key(3).array(self.authorities.len());
+            for authority in &self.authorities {
+                authority.encode(authorities.item());
+            }
+            authorities.finish();
+        }
         match &self.title {
             None => map.key(4).null(),
             Some(title) => map.key(4).text(title),
@@ -325,6 +393,14 @@ impl Encode for CatalogDescriptor {
             None => map.key(9).null(),
             Some(checkpoint) => checkpoint.encode(map.key(9)),
         }
+        {
+            let mut checkpoints = map.key(10).array(self.recovery_checkpoints.len());
+            for checkpoint in &self.recovery_checkpoints {
+                checkpoint.encode(checkpoints.item());
+            }
+            checkpoints.finish();
+        }
+        self.freshness.encode(map.key(11));
         map.finish();
     }
 }
@@ -334,7 +410,10 @@ impl Decode for CatalogDescriptor {
         let mut map = reader.map()?;
         let scope = DropScope::decode(map.key(1)?)?;
         let head_locator = Locator::decode(map.key(2)?)?;
-        let authority = CatalogAuthority::decode(map.key(3)?)?;
+        let authorities = map
+            .key(3)?
+            .array(super::grant::MAX_GRANTS)?
+            .collect(CatalogAuthority::decode)?;
         let title = map
             .key(4)?
             .option(|reader| reader.text_max(MAX_TITLE_LEN).map(str::to_owned))?;
@@ -346,22 +425,59 @@ impl Decode for CatalogDescriptor {
         let expiry = Timestamp::decode(map.key(7)?)?;
         let absolute_max_expiry = Timestamp::decode(map.key(8)?)?;
         let checkpoint = map.key(9)?.option(Checkpoint::decode)?;
+        let recovery_checkpoints = map
+            .key(10)?
+            .array(super::transition::MAX_AUTHORIZATION_PROOFS as usize)?
+            .collect(Checkpoint::decode)?;
+        let freshness = CheckpointFreshness::decode(map.key(11)?)?;
         map.end()?;
-        if expiry > absolute_max_expiry {
+        let authorities_canonical = !authorities.is_empty()
+            && authorities.windows(2).all(|pair| {
+                (
+                    pair[0].grant_id,
+                    pair[0].rights,
+                    pair[0].capability.as_str(),
+                ) < (
+                    pair[1].grant_id,
+                    pair[1].rights,
+                    pair[1].capability.as_str(),
+                )
+            })
+            && authorities.iter().all(|authority| {
+                crate::capability::Capability::parse(&authority.capability)
+                    .ok()
+                    .is_some_and(|capability| {
+                        let grant = capability
+                            .authority
+                            .as_ref()
+                            .map_or(crate::ids::ROOT_GRANT_ID, |value| value.grant);
+                        capability.scope == scope
+                            && capability.head_locator().ok() == Some(head_locator)
+                            && capability.rights == authority.rights
+                            && grant == authority.grant_id
+                    })
+            });
+        let checkpoints_consistent = recovery_checkpoints.windows(2).all(|pair| {
+            pair[0].generation < pair[1].generation
+                || (pair[0].generation == pair[1].generation && pair[0] == pair[1])
+        });
+        if !authorities_canonical || !checkpoints_consistent || expiry > absolute_max_expiry {
             return Err(codec::CodecError::Invalid(
-                "a catalog entry's expiry exceeds its own boundary",
+                "catalog descriptor is not canonical or self-consistent",
             ));
         }
         Ok(Self {
             scope,
             head_locator,
-            authority,
+            authorities,
             title,
             tags,
             created_at,
             expiry,
             absolute_max_expiry,
             checkpoint,
+            recovery_checkpoints,
+            freshness,
         })
     }
 }
@@ -507,20 +623,32 @@ mod tests {
     const NOW: Timestamp = Timestamp::from_secs(1_700_000_000);
 
     fn descriptor(scope: u8) -> CatalogDescriptor {
+        let scope = DropScope::from_bytes([scope; 16]);
+        let owner = crate::capability::Capability::owner(
+            Version::CURRENT,
+            scope,
+            crate::keys::DropRoot::from_secret(SymmetricKey::new([scope.as_bytes()[0]; 32])),
+            crate::keys::AuthoritySeed::from_secret(SymmetricKey::new(
+                [scope.as_bytes()[0].wrapping_add(1); 32],
+            )),
+        );
+        let reader = owner.to_read_only(0).unwrap();
         CatalogDescriptor {
-            scope: DropScope::from_bytes([scope; 16]),
-            head_locator: Locator::from_bytes([scope; 32]),
-            authority: CatalogAuthority {
+            scope,
+            head_locator: reader.head_locator().unwrap(),
+            authorities: vec![CatalogAuthority {
                 rights: Rights::READER,
                 grant_id: crate::ids::ROOT_GRANT_ID,
-                capability: "v9/abc".into(),
-            },
+                capability: reader.to_fragment(),
+            }],
             title: Some("notes".into()),
             tags: vec!["work".into()],
             created_at: NOW,
             expiry: NOW.saturating_add(Duration::from_days(7)),
             absolute_max_expiry: NOW.saturating_add(MAX_LIFETIME),
             checkpoint: None,
+            recovery_checkpoints: Vec::new(),
+            freshness: CheckpointFreshness::RollbackAnchored,
         }
     }
 
@@ -543,7 +671,7 @@ mod tests {
         let expected_locator = Locator::from_bytes(kdf::hmac_sha256(
             roots.locator.expose_slice(),
             &[
-                b"catalog-slot-v9",
+                b"catalog-slot-v10",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],
@@ -553,7 +681,7 @@ mod tests {
         let expected_key = kdf::derive::<32>(
             &roots.catalog,
             &[
-                b"catalog-slot-key-v9",
+                b"catalog-slot-key-v10",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],
@@ -669,8 +797,8 @@ mod tests {
             .upsert(descriptor(1))
             .unwrap();
         let entry = slot.find(DropScope::from_bytes([1; 16])).unwrap();
-        assert_eq!(entry.authority.rights, Rights::READER);
-        assert!(!entry.authority.capability.is_empty());
+        assert_eq!(entry.best_authority().unwrap().rights, Rights::READER);
+        assert!(!entry.best_authority().unwrap().capability.is_empty());
     }
 
     /// §6.2.31: the displayed horizon must be the Drop's real one.

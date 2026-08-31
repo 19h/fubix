@@ -36,6 +36,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use fubix_client::transport::{BoxFuture, NetworkProfile, Transport, TransportError};
 
+/// Host-only durable writes. These paths are never sent to the service.
+pub const DURABLE_SHELF: &str = "fubix-local:durable-shelf";
+/// Replace the encrypted pending-mutation set.
+pub const DURABLE_MUTATIONS: &str = "fubix-local:durable-mutations";
+/// Remove the encrypted pending-mutation set after the Shelf is durable.
+pub const CLEAR_MUTATIONS: &str = "fubix-local:clear-mutations";
+
 /// A request the host must perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRequest {
@@ -92,6 +99,15 @@ impl StepTransport {
     /// Takes every request recorded since the last call.
     pub fn take_requests(&self) -> Vec<HostRequest> {
         core::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Waits until the host acknowledges an atomic local persistence action.
+    pub async fn durable_write(
+        &self,
+        path: &'static str,
+        body: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.send(path, body).await.map(|_| ())
     }
 
     fn claim_id(&self) -> u32 {
@@ -240,7 +256,7 @@ mod tests {
         let transport = Arc::new(StepTransport::new("https://drop.example"));
         let inner = Arc::clone(&transport);
         let mut operation = Operation::new(transport, async move {
-            let response = inner.send("/v9/object/fetch", vec![1, 2, 3]).await?;
+            let response = inner.send("/v10/object/fetch", vec![1, 2, 3]).await?;
             Ok::<_, TransportError>(response.len())
         });
 
@@ -248,7 +264,7 @@ mod tests {
             panic!("expected a request");
         };
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/v9/object/fetch");
+        assert_eq!(requests[0].path, "/v10/object/fetch");
         assert_eq!(requests[0].body, vec![1, 2, 3]);
 
         operation.respond(requests[0].id, Ok(vec![0; 9]));
@@ -265,7 +281,7 @@ mod tests {
         let mut operation = Operation::new(transport, async move {
             let mut total = 0;
             for index in 0..3u8 {
-                let response = inner.send("/v9/object/fetch", vec![index]).await?;
+                let response = inner.send("/v10/object/fetch", vec![index]).await?;
                 total += response.len();
             }
             Ok::<_, TransportError>(total)
@@ -290,7 +306,7 @@ mod tests {
         let transport = Arc::new(StepTransport::new("https://drop.example"));
         let inner = Arc::clone(&transport);
         let mut operation = Operation::new(transport, async move {
-            inner.send("/v9/object/fetch", Vec::new()).await
+            inner.send("/v10/object/fetch", Vec::new()).await
         });
         let Some(Step::Requests(requests)) = operation.step() else {
             panic!("expected a request");
@@ -312,7 +328,7 @@ mod tests {
             let probes = (0..4u8)
                 .map(|index| {
                     let transport = &inner;
-                    async move { transport.send("/v9/object/fetch", vec![index]).await }
+                    async move { transport.send("/v10/object/fetch", vec![index]).await }
                 })
                 .collect();
             fubix_client::join::join_all(probes).await

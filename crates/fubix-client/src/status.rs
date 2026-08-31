@@ -311,6 +311,11 @@ impl SecurityState {
                 value: format!("{} ({})", self.authority.tier, self.authority.rights),
                 detail: "this is exactly what this link can do; a link cannot be upgraded",
             },
+            StatusRow {
+                label: "expiry clock",
+                value: "service-enforced wall clock".into(),
+                detail: "Grant and object wall-clock expiry assumes the storage service applies its current clock honestly; signatures authenticate the stated interval but do not prove real-world time",
+            },
         ]
     }
 
@@ -415,10 +420,10 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_reports_all_seven_properties() {
+    fn the_panel_reports_all_eight_properties() {
         let panel = state(ClientIntegrity::BrowserOrigin, NetworkProfile::Direct);
         let rows = panel.rows();
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 8);
         let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
         for expected in [
             "content",
@@ -428,6 +433,7 @@ mod tests {
             "history",
             "attribution",
             "authority",
+            "expiry clock",
         ] {
             assert!(labels.contains(&expected), "missing {expected}");
         }

@@ -82,7 +82,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         }
         self.policy.write_text(json.dumps(policy), encoding="ascii")
 
-    def write_manifest(self, version: str = "0.9.0") -> None:
+    def write_manifest(self, version: str = "0.10.0") -> None:
         assets = []
         for relative in REQUIRED:
             path = self.dist / relative
@@ -102,7 +102,7 @@ class ReleaseVerificationTests(unittest.TestCase):
             "build_workflow_sha256": "b" * 64,
             "manifest_version": 2,
             "package_version": version,
-            "protocol_version": 9,
+            "protocol_version": 10,
             "rustc": "test-rustc",
             "source_date_epoch": 1_700_000_000,
             "source_revision": "a" * 40,

@@ -1,11 +1,11 @@
 # fubix
 
 fubix is an experimental, capability-addressed encrypted Drop service. Protocol
-v9 integrates the v8 adversarial review and is wire, link, ciphertext,
+v10 integrates the v9 adversarial review (and its v8 predecessor) and is wire, link, ciphertext,
 cryptographic-domain, endpoint, local-state, and populated-store incompatible
-with every pre-v9 version.
+with every pre-v10 version.
 
-Do not use this repository for real secrets until protocol v9 has received an
+Do not use this repository for real secrets until protocol v10 has received an
 independent audit, the formal models have been independently executed, and the
 intended release/witness deployment has been reviewed. Passing local tests is
 not an independent security assessment.
@@ -19,7 +19,7 @@ Recovery is possible only with the Recovery Key; losing it is permanent.
 
 | Property | Current status |
 |---|---|
-| Content encryption | XChaCha20-Poly1305 with a fresh random nonce per seal; pre-v9 envelopes are rejected. |
+| Content encryption | XChaCha20-Poly1305 with a fresh random nonce per seal; pre-v10 envelopes are rejected. |
 | Authorization | Every post-genesis Head mutation carries a persisted proof binding exact signed predecessor/successor manifests, both complete authority vectors, typed Grant/revocation evidence, the required right, semantic transition, and monotonic epochs. Store and client use one policy verifier and replay to the capability-pinned genesis key. |
 | Read sharing | A copied current-state Read Link carries one epoch key. An authenticated full-snapshot cutover opens live state without prior keys and receives no future epoch automatically. |
 | History | Public authenticated child semantics are the single topology authority; encrypted bodies cannot contradict them, and non-repair child relations must match the Head state observed at permit issue. Each semantic CAS consumes exact child/certificate permits, with one active transition reservation per child. |
@@ -34,7 +34,7 @@ Recovery is possible only with the Recovery Key; losing it is permanent.
 | Admission | Size-weighted, object-bound BLAKE3 proof of work with one fixed-cost verification. Public listeners are disabled until global storage/egress budgets and one-use admission exist; PoW alone is not claimed as equitable abuse resistance. |
 
 The service also sees the clear control-anchor that groups a Drop's immutable
-children with its Head. This is an intentional v9 tradeoff: it removes stale
+children with its Head. This is an intentional v10 tradeoff: it removes stale
 per-child ACL copies and lets the service enforce current create, expiry, and
 purge authority, but it does not provide within-Drop unlinkability. It also sees
 public semantic topology, current selected revision digests and their count,
@@ -92,7 +92,7 @@ countersigned Grant workflow; it is never produced by relabelling a Control Link
 cargo test --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
-./formal/fubix-v9-executable-model.py
+./scripts/verify-executable-model.sh
 ./scripts/verify-tla-model.sh
 ./scripts/verify-proverif-model.sh
 cargo audit --deny warnings
@@ -110,13 +110,13 @@ node scripts/browser-test.mjs http://127.0.0.1:8788
 The WebAssembly build verifies its host import surface. The browser test needs a
 Chromium-compatible browser. The SHA-pinned CI workflow generates CycloneDX
 SBOMs, attests the canonical release manifest, rebuilds on two isolated runners,
-and rejects any byte mismatch. It also output-compares the executable v9 model,
+and rejects any byte mismatch. It also output-compares the executable v10 model,
 exhausts the checksum-pinned bounded TLA+ configuration, builds checksum-pinned
 ProVerif 2.05 and compares its proof results, and exercises offline release-policy
 regressions. Local verification cannot produce that hosted
-identity or independent offline signatures. The v8 findings and exact residual
+identity or independent offline signatures. The v9 findings and exact residual
 release gates are reported in
-[`docs/FUBIX-v9-SECURITY-DISPOSITION.md`](docs/FUBIX-v9-SECURITY-DISPOSITION.md).
+[`docs/FUBIX-v10-SECURITY-DISPOSITION.md`](docs/FUBIX-v10-SECURITY-DISPOSITION.md).
 
 ## What remains outside the code
 

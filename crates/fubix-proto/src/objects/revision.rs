@@ -546,14 +546,14 @@ impl Revision {
         }
         let grant = grants
             .iter()
-            .find(|grant| grant.grant_id == self.body.grant_id)
+            .find(|grant| {
+                grant.grant_id == self.body.grant_id
+                    && grant.attribution_commitment() == self.body.grant_commitment
+            })
             .ok_or(RevisionError::UnknownGrant)?;
         let persona_matches =
             expected != AttributionMode::Audit || grant.delegate_persona == Some(self.body.persona);
-        if grant.attribution_commitment() != self.body.grant_commitment
-            || !persona_matches
-            || !grant.rights.contains(crate::rights::Rights::APPEND)
-        {
+        if !persona_matches || !grant.rights.contains(crate::rights::Rights::APPEND) {
             return Err(RevisionError::GrantAttributionMismatch);
         }
         Ok(())

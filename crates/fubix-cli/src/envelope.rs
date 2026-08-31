@@ -188,6 +188,7 @@ mod tests {
             Timestamp::from_secs(1_700_000_000),
             Timestamp::from_secs(1_700_003_600),
             0,
+            fubix_proto::objects::GrantQuota::FAIR,
             &invitation,
             key.verifying_key(),
             Timestamp::from_secs(1_700_000_000),

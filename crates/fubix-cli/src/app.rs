@@ -6,7 +6,9 @@ use std::{fmt, ops};
 
 use fubix_client::shelf::Shelf;
 use fubix_client::transport::{HttpConfig, HttpTransport, Transport};
-use fubix_client::{ClientError, LocalStore, ShelfProfile};
+use fubix_client::{
+    ClientError, FileMutationJournal, LocalStore, MutationJournal, MutationPhase, ShelfProfile,
+};
 use fubix_proto::capability::Capability;
 use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{PersistenceLevel, PersonaKeys, RecoveryKey, RootKeys};
@@ -120,6 +122,24 @@ impl Context {
         LocalStore::open(&self.state_path, key).map_err(CliError::from)
     }
 
+    /// Journal installed on every mutating Drop before it can issue CAS.
+    pub(crate) fn mutation_journal(&self) -> Result<Arc<dyn MutationJournal>> {
+        if self.profile == ShelfProfile::Ephemeral {
+            return Err(CliError::Usage(
+                "protocol v10 requires durable local state before mutation; initialise a Recovery Key first"
+                    .into(),
+            ));
+        }
+        let roots = self.roots()?;
+        let key = PersistenceLevel::RootEnabled.state_key(&roots.device_root);
+        Ok(Arc::new(FileMutationJournal::new(
+            self.state_path.clone(),
+            key,
+            self.profile,
+            Some(roots),
+        )))
+    }
+
     /// Loads the Shelf, creating an empty one if none is stored.
     ///
     /// Fails closed: state that is present and does not decrypt is an error, and
@@ -146,6 +166,29 @@ impl Context {
             // Persist the post-publish dirty journal. If publishing failed, the
             // pre-publish save above intentionally leaves every exact slot queued.
             local.save_shelf(shelf)?;
+        }
+        Ok(())
+    }
+
+    /// Completes every already locally anchored mutation only after recoverable
+    /// catalog publication has also completed.
+    pub(crate) async fn finish_mutations(&self) -> Result<()> {
+        let mut local = self.local()?;
+        let pending = local.pending_mutations()?;
+        let completed: Vec<_> = pending
+            .iter()
+            .filter(|mutation| mutation.phase == MutationPhase::LocallyAnchored)
+            .map(|mutation| mutation.request_nonce)
+            .collect();
+        if completed.is_empty() {
+            return Err(CliError::from(ClientError::LocalState(
+                "mutation returned without a durable successor anchor".into(),
+            )));
+        }
+        let mut shelf = self.load_shelf(&mut local)?;
+        self.save_shelf(&local, &mut shelf).await?;
+        for nonce in completed {
+            local.complete_mutation(nonce)?;
         }
         Ok(())
     }

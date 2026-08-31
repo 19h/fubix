@@ -46,12 +46,13 @@ pub use authorization::{
     PolicyTransitionEvidence, authorities_well_formed, policy_transition_valid,
 };
 pub use catalog::{
-    CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, SlotAddress, catalog_epochs,
+    CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, CheckpointFreshness, SlotAddress,
+    catalog_epochs,
 };
 pub use document::{Document, DocumentError, DocumentFile, DocumentPatch, MediaKind};
 pub use grant::{
-    Grant, GrantAcceptance, GrantAuthorityPolicy, GrantError, GrantOffer, GrantRecord, Invitation,
-    TargetScope, WrappedCapabilities,
+    Grant, GrantAcceptance, GrantAuthorityPolicy, GrantError, GrantOffer, GrantQuota, GrantRecord,
+    Invitation, TargetScope, WrappedCapabilities,
 };
 pub use head::{
     EpochCutover, HeadManifest, HeadState, PriorHistoryPolicy, VisibilityMark, WitnessCheckpoint,
@@ -2404,11 +2405,11 @@ mod tests {
         assert!(matches!(result, Err(ObjectError::Aead(_))));
     }
 
-    /// Binary regression for the pre-v9 epoch-substitution shape: a semantic child
+    /// Binary regression for the pre-v10 epoch-substitution shape: a semantic child
     /// has one epoch claim, and its enclosing header must repeat that exact
     /// value or fail canonical decoding before storage authorization.
     #[test]
-    fn v9_rejects_the_pre_v9_child_epoch_substitution_shape() {
+    fn v10_rejects_the_pre_v10_child_epoch_substitution_shape() {
         let malformed = ObjectHeader::new(
             Version::CURRENT,
             ObjectKind::Revision,

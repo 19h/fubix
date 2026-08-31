@@ -52,7 +52,7 @@ pub const MAX_HEADS: usize = 32;
 /// Maximum number of independent witness receipts carried by one Head.
 pub const MAX_WITNESSES: usize = 8;
 
-/// Last content epoch accepted by the v9 format. Rotation cutovers compact a
+/// Last content epoch accepted by the v10 format. Rotation cutovers compact a
 /// current-state share to one key, so this is a malformed-state bound rather
 /// than a capability-size limit.
 pub const MAX_CONTENT_EPOCH: u32 = 65_535;
@@ -121,7 +121,7 @@ impl Decode for VisibilityMark {
 pub struct EpochCutover {
     /// Newly selected full snapshot, encrypted under `new_epoch`.
     pub snapshot: Digest,
-    /// Revision at which scoped traversal must stop; equal to `snapshot` in v9.
+    /// Revision at which scoped traversal must stop; equal to `snapshot` in v10.
     pub history_floor: Digest,
     /// Exact tips merged by the full snapshot.
     pub previous_heads: Vec<Digest>,
@@ -908,7 +908,7 @@ pub enum HeadError {
     /// The embedded witness receipt is not bound to this exact Head.
     #[error("witness receipt does not prove inclusion of this Head")]
     InvalidWitness,
-    /// The content epoch exceeds the explicit v9 state bound.
+    /// The content epoch exceeds the explicit v10 state bound.
     #[error("content epoch exceeds the protocol limit")]
     EpochLimit,
     /// Rotation state does not form an authenticated full-snapshot cutover.

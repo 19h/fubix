@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! seed = HMAC-SHA-256(server_secret,
-//!            "fubix/pow-challenge-v9" || u64be(time_bucket) || locator || body_hash)
+//!            "fubix/pow-challenge-v10" || u64be(time_bucket) || locator || body_hash)
 //! ```
 //!
 //! Three properties follow, and each closes a specific hole:
@@ -29,7 +29,7 @@
 //!
 //! # What it does not do
 //!
-//! Proof of work taxes an honest phone more than it taxes a botnet. This v9
+//! Proof of work taxes an honest phone more than it taxes a botnet. This v10
 //! implementation deliberately exposes only the admission mechanism it can
 //! verify end to end; anonymous prepaid capacity is not a supported feature.
 

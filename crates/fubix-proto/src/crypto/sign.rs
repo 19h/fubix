@@ -12,7 +12,7 @@
 //!
 //! Both go through the same primitive, but never with the same domain label and
 //! never with the same key: `sign` refuses to produce a signature without a label,
-//! and every label is a `v9`-suffixed constant in [`crate::labels`].
+//! and every label is a `v10`-suffixed constant in [`crate::labels`].
 //!
 //! Verification uses `verify_strict`, which rejects small-order and non-canonical
 //! public keys and enforces the stricter of the two RFC 8032 cofactor equations.

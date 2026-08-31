@@ -502,6 +502,7 @@ mod tests {
                 rights: Rights::CONTROLLER,
                 valid_from: CREATED,
                 valid_until: CREATED.saturating_add(fubix_proto::time::Duration::from_days(30)),
+                quota: fubix_proto::objects::GrantQuota::CONTROLLER,
                 revoked: false,
             }],
             payload_len: 4096,

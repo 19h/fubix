@@ -12,24 +12,27 @@
 //! unambiguous that nothing does — and [`Engine::honesty_statement`] says so
 //! wherever this engine runs.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fubix_client::drop::DropOptions;
 use fubix_client::session::Clock;
 use fubix_client::shelf::Shelf;
 use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
 use fubix_client::transport::Transport;
-use fubix_client::{ClientError, Drop, RevisionView, Session, ShelfProfile};
+use fubix_client::{
+    ClientError, Drop, MutationJournal, PendingMutation, RevisionView, Session, ShelfProfile,
+};
 use fubix_proto::capability::Capability;
-use fubix_proto::crypto::SymmetricKey;
+use fubix_proto::codec::Decode;
+use fubix_proto::crypto::{SymmetricKey, hash};
 use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{DropSecrets, PersistenceLevel, PersonaKeys, RecoveryKey};
-use fubix_proto::objects::{AttributionMode, Document, HeadState};
+use fubix_proto::objects::{AttributionMode, Document, Grant, HeadState};
 use fubix_proto::recovery;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 
-use crate::driver::{Operation, StepTransport};
+use crate::driver::{CLEAR_MUTATIONS, DURABLE_MUTATIONS, DURABLE_SHELF, Operation, StepTransport};
 use crate::json::Json;
 
 /// A protocol operation, as this engine runs it.
@@ -77,6 +80,7 @@ pub struct Engine {
     transport: Arc<StepTransport>,
     recovery: Option<RecoveryKey>,
     shelf: Shelf,
+    pending_mutations: Arc<Mutex<Vec<PendingMutation>>>,
     now: Timestamp,
 }
 
@@ -99,6 +103,7 @@ impl Engine {
             origin,
             recovery: None,
             shelf: Shelf::ephemeral(),
+            pending_mutations: Arc::new(Mutex::new(Vec::new())),
             now,
         }
     }
@@ -152,6 +157,10 @@ impl Engine {
 
     fn adopt(&mut self, key: RecoveryKey) {
         self.shelf = Shelf::recoverable(&key);
+        self.pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.recovery = Some(key);
     }
 
@@ -159,6 +168,10 @@ impl Engine {
     pub fn forget_identity(&mut self) {
         self.recovery = None;
         self.shelf = Shelf::ephemeral();
+        self.pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// The Recovery Key in its checksummed form, for the reveal gate.
@@ -197,6 +210,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Restores a crash-surviving exact-successor intent.
+    pub fn import_pending_mutations(&mut self, sealed: &[u8]) -> Result<(), ClientError> {
+        let key = self.state_key().ok_or(ClientError::Unauthorized)?;
+        let pending = fubix_client::mutation::import_pending(sealed, &key)?;
+        *self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pending;
+        Ok(())
+    }
+
+    fn mutation_journal(&self) -> Result<Arc<dyn MutationJournal>, ClientError> {
+        Ok(self.browser_mutation_journal()?)
+    }
+
+    fn browser_mutation_journal(&self) -> Result<Arc<BrowserMutationJournal>, ClientError> {
+        let key = self.state_key().ok_or_else(|| {
+            ClientError::Verification(
+                "protocol v10 requires a Recovery Key before browser mutation".into(),
+            )
+        })?;
+        Ok(Arc::new(BrowserMutationJournal {
+            transport: Arc::clone(&self.transport),
+            shelf: Mutex::new(self.shelf.clone()),
+            pending: Arc::clone(&self.pending_mutations),
+            key,
+        }))
+    }
+
     fn session(&self) -> Session {
         Session::new(Arc::clone(&self.transport) as Arc<dyn Transport>)
             .with_clock(Clock::Fixed(self.now))
@@ -224,8 +266,11 @@ impl Engine {
             lifetime: lifetime.min(MAX_LIFETIME),
             ..DropOptions::default()
         };
+        let journal = self.mutation_journal()?;
         Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let drop = Drop::create(&session, secrets, persona, &document, options).await?;
+            let drop =
+                Drop::create_journaled(&session, secrets, persona, &document, options, journal)
+                    .await?;
             Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
         }))
     }
@@ -234,13 +279,32 @@ impl Engine {
     pub fn open(&self, link: &str) -> Result<EngineOperation, ClientError> {
         let capability = Capability::parse(link)?;
         let persona = self.persona(capability.scope)?;
-        let checkpoint = self
+        let mut checkpoints: Vec<_> = self
             .shelf
             .get(capability.scope)
-            .and_then(|entry| entry.checkpoint.clone());
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let pending: Vec<_> = self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|mutation| mutation.scope == capability.scope)
+            .cloned()
+            .collect();
+        checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+        let journal = (!pending.is_empty())
+            .then(|| self.mutation_journal())
+            .transpose()?;
         let session = self.session();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let drop = Drop::open_checked(&session, capability, persona, checkpoint).await?;
+            let drop = Drop::open_checked_many(&session, capability, persona, checkpoints).await?;
+            if let Some(journal) = journal {
+                for mutation in &pending {
+                    journal.accepted(mutation).await?;
+                }
+            }
             Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
         }))
     }
@@ -249,14 +313,65 @@ impl Engine {
     pub fn edit(&self, link: &str, document: Document) -> Result<EngineOperation, ClientError> {
         let capability = Capability::parse(link)?;
         let persona = self.persona(capability.scope)?;
-        let checkpoint = self
+        let mut checkpoints: Vec<_> = self
             .shelf
             .get(capability.scope)
-            .and_then(|entry| entry.checkpoint.clone());
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let pending: Vec<_> = self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|mutation| mutation.scope == capability.scope)
+            .cloned()
+            .collect();
+        checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+        let journal = self.mutation_journal()?;
         let session = self.session();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let mut drop = Drop::open_checked(&session, capability, persona, checkpoint).await?;
+            let mut drop =
+                Drop::open_checked_many(&session, capability, persona, checkpoints).await?;
+            for mutation in &pending {
+                journal.accepted(mutation).await?;
+            }
+            drop.set_mutation_journal(journal);
             drop.edit(&document).await?;
+            Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
+        }))
+    }
+
+    /// Verifies and installs a completed countersigned Grant.
+    pub fn install_grant(&self, link: &str, token: &str) -> Result<EngineOperation, ClientError> {
+        let capability = Capability::parse(link)?;
+        let grant = decode_grant_token(token)?;
+        let persona = self.persona(capability.scope)?;
+        let mut checkpoints: Vec<_> = self
+            .shelf
+            .get(capability.scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let pending: Vec<_> = self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|mutation| mutation.scope == capability.scope)
+            .cloned()
+            .collect();
+        checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+        let journal = self.mutation_journal()?;
+        let session = self.session();
+        Ok(Operation::new(Arc::clone(&self.transport), async move {
+            let mut drop =
+                Drop::open_checked_many(&session, capability, persona, checkpoints).await?;
+            for mutation in &pending {
+                journal.accepted(mutation).await?;
+            }
+            drop.set_mutation_journal(journal);
+            drop.install_grant(&grant).await?;
             Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
         }))
     }
@@ -266,14 +381,28 @@ impl Engine {
         let capability = Capability::parse(link)?;
         let scope = capability.scope;
         let persona = self.persona(scope)?;
-        let checkpoint = self
+        let mut checkpoints: Vec<_> = self
             .shelf
             .get(scope)
-            .and_then(|entry| entry.checkpoint.clone());
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let pending: Vec<_> = self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|mutation| mutation.scope == scope)
+            .cloned()
+            .collect();
+        checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+        let journal = self.browser_mutation_journal()?;
         let session = self.session();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let mut drop = Drop::open_checked(&session, capability, persona, checkpoint).await?;
+            let mut drop =
+                Drop::open_for_deletion(&session, capability, persona, checkpoints).await?;
             drop.delete().await?;
+            journal.remove(scope).await?;
             Ok(OpOutput::Removed { scope })
         }))
     }
@@ -284,11 +413,15 @@ impl Engine {
         let recovery = RecoveryKey::from_secret(SymmetricKey::new(*key.expose()));
         let session = self.session();
         let now = self.now;
+        let mut retained = self.shelf.clone();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let shelf = Shelf::recover(&session, &recovery, now)
+            let recovered = Shelf::recover(&session, &recovery, now)
                 .await?
                 .into_complete()?;
-            Ok(OpOutput::Recovered(Box::new(shelf)))
+            retained
+                .merge_recovered(&session, &recovered, &recovery, now)
+                .await?;
+            Ok(OpOutput::Recovered(Box::new(retained)))
         }))
     }
 
@@ -330,12 +463,9 @@ impl Engine {
                 )?;
             }
             OpOutput::Removed { scope } => self.shelf.forget(*scope),
-            OpOutput::Recovered(shelf) => {
-                for entry in shelf.entries() {
-                    self.shelf.merge_entry(entry.clone());
-                }
+            OpOutput::Recovered(shelf) | OpOutput::Published { shelf, .. } => {
+                self.shelf = (**shelf).clone();
             }
-            OpOutput::Published { shelf, .. } => self.shelf = (**shelf).clone(),
         }
         Ok(())
     }
@@ -523,6 +653,143 @@ impl Engine {
     }
 }
 
+#[derive(Debug)]
+struct BrowserMutationJournal {
+    transport: Arc<StepTransport>,
+    shelf: Mutex<Shelf>,
+    pending: Arc<Mutex<Vec<PendingMutation>>>,
+    key: SymmetricKey,
+}
+
+impl MutationJournal for BrowserMutationJournal {
+    fn prepare<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            let sealed = {
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                pending.retain(|entry| entry.request_nonce != mutation.request_nonce);
+                pending.push(mutation.clone());
+                fubix_client::mutation::export_pending(&pending, &self.key)?
+            };
+            self.transport
+                .durable_write(DURABLE_MUTATIONS, sealed)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn accepted<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            let sealed_shelf = {
+                let mut shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
+                shelf.anchor_mutation(mutation)?;
+                fubix_client::shelf::export(&shelf, &self.key)?
+            };
+            self.transport
+                .durable_write(DURABLE_SHELF, sealed_shelf)
+                .await?;
+
+            let remaining = {
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                pending.retain(|entry| entry.request_nonce != mutation.request_nonce);
+                if pending.is_empty() {
+                    None
+                } else {
+                    Some(fubix_client::mutation::export_pending(&pending, &self.key)?)
+                }
+            };
+            match remaining {
+                Some(sealed) => {
+                    self.transport
+                        .durable_write(DURABLE_MUTATIONS, sealed)
+                        .await?;
+                }
+                None => {
+                    self.transport
+                        .durable_write(CLEAR_MUTATIONS, Vec::new())
+                        .await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn rejected<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move { self.clear_mutation(mutation.request_nonce).await })
+    }
+}
+
+impl BrowserMutationJournal {
+    async fn clear_mutation(
+        &self,
+        nonce: fubix_proto::ids::RequestNonce,
+    ) -> fubix_client::Result<()> {
+        let remaining = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|entry| entry.request_nonce != nonce);
+            if pending.is_empty() {
+                None
+            } else {
+                Some(fubix_client::mutation::export_pending(&pending, &self.key)?)
+            }
+        };
+        match remaining {
+            Some(sealed) => {
+                self.transport
+                    .durable_write(DURABLE_MUTATIONS, sealed)
+                    .await?;
+            }
+            None => {
+                self.transport
+                    .durable_write(CLEAR_MUTATIONS, Vec::new())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, scope: DropScope) -> fubix_client::Result<()> {
+        let sealed_shelf = {
+            let mut shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
+            shelf.forget(scope);
+            fubix_client::shelf::export(&shelf, &self.key)?
+        };
+        self.transport
+            .durable_write(DURABLE_SHELF, sealed_shelf)
+            .await?;
+        let remaining = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|entry| entry.scope != scope);
+            if pending.is_empty() {
+                None
+            } else {
+                Some(fubix_client::mutation::export_pending(&pending, &self.key)?)
+            }
+        };
+        match remaining {
+            Some(sealed) => {
+                self.transport
+                    .durable_write(DURABLE_MUTATIONS, sealed)
+                    .await?;
+            }
+            None => {
+                self.transport
+                    .durable_write(CLEAR_MUTATIONS, Vec::new())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn render_revision(json: &mut Json, view: &RevisionView) {
     let audit = view.attribution == fubix_proto::objects::AttributionMode::Audit;
     json.object().field("hash", &view.hash.to_hex());
@@ -567,6 +834,33 @@ fn snapshot(drop: &Drop<'_>) -> Result<DropSnapshot, ClientError> {
     })
 }
 
+fn decode_grant_token(text: &str) -> Result<Grant, ClientError> {
+    const PREFIX: &str = "fbxgrt1";
+    const CHECKSUM_LEN: usize = 4;
+    let encoded = text.trim().strip_prefix(PREFIX).ok_or_else(|| {
+        ClientError::Verification("a completed Grant token must start with `fbxgrt1`".into())
+    })?;
+    let raw = data_encoding::BASE64URL_NOPAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| ClientError::Verification("Grant token is not valid base64url".into()))?;
+    let split = raw
+        .len()
+        .checked_sub(CHECKSUM_LEN)
+        .ok_or_else(|| ClientError::Verification("Grant token is truncated".into()))?;
+    let (body, checksum) = raw.split_at(split);
+    let expected = hash::tagged(
+        fubix_proto::labels::CLI_ENVELOPE_HASH,
+        &[PREFIX.as_bytes(), body],
+    );
+    if checksum != &expected.as_bytes()[..CHECKSUM_LEN] {
+        return Err(ClientError::Verification(
+            "Grant token checksum does not match".into(),
+        ));
+    }
+    Grant::from_canonical(body)
+        .map_err(|_| ClientError::Verification("Grant token is malformed".into()))
+}
+
 fn render_shelf(json: &mut Json, shelf: &Shelf, now: Timestamp) {
     json.object()
         .field("profile", profile_name(shelf.profile()))
@@ -575,15 +869,25 @@ fn render_shelf(json: &mut Json, shelf: &Shelf, now: Timestamp) {
         .key("drops")
         .array();
     for entry in shelf.entries() {
+        let authority = entry.best_authority();
         json.object()
             .field("scope", &entry.scope.to_base32())
             .field_option("title", entry.title.as_deref())
-            .field("rights", &entry.authority.rights.to_string())
+            .field(
+                "rights",
+                &authority.map_or_else(String::new, |value| value.rights.to_string()),
+            )
             .field(
                 "tier",
-                fubix_proto::capability::Tier::of(entry.authority.rights).name(),
+                authority.map_or("none", |value| {
+                    fubix_proto::capability::Tier::of(value.rights).name()
+                }),
             )
-            .field("link", &entry.authority.capability)
+            .field(
+                "link",
+                authority.map_or("", |value| value.capability.as_str()),
+            )
+            .field("freshness", entry.freshness.statement())
             .field_number("createdAt", entry.created_at.as_secs())
             .field_number("expiry", entry.expiry.as_secs())
             .field_number("maximumExpiry", entry.absolute_max_expiry.as_secs())
@@ -616,9 +920,13 @@ pub fn render_error(error: &ClientError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::task::{Context, Poll, Waker};
+    use fubix_client::MutationPhase;
+    use fubix_proto::capability::Capability;
     use fubix_proto::crypto::{Digest, SigningKey, SymmetricKey};
-    use fubix_proto::ids::{DropScope, ROOT_GRANT_ID, RevisionId};
-    use fubix_proto::objects::{AttributionMode, PayloadKind, Revision, RevisionBody};
+    use fubix_proto::ids::{DropScope, ROOT_GRANT_ID, RequestNonce, RevisionId};
+    use fubix_proto::keys::{DropSecrets, RecoveryKey};
+    use fubix_proto::objects::{AttributionMode, Checkpoint, PayloadKind, Revision, RevisionBody};
     use fubix_proto::suite::Version;
 
     fn revision_view(attribution: AttributionMode) -> RevisionView {
@@ -672,5 +980,91 @@ mod tests {
         let rendered = json.finish();
         assert!(rendered.contains(r#""sigil":null"#));
         assert!(!rendered.contains("fingerprint"));
+    }
+
+    #[test]
+    fn browser_mutation_waits_for_pending_then_shelf_then_clear_acknowledgements() {
+        let transport = Arc::new(StepTransport::new("https://drop.example"));
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let recovery = RecoveryKey::generate().unwrap();
+        let key = SymmetricKey::new([0x51; 32]);
+        let journal = BrowserMutationJournal {
+            transport: Arc::clone(&transport),
+            shelf: Mutex::new(Shelf::local_only(&recovery)),
+            pending: Arc::clone(&pending),
+            key,
+        };
+        let secrets = DropSecrets::generate().unwrap();
+        let capability = Capability::owner(
+            Version::CURRENT,
+            secrets.scope,
+            secrets.root,
+            secrets.authority,
+        );
+        let successor = Checkpoint {
+            generation: 2,
+            manifest_digest: Digest::from_bytes([0x52; 32]),
+            authority_commitment: Digest::from_bytes([0x53; 32]),
+            absolute_max_expiry: Timestamp::from_secs(20_000_000),
+            observed_at: Timestamp::from_secs(10_000_000),
+            witness_tree_heads: Vec::new(),
+        };
+        let mutation = PendingMutation::new(
+            RequestNonce::from_bytes([0x54; 16]),
+            "edit",
+            &capability,
+            None,
+            successor.clone(),
+            Timestamp::from_secs(15_000_000),
+        );
+        assert_eq!(mutation.phase, MutationPhase::Prepared);
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+
+        let mut prepare = journal.prepare(&mutation);
+        assert!(matches!(prepare.as_mut().poll(&mut context), Poll::Pending));
+        let request = transport.take_requests().pop().unwrap();
+        assert_eq!(request.path, DURABLE_MUTATIONS);
+        transport.deliver(request.id, Ok(Vec::new()));
+        assert!(matches!(
+            prepare.as_mut().poll(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        drop(prepare);
+
+        let mut accepted = journal.accepted(&mutation);
+        assert!(matches!(
+            accepted.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let shelf_request = transport.take_requests().pop().unwrap();
+        assert_eq!(shelf_request.path, DURABLE_SHELF);
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        transport.deliver(shelf_request.id, Ok(Vec::new()));
+        assert!(matches!(
+            accepted.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let clear_request = transport.take_requests().pop().unwrap();
+        assert_eq!(clear_request.path, CLEAR_MUTATIONS);
+        transport.deliver(clear_request.id, Ok(Vec::new()));
+        assert!(matches!(
+            accepted.as_mut().poll(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        drop(accepted);
+
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(
+            journal
+                .shelf
+                .lock()
+                .unwrap()
+                .get(capability.scope)
+                .unwrap()
+                .checkpoint
+                .as_ref(),
+            Some(&successor)
+        );
     }
 }

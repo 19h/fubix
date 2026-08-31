@@ -1,0 +1,6 @@
+actual latest state: A10
+malicious service replays catalog and Head: A5
+all returned ciphertext/signatures remain authentic: True
+clean-device recovery accepts replay: True
+omitted later states detectable without another anchor: False
+required external monotonic evidence: witness/latest-root, replica quorum, or offline checkpoint

@@ -19,7 +19,7 @@ use subtle::{Choice, ConstantTimeEq};
 
 use crate::codec::{self, Decode, Encode, Reader, Writer};
 
-/// Length of every digest in protocol v9.
+/// Length of every digest in protocol v10.
 pub const DIGEST_LEN: usize = 32;
 
 /// A 256-bit BLAKE3 digest.

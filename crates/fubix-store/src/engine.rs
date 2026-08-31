@@ -87,6 +87,8 @@ pub(crate) struct ChildPermit {
     pub(crate) head_generation: u64,
     pub(crate) selection_lineage: u64,
     pub(crate) grant_id: fubix_proto::ids::GrantId,
+    /// Top-level non-root Grant whose quota is shared by this delegation subtree.
+    pub(crate) budget_grant_id: fubix_proto::ids::GrantId,
     pub(crate) required_right: Rights,
     pub(crate) child_kind: ObjectKind,
     pub(crate) child_locator: Locator,
@@ -140,7 +142,7 @@ impl ChildPermit {
 
 impl Encode for ChildPermit {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(28);
+        let mut map = writer.map(29);
         self.anchor.encode(map.key(1));
         self.head_manifest.encode(map.key(2));
         map.key(3).uint(self.head_generation);
@@ -196,6 +198,7 @@ impl Encode for ChildPermit {
             None => map.key(28).null(),
             Some(authorization) => authorization.encode(map.key(28)),
         }
+        self.budget_grant_id.encode(map.key(29));
         map.finish();
     }
 }
@@ -209,6 +212,7 @@ impl Decode for ChildPermit {
             head_generation: map.key(3)?.uint()?,
             selection_lineage: 0,
             grant_id: fubix_proto::ids::GrantId::decode(map.key(4)?)?,
+            budget_grant_id: fubix_proto::ids::ROOT_GRANT_ID,
             required_right: Rights::decode(map.key(5)?)?,
             child_kind: ObjectKind::decode(map.key(6)?)?,
             child_locator: Locator::decode(map.key(7)?)?,
@@ -254,6 +258,7 @@ impl Decode for ChildPermit {
         value.history_reserved = map.key(26)?.bool()?;
         value.selection_lineage = map.key(27)?.uint()?;
         value.authorization = map.key(28)?.option(HeadAuthorization::decode)?;
+        value.budget_grant_id = fubix_proto::ids::GrantId::decode(map.key(29)?)?;
         map.end()?;
         Ok(value)
     }
@@ -295,6 +300,7 @@ impl Decode for GrantUsage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChildIndexRecord {
     grant_id: GrantId,
+    budget_grant_id: GrantId,
     kind: ObjectKind,
     payload_len: u64,
     permit_nonce: RequestNonce,
@@ -335,7 +341,7 @@ impl Decode for InvitationClaim {
 
 impl Encode for ChildIndexRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(7);
+        let mut map = writer.map(8);
         self.grant_id.encode(map.key(1));
         self.kind.encode(map.key(2));
         map.key(3).uint(self.payload_len);
@@ -343,6 +349,7 @@ impl Encode for ChildIndexRecord {
         self.permit_expiry.encode(map.key(5));
         map.key(6).uint(self.state as u64);
         map.key(7).uint(self.selection_lineage);
+        self.budget_grant_id.encode(map.key(8));
         map.finish();
     }
 }
@@ -352,6 +359,7 @@ impl Decode for ChildIndexRecord {
         let mut map = reader.map()?;
         let value = Self {
             grant_id: GrantId::decode(map.key(1)?)?,
+            budget_grant_id: ROOT_GRANT_ID,
             kind: ObjectKind::decode(map.key(2)?)?,
             payload_len: map.key(3)?.uint()?,
             permit_nonce: RequestNonce::decode(map.key(4)?)?,
@@ -360,6 +368,8 @@ impl Decode for ChildIndexRecord {
                 .ok_or(codec::CodecError::Invalid("invalid child inventory state"))?,
             selection_lineage: map.key(7)?.uint()?,
         };
+        let mut value = value;
+        value.budget_grant_id = GrantId::decode(map.key(8)?)?;
         map.end()?;
         Ok(value)
     }
@@ -378,48 +388,48 @@ pub(crate) const TOMB_EXPIRY: TableDefinition<'static, &[u8; 40], ()> =
     TableDefinition::new("tomb_expiry");
 /// Exact phase outcomes, keyed by `namespace || locator || request_nonce`.
 pub(crate) const NONCE: TableDefinition<'static, &[u8; 49], &[u8]> =
-    TableDefinition::new("nonce_v9");
+    TableDefinition::new("nonce_v10");
 /// Outcome expiry index: `u64be(expiry) || namespace || locator || nonce`.
 pub(crate) const NONCE_EXPIRY: TableDefinition<'static, &[u8; 57], ()> =
-    TableDefinition::new("nonce_expiry_v9");
+    TableDefinition::new("nonce_expiry_v10");
 /// Shard-local ownership of a nonce by one complete external command.
 pub(crate) const NONCE_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("nonce_claim_v9");
+    TableDefinition::new("nonce_claim_v10");
 /// Nonce-claim expiry index: `u64be(expiry) || nonce`.
 pub(crate) const NONCE_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("nonce_claim_expiry_v9");
+    TableDefinition::new("nonce_claim_expiry_v10");
 /// Durable child authorization permits, keyed by `anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("child_permit_v9");
+    TableDefinition::new("child_permit_v10");
 /// Permit expiry index: `u64be(expiry) || anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT_EXPIRY: TableDefinition<'static, &[u8; 56], ()> =
-    TableDefinition::new("child_permit_expiry_v9");
+    TableDefinition::new("child_permit_expiry_v10");
 /// Permit lookup by exact `anchor || immutable child locator`.
 pub(crate) const CHILD_PERMIT_LOCATOR: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
-    TableDefinition::new("child_permit_locator_v9");
+    TableDefinition::new("child_permit_locator_v10");
 /// At most one live transition permit may name a given semantic child.
 pub(crate) const TRANSITION_RESERVATION: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
-    TableDefinition::new("transition_reservation_v9");
+    TableDefinition::new("transition_reservation_v10");
 /// Authoritative inventory of every pending or live immutable Drop child.
 pub(crate) const CHILD_INDEX: TableDefinition<'static, &[u8; 64], &[u8]> =
-    TableDefinition::new("child_index_v9");
+    TableDefinition::new("child_index_v10");
 /// Anchor-specific locator fences for expired or deleted child authorizations.
 pub(crate) const CHILD_FENCE: TableDefinition<'static, &[u8; 64], u64> =
-    TableDefinition::new("child_fence_v9");
+    TableDefinition::new("child_fence_v10");
 /// Fence expiry index: `u64be(expiry) || anchor || child`.
 pub(crate) const CHILD_FENCE_EXPIRY: TableDefinition<'static, &[u8; 72], ()> =
-    TableDefinition::new("child_fence_expiry_v9");
+    TableDefinition::new("child_fence_expiry_v10");
 /// Bounded object and byte usage keyed by `anchor || GrantId`.
 pub(crate) const GRANT_USAGE: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("grant_usage_v9");
+    TableDefinition::new("grant_usage_v10");
 /// Globally sharded one-use Invitation claims, keyed by InvitationId.
 pub(crate) const INVITATION_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("invitation_claim_v9");
+    TableDefinition::new("invitation_claim_v10");
 /// Claim expiry index: `u64be(expiry) || InvitationId`.
 pub(crate) const INVITATION_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("invitation_claim_expiry_v9");
-/// Hard storage-schema marker. A populated pre-v9 shard is never reinterpreted.
-pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v9");
+    TableDefinition::new("invitation_claim_expiry_v10");
+/// Hard storage-schema marker. A populated pre-v10 shard is never reinterpreted.
+pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v10");
 /// Durable signed purge chunks, keyed by anchor, operation id, and batch index.
 pub(crate) const PURGE_BATCH: TableDefinition<'static, &[u8; 52], &[u8]> =
     TableDefinition::new("purge_batch");
@@ -435,10 +445,6 @@ pub(crate) const CHILD_PERMIT_TTL: Duration = Duration::from_secs(10 * 60);
 pub(crate) const MAX_DROP_CHILD_OBJECTS: u32 = 4_096;
 /// Maximum immutable ciphertext bytes per Drop.
 pub(crate) const MAX_DROP_CHILD_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum immutable children attributable to one Grant.
-pub(crate) const MAX_GRANT_CHILD_OBJECTS: u32 = 4_096;
-/// Maximum immutable ciphertext bytes attributable to one Grant.
-pub(crate) const MAX_GRANT_CHILD_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum outstanding create reservations held by one Grant.
 pub(crate) const MAX_GRANT_PENDING_OBJECTS: u32 = 8;
 /// Capacity unavailable to delegated writers so a controller can repair/delete.
@@ -698,6 +704,7 @@ fn remove_child_accounting(
         if permit.anchor != anchor
             || permit.child_locator != child
             || permit.grant_id != indexed.grant_id
+            || permit.budget_grant_id != indexed.budget_grant_id
             || permit.permit_expiry != indexed.permit_expiry
         {
             return Err(StoreError::Corrupt {
@@ -722,6 +729,9 @@ fn remove_child_accounting(
         return Ok(());
     };
     let mut usage = load_grant_usage(txn, anchor, indexed.grant_id)?;
+    let mut budget_usage = (indexed.budget_grant_id != indexed.grant_id)
+        .then(|| load_grant_usage(txn, anchor, indexed.budget_grant_id))
+        .transpose()?;
     if indexed.state == ChildPersistence::Retired {
         // Collection already released the pending counters before asking the
         // facade to durably fence the possible cross-shard write.
@@ -735,6 +745,10 @@ fn remove_child_accounting(
             .saturating_sub(indexed.payload_len);
         usage.live_objects = usage.live_objects.saturating_sub(1);
         usage.live_bytes = usage.live_bytes.saturating_sub(indexed.payload_len);
+        if let Some(budget) = &mut budget_usage {
+            budget.live_objects = budget.live_objects.saturating_sub(1);
+            budget.live_bytes = budget.live_bytes.saturating_sub(indexed.payload_len);
+        }
     } else {
         anchor_record.pending_child_objects = anchor_record.pending_child_objects.saturating_sub(1);
         anchor_record.pending_child_bytes = anchor_record
@@ -742,6 +756,10 @@ fn remove_child_accounting(
             .saturating_sub(indexed.payload_len);
         usage.pending_objects = usage.pending_objects.saturating_sub(1);
         usage.pending_bytes = usage.pending_bytes.saturating_sub(indexed.payload_len);
+        if let Some(budget) = &mut budget_usage {
+            budget.pending_objects = budget.pending_objects.saturating_sub(1);
+            budget.pending_bytes = budget.pending_bytes.saturating_sub(indexed.payload_len);
+        }
         if matches!(indexed.kind, ObjectKind::Revision | ObjectKind::Visibility) {
             anchor_record.pending_history_objects =
                 anchor_record.pending_history_objects.saturating_sub(1);
@@ -750,6 +768,9 @@ fn remove_child_accounting(
     txn.open_table(META)?
         .insert(anchor.as_bytes(), anchor_record.to_canonical().as_slice())?;
     store_grant_usage(txn, anchor, indexed.grant_id, usage)?;
+    if let Some(budget) = budget_usage {
+        store_grant_usage(txn, anchor, indexed.budget_grant_id, budget)?;
+    }
     txn.open_table(CHILD_INDEX)?
         .remove(&child_permit_locator_key(anchor, child))?;
     Ok(())
@@ -975,13 +996,81 @@ fn store_grant_usage(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct GrantClassUsage {
+    history_objects: u32,
+    attachment_bytes: u64,
+    grant_objects: u32,
+    authorization_objects: u32,
+}
+
+fn grant_class_usage(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    grant_id: GrantId,
+) -> Result<GrantClassUsage> {
+    let mut usage = GrantClassUsage::default();
+    for (_, child) in indexed_children(txn, anchor)? {
+        if (child.grant_id != grant_id && child.budget_grant_id != grant_id)
+            || child.state == ChildPersistence::Retired
+        {
+            continue;
+        }
+        match child.kind {
+            ObjectKind::Revision | ObjectKind::Visibility => {
+                usage.history_objects = usage.history_objects.saturating_add(1);
+            }
+            ObjectKind::Attachment => {
+                usage.attachment_bytes = usage.attachment_bytes.saturating_add(child.payload_len);
+            }
+            ObjectKind::GrantEnvelope => {
+                usage.grant_objects = usage.grant_objects.saturating_add(1);
+            }
+            ObjectKind::HeadAuthorization => {
+                usage.authorization_objects = usage.authorization_objects.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(usage)
+}
+
+/// Finds the top-level non-root Grant that owns the aggregate budget for a
+/// delegation subtree. Direct usage is still charged to the leaf Grant too.
+fn subtree_budget_authority<'a>(
+    authorities: &'a [ServerAuthority],
+    authority: &'a ServerAuthority,
+) -> Option<&'a ServerAuthority> {
+    if authority.grant_id == ROOT_GRANT_ID {
+        return Some(authority);
+    }
+    let mut child = authority;
+    for _ in 0..authorities.len() {
+        let Some(parent_hash) = child.parent_grant_hash else {
+            return Some(child);
+        };
+        let parent = authorities
+            .iter()
+            .find(|candidate| candidate.grant_hash == parent_hash)?;
+        if parent.grant_id == ROOT_GRANT_ID {
+            return Some(child);
+        }
+        child = parent;
+    }
+    None
+}
+
 fn quota_allows(
     record: &ObjectRecord,
     usage: GrantUsage,
+    classes: GrantClassUsage,
+    kind: ObjectKind,
     payload_len: u64,
     history: bool,
-    controller: bool,
+    authority: &ServerAuthority,
 ) -> bool {
+    let controller = authority.rights.contains(Rights::CONTROLLER);
+    let quota = authority.quota;
     let drop_object_limit = if controller {
         MAX_DROP_CHILD_OBJECTS
     } else {
@@ -1006,13 +1095,20 @@ fn quota_allows(
             .saturating_add(record.pending_child_bytes)
             .saturating_add(payload_len)
             <= drop_byte_limit
-        && usage.live_objects.saturating_add(usage.pending_objects) < MAX_GRANT_CHILD_OBJECTS
+        && usage.live_objects.saturating_add(usage.pending_objects) < quota.child_objects
         && usage
             .live_bytes
             .saturating_add(usage.pending_bytes)
             .saturating_add(payload_len)
-            <= MAX_GRANT_CHILD_BYTES
+            <= quota.child_bytes
         && usage.pending_objects < MAX_GRANT_PENDING_OBJECTS
+        && (!history || classes.history_objects < quota.history_objects)
+        && (!matches!(kind, ObjectKind::Attachment)
+            || classes.attachment_bytes.saturating_add(payload_len) <= quota.attachment_bytes)
+        && (!matches!(kind, ObjectKind::GrantEnvelope)
+            || classes.grant_objects < quota.grant_objects)
+        && (!matches!(kind, ObjectKind::HeadAuthorization)
+            || classes.authorization_objects < quota.authorization_objects)
         && (!history
             || record
                 .history_objects
@@ -1020,9 +1116,18 @@ fn quota_allows(
                 < history_limit)
 }
 
-const fn authorization_proof_budget(kind: ObjectKind, predecessor_generation: u64) -> bool {
+const fn authorization_proof_budget(
+    kind: ObjectKind,
+    predecessor_generation: u64,
+    controller: bool,
+) -> bool {
+    let reserve = if controller {
+        0
+    } else {
+        CONTROLLER_HISTORY_RESERVE
+    };
     !matches!(kind, ObjectKind::HeadAuthorization)
-        || predecessor_generation <= MAX_AUTHORIZATION_PROOFS as u64
+        || predecessor_generation <= MAX_AUTHORIZATION_PROOFS.saturating_sub(reserve) as u64
 }
 
 fn reserve_child(
@@ -1039,6 +1144,9 @@ fn reserve_child(
         return Ok(false);
     };
     let mut usage = load_grant_usage(txn, anchor, permit.grant_id)?;
+    let mut budget_usage = (permit.budget_grant_id != permit.grant_id)
+        .then(|| load_grant_usage(txn, anchor, permit.budget_grant_id))
+        .transpose()?;
     record.pending_child_objects = record.pending_child_objects.saturating_add(1);
     record.pending_child_bytes = record
         .pending_child_bytes
@@ -1048,11 +1156,19 @@ fn reserve_child(
     }
     usage.pending_objects = usage.pending_objects.saturating_add(1);
     usage.pending_bytes = usage.pending_bytes.saturating_add(permit.payload_len);
+    if let Some(budget) = &mut budget_usage {
+        budget.pending_objects = budget.pending_objects.saturating_add(1);
+        budget.pending_bytes = budget.pending_bytes.saturating_add(permit.payload_len);
+    }
     txn.open_table(META)?
         .insert(anchor.as_bytes(), record.to_canonical().as_slice())?;
     store_grant_usage(txn, anchor, permit.grant_id, usage)?;
+    if let Some(budget) = budget_usage {
+        store_grant_usage(txn, anchor, permit.budget_grant_id, budget)?;
+    }
     let child = ChildIndexRecord {
         grant_id: permit.grant_id,
+        budget_grant_id: permit.budget_grant_id,
         kind: permit.child_kind,
         payload_len: permit.payload_len,
         permit_nonce: nonce,
@@ -1070,6 +1186,9 @@ fn release_pending_child(txn: &WriteTransaction, permit: &ChildPermit) -> Result
         return Ok(());
     };
     let mut usage = load_grant_usage(txn, permit.anchor, permit.grant_id)?;
+    let mut budget_usage = (permit.budget_grant_id != permit.grant_id)
+        .then(|| load_grant_usage(txn, permit.anchor, permit.budget_grant_id))
+        .transpose()?;
     record.pending_child_objects = record.pending_child_objects.saturating_sub(1);
     record.pending_child_bytes = record
         .pending_child_bytes
@@ -1079,9 +1198,45 @@ fn release_pending_child(txn: &WriteTransaction, permit: &ChildPermit) -> Result
     }
     usage.pending_objects = usage.pending_objects.saturating_sub(1);
     usage.pending_bytes = usage.pending_bytes.saturating_sub(permit.payload_len);
+    if let Some(budget) = &mut budget_usage {
+        budget.pending_objects = budget.pending_objects.saturating_sub(1);
+        budget.pending_bytes = budget.pending_bytes.saturating_sub(permit.payload_len);
+    }
     txn.open_table(META)?
         .insert(permit.anchor.as_bytes(), record.to_canonical().as_slice())?;
-    store_grant_usage(txn, permit.anchor, permit.grant_id, usage)
+    store_grant_usage(txn, permit.anchor, permit.grant_id, usage)?;
+    if let Some(budget) = budget_usage {
+        store_grant_usage(txn, permit.anchor, permit.budget_grant_id, budget)?;
+    }
+    Ok(())
+}
+
+fn release_unselected_persisted_child(txn: &WriteTransaction, permit: &ChildPermit) -> Result<()> {
+    let Some(mut record) = load(txn, permit.anchor)? else {
+        return Ok(());
+    };
+    let mut usage = load_grant_usage(txn, permit.anchor, permit.grant_id)?;
+    let mut budget_usage = (permit.budget_grant_id != permit.grant_id)
+        .then(|| load_grant_usage(txn, permit.anchor, permit.budget_grant_id))
+        .transpose()?;
+    record.child_objects = record.child_objects.saturating_sub(1);
+    record.child_bytes = record.child_bytes.saturating_sub(permit.payload_len);
+    if permit.history_reserved {
+        record.pending_history_objects = record.pending_history_objects.saturating_sub(1);
+    }
+    usage.live_objects = usage.live_objects.saturating_sub(1);
+    usage.live_bytes = usage.live_bytes.saturating_sub(permit.payload_len);
+    if let Some(budget) = &mut budget_usage {
+        budget.live_objects = budget.live_objects.saturating_sub(1);
+        budget.live_bytes = budget.live_bytes.saturating_sub(permit.payload_len);
+    }
+    txn.open_table(META)?
+        .insert(permit.anchor.as_bytes(), record.to_canonical().as_slice())?;
+    store_grant_usage(txn, permit.anchor, permit.grant_id, usage)?;
+    if let Some(budget) = budget_usage {
+        store_grant_usage(txn, permit.anchor, permit.budget_grant_id, budget)?;
+    }
+    Ok(())
 }
 
 /// Builds an expiry-index key. Big-endian time first, so the index is ordered by
@@ -1327,6 +1482,7 @@ fn authorities_well_formed(
         };
         if !parent.rights.contains(Rights::DELEGATE)
             || !parent.rights.attenuates_to(authority.rights)
+            || !parent.quota.attenuates_to(authority.quota)
             || authority.valid_from < parent.valid_from
             || authority.valid_until > parent.valid_until
             || !depth_ok
@@ -2085,6 +2241,7 @@ pub(crate) fn confirm_child(
             decode(stored_index.value(), "child inventory entry")?
         };
         if child_index.grant_id != permit.grant_id
+            || child_index.budget_grant_id != permit.budget_grant_id
             || child_index.kind != permit.child_kind
             || child_index.payload_len != permit.payload_len
             || child_index.permit_nonce != nonce
@@ -2096,6 +2253,9 @@ pub(crate) fn confirm_child(
             return Ok(false);
         };
         let mut usage = load_grant_usage(txn, anchor, permit.grant_id)?;
+        let mut budget_usage = (permit.budget_grant_id != permit.grant_id)
+            .then(|| load_grant_usage(txn, anchor, permit.budget_grant_id))
+            .transpose()?;
         record.pending_child_objects = record.pending_child_objects.saturating_sub(1);
         record.pending_child_bytes = record
             .pending_child_bytes
@@ -2106,9 +2266,18 @@ pub(crate) fn confirm_child(
         usage.pending_bytes = usage.pending_bytes.saturating_sub(permit.payload_len);
         usage.live_objects = usage.live_objects.saturating_add(1);
         usage.live_bytes = usage.live_bytes.saturating_add(permit.payload_len);
+        if let Some(budget) = &mut budget_usage {
+            budget.pending_objects = budget.pending_objects.saturating_sub(1);
+            budget.pending_bytes = budget.pending_bytes.saturating_sub(permit.payload_len);
+            budget.live_objects = budget.live_objects.saturating_add(1);
+            budget.live_bytes = budget.live_bytes.saturating_add(permit.payload_len);
+        }
         txn.open_table(META)?
             .insert(anchor.as_bytes(), record.to_canonical().as_slice())?;
         store_grant_usage(txn, anchor, permit.grant_id, usage)?;
+        if let Some(budget) = budget_usage {
+            store_grant_usage(txn, anchor, permit.budget_grant_id, budget)?;
+        }
         child_index.state = ChildPersistence::Persisted;
         txn.open_table(CHILD_INDEX)?
             .insert(&index_key, child_index.to_canonical().as_slice())?;
@@ -2218,10 +2387,34 @@ pub(crate) fn authorize_child(
         && child_header.is_some();
     let permit = if structurally_valid {
         let usage = load_grant_usage(txn, anchor, context.grant_id)?;
+        let class_usage = grant_class_usage(txn, anchor, context.grant_id)?;
         let payload_len = u64::try_from(command.payload.len())
             .map_err(|_| StoreError::Config("payload length exceeds u64"))?;
         let anchor_record = load(txn, anchor)?;
         let anchor_sealed = load_sealed(txn, anchor)?;
+        let budget_grant_id = anchor_record.as_ref().and_then(|record| {
+            let authority = authorize(
+                &record.authorities,
+                &command.request,
+                required.unwrap_or(Rights::NONE),
+                command.now,
+            )?;
+            subtree_budget_authority(&record.authorities, authority).map(|owner| owner.grant_id)
+        });
+        let budget_usage = match budget_grant_id {
+            Some(grant_id) if grant_id != context.grant_id => {
+                Some(load_grant_usage(txn, anchor, grant_id)?)
+            }
+            Some(_) => Some(usage),
+            None => None,
+        };
+        let budget_class_usage = match budget_grant_id {
+            Some(grant_id) if grant_id != context.grant_id => {
+                Some(grant_class_usage(txn, anchor, grant_id)?)
+            }
+            Some(_) => Some(class_usage),
+            None => None,
+        };
         anchor_record
             .zip(anchor_sealed)
             .and_then(|(record, sealed)| {
@@ -2285,13 +2478,34 @@ pub(crate) fn authorize_child(
                 let history_reserved =
                     matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility);
                 let resource_budget = signing_authority.is_some_and(|authority| {
-                    quota_allows(
+                    let direct = quota_allows(
                         &record,
                         usage,
+                        class_usage,
+                        command.kind,
                         payload_len,
                         history_reserved,
-                        authority.rights.contains(Rights::CONTROLLER),
-                    )
+                        authority,
+                    );
+                    let subtree = subtree_budget_authority(&record.authorities, authority)
+                        .is_some_and(|owner| {
+                            owner.grant_id == authority.grant_id
+                                || (budget_grant_id == Some(owner.grant_id)
+                                    && budget_usage.is_some_and(|usage| {
+                                        budget_class_usage.is_some_and(|classes| {
+                                            quota_allows(
+                                                &record,
+                                                usage,
+                                                classes,
+                                                command.kind,
+                                                payload_len,
+                                                history_reserved,
+                                                owner,
+                                            )
+                                        })
+                                    }))
+                        });
+                    direct && subtree
                 });
                 let semantic_epoch_lineage_valid = child.semantic.as_ref().is_none_or(|semantic| {
                     let current = semantic.key_epoch() == manifest.key_epoch
@@ -2320,8 +2534,13 @@ pub(crate) fn authorize_child(
                         && authorization.intent.authorized_at <= command.now
                         && authorization.intent.predecessor_lineage == manifest.selection_lineage
                 });
-                let authorization_budget =
-                    authorization_proof_budget(command.kind, record.generation);
+                let authorization_budget = signing_authority.is_some_and(|authority| {
+                    authorization_proof_budget(
+                        command.kind,
+                        record.generation,
+                        authority.rights.contains(Rights::CONTROLLER),
+                    )
+                });
                 let live = record.kind == ObjectKind::Head
                     && !record.deleting
                     && !record.is_expired(command.now)
@@ -2355,6 +2574,7 @@ pub(crate) fn authorize_child(
                         .as_ref()
                         .map_or(manifest.selection_lineage, ChildSemantic::selection_lineage),
                     grant_id: context.grant_id,
+                    budget_grant_id: budget_grant_id?,
                     required_right: required.unwrap_or(Rights::NONE),
                     child_kind: command.kind,
                     child_locator: command.locator,
@@ -3775,7 +3995,7 @@ pub(crate) fn collect(
                 })?),
                 &permit,
             )?;
-            if permit.state != ChildPersistence::Persisted {
+            if permit.state != ChildPersistence::Persisted || !permit.consumed {
                 let index_key = child_permit_locator_key(permit.anchor, permit.child_locator);
                 let mut indexed = txn
                     .open_table(CHILD_INDEX)?
@@ -3795,7 +4015,12 @@ pub(crate) fn collect(
                     });
                 }
                 if permit.state != ChildPersistence::Retired {
-                    release_pending_child(txn, &permit)?;
+                    if permit.state == ChildPersistence::Persisted {
+                        release_unselected_persisted_child(txn, &permit)?;
+                    } else {
+                        release_pending_child(txn, &permit)?;
+                    }
+                    permit.history_reserved = false;
                     permit.state = ChildPersistence::Retired;
                     indexed.state = ChildPersistence::Retired;
                     txn.open_table(CHILD_PERMIT)?
@@ -4006,19 +4231,19 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     let mut schema = txn.open_table(SCHEMA)?;
     let stored_schema = schema.get(&0)?.map(|version| version.value());
     match stored_schema {
-        Some(9) => {}
+        Some(10) => {}
         Some(_) => {
             return Err(StoreError::Config(
-                "store schema is not protocol v9; migrate or use a new directory",
+                "store schema is not protocol v10; migrate or use a new directory",
             ));
         }
         None if populated => {
             return Err(StoreError::Config(
-                "unmarked pre-v9 store contains data; migrate or use a new directory",
+                "unmarked pre-v10 store contains data; migrate or use a new directory",
             ));
         }
         None => {
-            schema.insert(&0, &9)?;
+            schema.insert(&0, &10)?;
         }
     }
     Ok(())
@@ -4075,6 +4300,44 @@ mod tests {
         }
     }
 
+    fn quota_authority(controller: bool) -> ServerAuthority {
+        let key = fubix_proto::crypto::SigningKey::from_seed(
+            &fubix_proto::crypto::SymmetricKey::new([0x71; 32]),
+        );
+        ServerAuthority {
+            grant_id: if controller {
+                ROOT_GRANT_ID
+            } else {
+                GrantId::from_bytes([0x71; 16])
+            },
+            grant_hash: Digest::default(),
+            envelope: None,
+            parent_grant_hash: None,
+            depth: 0,
+            public_key: key.verifying_key(),
+            delegate_persona: None,
+            rights: if controller {
+                Rights::CONTROLLER
+            } else {
+                Rights::EDITOR
+            },
+            valid_from: Timestamp::EPOCH,
+            valid_until: Timestamp::from_secs(u64::MAX),
+            quota: if controller {
+                fubix_proto::objects::GrantQuota::CONTROLLER
+            } else {
+                fubix_proto::objects::GrantQuota::FAIR
+            },
+            revoked: false,
+        }
+    }
+
+    fn pending_grant_objects(txn: &WriteTransaction, anchor: Locator, grant: GrantId) -> u32 {
+        load_grant_usage(txn, anchor, grant)
+            .unwrap()
+            .pending_objects
+    }
+
     #[test]
     fn delegated_quota_exhaustion_preserves_controller_repair_capacity() {
         let mut record = quota_record();
@@ -4082,22 +4345,42 @@ mod tests {
         assert!(!quota_allows(
             &record,
             GrantUsage::default(),
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
             1,
             false,
-            false
+            &quota_authority(false),
         ));
-        assert!(quota_allows(&record, GrantUsage::default(), 1, false, true));
+        assert!(quota_allows(
+            &record,
+            GrantUsage::default(),
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            false,
+            &quota_authority(true),
+        ));
 
         record = quota_record();
         record.history_objects = MAX_HISTORY_OBJECTS - CONTROLLER_HISTORY_RESERVE;
         assert!(!quota_allows(
             &record,
             GrantUsage::default(),
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
             1,
             true,
-            false
+            &quota_authority(false),
         ));
-        assert!(quota_allows(&record, GrantUsage::default(), 1, true, true));
+        assert!(quota_allows(
+            &record,
+            GrantUsage::default(),
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            true,
+            &quota_authority(true),
+        ));
     }
 
     #[test]
@@ -4105,12 +4388,18 @@ mod tests {
         assert!(authorization_proof_budget(
             ObjectKind::HeadAuthorization,
             u64::from(MAX_AUTHORIZATION_PROOFS),
+            true,
         ));
         assert!(!authorization_proof_budget(
             ObjectKind::HeadAuthorization,
             u64::from(MAX_AUTHORIZATION_PROOFS) + 1,
+            true,
         ));
-        assert!(authorization_proof_budget(ObjectKind::Revision, u64::MAX,));
+        assert!(authorization_proof_budget(
+            ObjectKind::Revision,
+            u64::MAX,
+            false,
+        ));
     }
 
     #[test]
@@ -4120,8 +4409,60 @@ mod tests {
             pending_objects: MAX_GRANT_PENDING_OBJECTS,
             ..GrantUsage::default()
         };
-        assert!(!quota_allows(&record, usage, 1, false, false));
-        assert!(!quota_allows(&record, usage, 1, false, true));
+        assert!(!quota_allows(
+            &record,
+            usage,
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            false,
+            &quota_authority(false),
+        ));
+        assert!(!quota_allows(
+            &record,
+            usage,
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            false,
+            &quota_authority(true),
+        ));
+    }
+
+    #[test]
+    fn nested_grants_share_their_top_level_resource_budget() {
+        let top = quota_authority(false);
+        let mut nested = quota_authority(false);
+        nested.grant_id = GrantId::from_bytes([0x72; 16]);
+        nested.grant_hash = Digest::from_bytes([0x72; 32]);
+        nested.parent_grant_hash = Some(top.grant_hash);
+        let authorities = vec![top, nested];
+
+        assert_eq!(
+            subtree_budget_authority(&authorities, &nested).map(|owner| owner.grant_id),
+            Some(top.grant_id)
+        );
+        assert!(quota_allows(
+            &quota_record(),
+            GrantUsage::default(),
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            false,
+            &nested,
+        ));
+        assert!(!quota_allows(
+            &quota_record(),
+            GrantUsage {
+                live_objects: top.quota.child_objects,
+                ..GrantUsage::default()
+            },
+            GrantClassUsage::default(),
+            ObjectKind::Revision,
+            1,
+            false,
+            &top,
+        ));
     }
 
     #[test]
@@ -4199,7 +4540,7 @@ mod tests {
         ));
     }
 
-    /// Binary regression for the v9 epoch-substitution model. The transition
+    /// Binary regression for the v10 epoch-substitution model. The transition
     /// has no independent epoch field to relabel, and selection requires exact
     /// equality among the current Head and the permit's authoritative semantic
     /// envelope.
@@ -4221,6 +4562,7 @@ mod tests {
             head_generation: 4,
             selection_lineage: 0,
             grant_id: grant,
+            budget_grant_id: grant,
             required_right: Rights::EDIT,
             child_kind: ObjectKind::Revision,
             child_locator: child,
@@ -4290,7 +4632,7 @@ mod tests {
         assert!(child_epoch_lineage_match(&current, &transition, 1, 1));
     }
 
-    /// Binary regression for the v9 repair-lineage model: the repair cut and
+    /// Binary regression for the v10 repair-lineage model: the repair cut and
     /// invalidation of a persisted permit plus its reservation happen in one
     /// transaction, after which neither confirm nor selection can revive it.
     #[test]
@@ -4310,6 +4652,7 @@ mod tests {
             head_generation: 5,
             selection_lineage: 0,
             grant_id: grant,
+            budget_grant_id: grant,
             required_right: Rights::APPEND,
             child_kind: ObjectKind::Revision,
             child_locator: child,
@@ -4432,6 +4775,7 @@ mod tests {
         let child = Locator::from_bytes([0x46; 32]);
         let nonce = RequestNonce::from_bytes([0x47; 16]);
         let grant = GrantId::from_bytes([0x48; 16]);
+        let budget_grant = GrantId::from_bytes([0x49; 16]);
         let record = quota_record();
         let permit_expiry = record.created_at.saturating_add(CHILD_PERMIT_TTL);
         let permit = ChildPermit {
@@ -4440,6 +4784,7 @@ mod tests {
             head_generation: 1,
             selection_lineage: 0,
             grant_id: grant,
+            budget_grant_id: budget_grant,
             required_right: Rights::APPEND,
             child_kind: ObjectKind::Attachment,
             child_locator: child,
@@ -4481,6 +4826,8 @@ mod tests {
             .unwrap();
         assert!(reserve_child(&txn, anchor, nonce, &permit).unwrap());
         store_child_permit(&txn, nonce, &permit).unwrap();
+        assert_eq!(pending_grant_objects(&txn, anchor, grant), 1);
+        assert_eq!(pending_grant_objects(&txn, anchor, budget_grant), 1);
 
         let after_expiry = permit_expiry.saturating_add(Duration::from_secs(1));
         let report = collect(&txn, after_expiry, 16).unwrap();
@@ -4503,6 +4850,8 @@ mod tests {
         let accounted = load(&txn, anchor).unwrap().unwrap();
         assert_eq!(accounted.pending_child_objects, 0);
         assert_eq!(accounted.pending_child_bytes, 0);
+        assert_eq!(pending_grant_objects(&txn, anchor, grant), 0);
+        assert_eq!(pending_grant_objects(&txn, anchor, budget_grant), 0);
 
         assert!(
             purge_targets(
@@ -4554,6 +4903,7 @@ mod tests {
                 &child_permit_locator_key(anchor, child),
                 ChildIndexRecord {
                     grant_id: grant,
+                    budget_grant_id: grant,
                     kind: ObjectKind::Attachment,
                     payload_len: 1,
                     permit_nonce: RequestNonce::from_bytes([0x54; 16]),
@@ -4589,9 +4939,9 @@ mod tests {
     }
 
     #[test]
-    fn populated_unmarked_stores_are_not_reinterpreted_as_v9() {
+    fn populated_unmarked_stores_are_not_reinterpreted_as_v10() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::create(directory.path().join("pre-v9.redb")).unwrap();
+        let database = Database::create(directory.path().join("pre-v10.redb")).unwrap();
         let locator = Locator::from_bytes([0x91; 32]);
 
         let txn = database.begin_write().unwrap();
@@ -4603,12 +4953,12 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v9"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v10"))
         );
     }
 
     #[test]
-    fn a_non_v9_schema_marker_is_rejected() {
+    fn a_non_v10_schema_marker_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::create(directory.path().join("wrong-schema.redb")).unwrap();
 
@@ -4618,7 +4968,7 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v9"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v10"))
         );
     }
 

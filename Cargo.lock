@@ -569,7 +569,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fubix-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "data-encoding",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "fubix-client"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "fubix-proto",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "fubix-proto"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "argon2",
  "bech32",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "fubix-server"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "bytes",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "fubix-store"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "fubix-proto",
  "redb",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "fubix-web"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "data-encoding",
  "fubix-client",

@@ -43,7 +43,7 @@ use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 use zeroize::Zeroizing;
 
-use app::{Context, Options};
+use app::{Context, Options, SecretText};
 use error::{CliError, Result};
 
 #[derive(Debug, Parser)]
@@ -202,18 +202,10 @@ enum Command {
         #[arg(long, default_value = "")]
         note: String,
     },
-    /// Offer a Grant against a Drop, in answer to an invitation.
+    /// Offer or install a Grant.
     Grant {
-        /// A fubix link carrying delegate authority.
-        link: String,
-        /// An invitation token.
-        invitation: String,
-        /// What to grant.
-        #[arg(long, value_enum, default_value_t = GrantRights::Read)]
-        rights: GrantRights,
-        /// How long the Grant stays valid.
-        #[arg(long, default_value = "30d")]
-        ttl: String,
+        #[command(subcommand)]
+        action: GrantAction,
     },
     /// Accept a Grant offer, producing a link you can use.
     Countersign {
@@ -226,6 +218,45 @@ enum Command {
         link: String,
         /// The Grant identifier, as shown by `fubix status`.
         grant: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantAction {
+    /// Offer a Grant in answer to an Invitation.
+    Offer {
+        /// A fubix link carrying delegate authority.
+        link: String,
+        /// An invitation token.
+        invitation: String,
+        /// What to grant.
+        #[arg(long, value_enum, default_value_t = GrantRights::Read)]
+        rights: GrantRights,
+        /// How long the Grant stays valid.
+        #[arg(long, default_value = "30d")]
+        ttl: String,
+        /// Further delegation levels the recipient may issue (0-8).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=8))]
+        depth: u8,
+        /// This grantor's installed countersigned Grant, for nested delegation.
+        #[arg(long)]
+        parent: Option<SecretText>,
+        /// Maximum immutable objects attributable to this Grant.
+        #[arg(long, default_value_t = 512)]
+        max_objects: u32,
+        /// Maximum immutable ciphertext bytes attributable to this Grant.
+        #[arg(long, default_value_t = 33_554_432)]
+        max_bytes: u64,
+    },
+    /// Verify and install a completed countersigned Grant.
+    Install {
+        /// A control link for the Drop named by the Grant.
+        link: String,
+        /// The completed countersigned Grant token.
+        grant: SecretText,
+        /// The installed immediate-parent Grant, when installing a nested Grant.
+        #[arg(long)]
+        parent: Option<SecretText>,
     },
 }
 
@@ -331,7 +362,7 @@ impl From<GrantRights> for Rights {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    match run(cli).await {
+    match Box::pin(run(cli)).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(CliError::Client(error)) => {
             eprintln!("{}", app::explain(&error));
@@ -372,7 +403,17 @@ async fn run(cli: Cli) -> Result<()> {
             ttl,
             name,
             attribution,
-        } => new(&context, &files, title, &ttl, &name, attribution.into()).await,
+        } => {
+            Box::pin(new(
+                &context,
+                &files,
+                title,
+                &ttl,
+                &name,
+                attribution.into(),
+            ))
+            .await
+        }
         Command::Open { link, file } => open(&context, &link, file.as_deref()).await,
         Command::Edit { link, files, name } => edit(&context, &link, &files, &name).await,
         Command::History { link } => history(&context, &link).await,
@@ -394,12 +435,36 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sigil { link } => sigil(&context, &link),
         Command::Shelf { action } => shelf(&context, action).await,
         Command::Invite { rights, ttl, note } => invite(&context, rights.into(), &ttl, &note),
-        Command::Grant {
-            link,
-            invitation,
-            rights,
-            ttl,
-        } => grant(&context, &link, &invitation, rights.into(), &ttl).await,
+        Command::Grant { action } => match action {
+            GrantAction::Offer {
+                link,
+                invitation,
+                rights,
+                ttl,
+                depth,
+                parent,
+                max_objects,
+                max_bytes,
+            } => {
+                grant_offer(
+                    &context,
+                    &link,
+                    &invitation,
+                    rights.into(),
+                    &ttl,
+                    depth,
+                    parent.as_deref(),
+                    max_objects,
+                    max_bytes,
+                )
+                .await
+            }
+            GrantAction::Install {
+                link,
+                grant,
+                parent,
+            } => Box::pin(grant_install(&context, &link, &grant, parent.as_deref())).await,
+        },
         Command::Countersign { offer } => countersign(&context, &offer),
         Command::Revoke { link, grant } => revoke(&context, &link, &grant).await,
     }
@@ -509,8 +574,9 @@ fn key_combine(shares: &[String], style: render::Style) -> Result<()> {
     println!(
         "{}",
         style.dim(
-            "If this is not the key you expected, you did not have enough shares: Shamir \
-             reconstruction from too few produces an unrelated value rather than an error."
+            "Reconstruction succeeded only after the inputs met their authenticated threshold, \
+             belonged to one split set, had distinct indices, and matched the Recovery Key \
+             commitment. Invalid or insufficient sets fail closed."
         )
     );
     Ok(())
@@ -544,40 +610,46 @@ async fn new(
     // lock, so a second handle in the same process fails — and a failure that is
     // merely logged would silently drop the Shelf entry, which is precisely the
     // orphan the journal exists to prevent.
-    let mut local = match context.profile() {
-        ShelfProfile::Ephemeral => None,
-        _ => Some(context.local()?),
-    };
+    let journal = context.mutation_journal()?;
+    let local = context.local()?;
 
     // §6.2.29: record the intent before the first write, so an interruption
     // leaves something the user can still reach rather than an invisible orphan.
-    let mut entry = match &local {
-        Some(store) => Some(store.begin("create drop", context.now())?),
-        None => None,
-    };
+    let mut entry = local.begin("create drop", context.now())?;
+    entry.capability = Some(
+        fubix_proto::capability::Capability::owner(
+            options.version,
+            secrets.scope,
+            secrets.root.clone(),
+            secrets.authority.clone(),
+        )
+        .to_fragment(),
+    );
+    local.advance(&mut entry, fubix_client::Phase::Intended)?;
+    // The journal callback re-opens this file at the exact pre-CAS boundary.
+    std::mem::drop(local);
 
-    let drop = Drop::create(&context.session, secrets, persona, &document, options).await?;
+    let drop = Drop::create_journaled(
+        &context.session,
+        secrets,
+        persona,
+        &document,
+        options,
+        journal,
+    )
+    .await?;
     let capability = drop.capability().clone();
 
-    if let (Some(store), Some(entry)) = (&local, &mut entry) {
-        entry.capability = Some(capability.to_fragment());
-        store.advance(entry, fubix_client::Phase::HeadWritten)?;
-    }
-
-    if let Some(store) = &mut local {
-        let mut shelf = context.load_shelf(store)?;
-        shelf.record(
-            &capability,
-            drop.head(),
-            drop.head_manifest()?,
-            context.now(),
-        )?;
-        shelf.annotate(scope, document.title.clone(), Vec::new());
-        context.save_shelf(store, &mut shelf).await?;
-        if let Some(entry) = &entry {
-            store.complete(entry)?;
-        }
-    }
+    let mut local = context.local()?;
+    entry.capability = Some(capability.to_fragment());
+    local.advance(&mut entry, fubix_client::Phase::HeadWritten)?;
+    let mut shelf = context.load_shelf(&mut local)?;
+    shelf.observe_authenticated(&drop, context.now())?;
+    shelf.annotate(scope, document.title.clone(), Vec::new());
+    context.save_shelf(&local, &mut shelf).await?;
+    local.complete(&entry)?;
+    std::mem::drop(local);
+    context.finish_mutations().await?;
 
     print!(
         "{}",
@@ -635,7 +707,7 @@ async fn open(context: &Context, link: &str, file: Option<&str>) -> Result<()> {
 }
 
 async fn edit(context: &Context, link: &str, files: &[PathBuf], stdin_name: &str) -> Result<()> {
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     let existing = drop.document().ok();
     let document = read_document(
         files,
@@ -644,6 +716,7 @@ async fn edit(context: &Context, link: &str, files: &[PathBuf], stdin_name: &str
     )
     .await?;
     let hash = drop.edit(&document).await?;
+    context.finish_mutations().await?;
     println!(
         "{}  {}",
         context
@@ -672,10 +745,11 @@ async fn visibility(
     hide: bool,
     audience: Audience,
 ) -> Result<()> {
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     let target = resolve_revision(&drop, revision)?;
     if hide {
         drop.hide(target, audience).await?;
+        context.finish_mutations().await?;
         println!(
             "{}",
             context.style.warn(
@@ -686,18 +760,20 @@ async fn visibility(
         );
     } else {
         drop.restore(target).await?;
+        context.finish_mutations().await?;
         println!("Restored.");
     }
     Ok(())
 }
 
 async fn merge(context: &Context, link: &str) -> Result<()> {
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     if !drop.is_forked() {
         println!("Nothing to merge: this Drop has one current version.");
         return Ok(());
     }
     let hash = drop.merge().await?;
+    context.finish_mutations().await?;
     println!(
         "{}  {}",
         context
@@ -709,8 +785,9 @@ async fn merge(context: &Context, link: &str) -> Result<()> {
 }
 
 async fn rotate(context: &Context, link: &str) -> Result<()> {
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     let epoch = drop.rotate().await?;
+    context.finish_mutations().await?;
     println!("Rotated to content epoch {epoch}.");
     println!(
         "{}",
@@ -723,9 +800,10 @@ async fn rotate(context: &Context, link: &str) -> Result<()> {
 }
 
 async fn expiry(context: &Context, link: &str, ttl: &str) -> Result<()> {
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     let requested = context.now().saturating_add(parse_ttl(ttl)?);
     let granted = drop.set_expiry(requested).await?;
+    context.finish_mutations().await?;
     println!(
         "Expires in {}.",
         render::humanize(granted.saturating_since(context.now()))
@@ -748,9 +826,16 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
              pass --yes",
         ));
     }
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     drop.purge_history().await?;
-    println!("Revision ciphertext removed from the service.");
+    context.finish_mutations().await?;
+    println!("Revision history cryptographically shredded on this service.");
+    println!(
+        "{}",
+        context.style.warn(
+            "Normal opens can no longer reconstruct this Drop. A controller link can still remove the remaining Head with `fubix remove`."
+        )
+    );
     println!("{}", context.style.dim(residual_removal_statement()));
     Ok(())
 }
@@ -762,15 +847,40 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
              pass --yes",
         ));
     }
-    let mut drop = open_drop(context, link).await?;
-    let scope = drop.capability().scope;
-    drop.delete().await?;
-
-    if context.profile() != ShelfProfile::Ephemeral {
-        let mut local = context.local()?;
-        let mut shelf = context.load_shelf(&mut local)?;
-        shelf.forget(scope);
-        context.save_shelf(&local, &mut shelf).await?;
+    context.mutation_journal()?;
+    let capability = app::capability(link)?;
+    let scope = capability.scope;
+    let persona = context.persona(scope)?;
+    let mut local = context.local()?;
+    let mut shelf = context.load_shelf(&mut local)?;
+    let pending: Vec<_> = local
+        .pending_mutations()?
+        .into_iter()
+        .filter(|mutation| mutation.scope == scope)
+        .collect();
+    let mut checkpoints: Vec<_> = shelf
+        .get(scope)
+        .and_then(|entry| entry.checkpoint.clone())
+        .into_iter()
+        .collect();
+    checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+    let mut deletion =
+        Drop::open_for_deletion(&context.session, capability, persona, checkpoints).await?;
+    for mutation in &pending {
+        local.anchor_mutation(
+            mutation,
+            context.profile(),
+            Some(context.recovery_key()?.roots()),
+        )?;
+    }
+    deletion.delete().await?;
+    if !pending.is_empty() {
+        shelf = context.load_shelf(&mut local)?;
+    }
+    shelf.forget(scope);
+    context.save_shelf(&local, &mut shelf).await?;
+    for mutation in pending {
+        local.complete_mutation(mutation.request_nonce)?;
     }
 
     println!("Removed from the service.");
@@ -878,13 +988,14 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
                 ))
             );
             let report = Shelf::recover(&context.session, recovery, context.now()).await?;
-            let mut recovered = report.into_complete()?;
-            let local = context.local()?;
-            context.save_shelf(&local, &mut recovered).await?;
-            print!(
-                "{}",
-                render::shelf(&recovered, context.now(), context.style)
-            );
+            let recovered = report.into_complete()?;
+            let mut local = context.local()?;
+            let mut shelf = context.load_shelf(&mut local)?;
+            shelf
+                .merge_recovered(&context.session, &recovered, recovery, context.now())
+                .await?;
+            context.save_shelf(&local, &mut shelf).await?;
+            print!("{}", render::shelf(&shelf, context.now(), context.style));
             Ok(())
         }
         ShelfAction::Prune => {
@@ -978,26 +1089,63 @@ fn invite(context: &Context, rights: Rights, ttl: &str, note: &str) -> Result<()
     Ok(())
 }
 
-async fn grant(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the CLI exposes each signed Grant policy limit as an explicit option"
+)]
+async fn grant_offer(
     context: &Context,
     link: &str,
     invitation: &str,
     rights: Rights,
     ttl: &str,
+    depth: u8,
+    parent: Option<&str>,
+    max_objects: u32,
+    max_bytes: u64,
 ) -> Result<()> {
     let invitation: fubix_proto::objects::Invitation =
         envelope::decode(envelope::INVITATION, invitation)?;
     let drop = open_drop(context, link).await?;
 
+    let quota = fubix_proto::objects::GrantQuota {
+        child_objects: max_objects,
+        child_bytes: max_bytes,
+        history_objects: fubix_proto::objects::GrantQuota::FAIR
+            .history_objects
+            .min(max_objects),
+        attachment_bytes: fubix_proto::objects::GrantQuota::FAIR
+            .attachment_bytes
+            .min(max_bytes),
+        grant_objects: fubix_proto::objects::GrantQuota::FAIR
+            .grant_objects
+            .min(max_objects),
+        authorization_objects: fubix_proto::objects::GrantQuota::FAIR
+            .authorization_objects
+            .min(max_objects),
+    };
+    if !quota.is_valid() {
+        return Err(CliError::Usage(
+            "Grant quotas must be non-zero, within Drop limits, and leave valid class budgets"
+                .into(),
+        ));
+    }
     let terms = OfferTerms {
         rights,
         valid_from: Timestamp::EPOCH,
         valid_until: context.now().saturating_add(parse_ttl(ttl)?),
-        max_delegation_depth: 0,
+        max_delegation_depth: depth,
+        quota,
         epochs: vec![drop.head().key_epoch],
     };
     let grant_id = GrantId::random()?;
-    let (offer, signature) = drop.offer_grant(&invitation, &terms, grant_id)?;
+    let parent: Option<fubix_proto::objects::Grant> = parent
+        .map(|token| envelope::decode(envelope::GRANT, token))
+        .transpose()?;
+    let (offer, signature) = match parent.as_ref() {
+        Some(parent) => drop.offer_subgrant(parent, &invitation, &terms, grant_id)?,
+        None => drop.offer_grant(&invitation, &terms, grant_id)?,
+    };
     let signed = envelope::SignedOffer { offer, signature };
 
     println!("{}", context.style.strong("Grant offer"));
@@ -1013,8 +1161,32 @@ async fn grant(
         "{}",
         context.style.dim(
             "It is not in force until they countersign it and you install the result with \
-             `fubix countersign`'s output."
+             `fubix grant install <control-link> <countersigned-token>`."
         )
+    );
+    Ok(())
+}
+
+async fn grant_install(
+    context: &Context,
+    link: &str,
+    token: &str,
+    parent: Option<&str>,
+) -> Result<()> {
+    let grant: fubix_proto::objects::Grant = envelope::decode(envelope::GRANT, token)?;
+    let parent: Option<fubix_proto::objects::Grant> = parent
+        .map(|token| envelope::decode(envelope::GRANT, token))
+        .transpose()?;
+    let mut drop = open_mutating_drop(context, link).await?;
+    match parent.as_ref() {
+        Some(parent) => drop.install_subgrant(&grant, parent).await?,
+        None => drop.install_grant(&grant).await?,
+    }
+    context.finish_mutations().await?;
+    println!(
+        "Installed Grant {} with {}.",
+        grant.offer.grant_id.short(),
+        grant.offer.rights
     );
     Ok(())
 }
@@ -1066,8 +1238,9 @@ fn countersign(context: &Context, offer: &str) -> Result<()> {
 async fn revoke(context: &Context, link: &str, grant: &str) -> Result<()> {
     let grant_id = GrantId::from_base32(grant)
         .ok_or_else(|| CliError::Usage("that is not a grant identifier".into()))?;
-    let mut drop = open_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, link).await?;
     drop.revoke_grant(grant_id).await?;
+    context.finish_mutations().await?;
     println!("Revoked.");
     println!(
         "{}",
@@ -1084,6 +1257,14 @@ async fn revoke(context: &Context, link: &str, grant: &str) -> Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Refuses before any network request when the command may mutate service
+/// state. This keeps an ephemeral invocation from committing a CAS and only
+/// afterwards discovering that it cannot durably anchor the successor.
+async fn open_mutating_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
+    context.mutation_journal()?;
+    open_drop(context, link).await
+}
+
 async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
     let capability = app::capability(link)?;
     let persona = context.persona(capability.scope)?;
@@ -1095,12 +1276,32 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
 
     let mut local = context.local()?;
     let mut shelf = context.load_shelf(&mut local)?;
-    let checkpoint = shelf
+    let mut checkpoints: Vec<_> = shelf
         .get(capability.scope)
-        .and_then(|entry| entry.checkpoint.clone());
-    let drop = Drop::open_checked(&context.session, capability, persona, checkpoint)
+        .and_then(|entry| entry.checkpoint.clone())
+        .into_iter()
+        .collect();
+    let pending: Vec<_> = local
+        .pending_mutations()?
+        .into_iter()
+        .filter(|mutation| mutation.scope == capability.scope)
+        .collect();
+    checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
+    let mut drop = Drop::open_checked_many(&context.session, capability, persona, checkpoints)
         .await
         .map_err(CliError::from)?;
+    // A prepared mutation survived a crash. The open above proved that the
+    // served Head is its exact successor or descendant before we promote it.
+    for mutation in &pending {
+        local.anchor_mutation(
+            mutation,
+            context.profile(),
+            Some(context.recovery_key()?.roots()),
+        )?;
+    }
+    if !pending.is_empty() {
+        shelf = context.load_shelf(&mut local)?;
+    }
     // The old checkpoint was enforced before `open_checked` traversed history;
     // record and persist the new one before exposing the Drop to the command.
     shelf.record(
@@ -1110,6 +1311,13 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
         context.now(),
     )?;
     local.save_shelf(&shelf)?;
+    std::mem::drop(local);
+    if !pending.is_empty() {
+        // Crash reconciliation is not complete until the exact proved
+        // successor is recoverably published and its intent is cleared.
+        context.finish_mutations().await?;
+    }
+    drop.set_mutation_journal(context.mutation_journal()?);
     Ok(drop)
 }
 

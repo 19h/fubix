@@ -1,0 +1,135 @@
+# Fubix protocol-v9 independent verification output
+UTC 2026-08-31T15:52:22Z
+
+## Archive
+a4f44846adb881616651745c841137722887dca81e8a61a6249e6649eb4c8dce  /mnt/data/s2.zip
+size=6034747 bytes
+    testing: rust-toolchain.toml      OK
+    testing: .gitignore               OK
+No errors detected in compressed data of /mnt/data/s2.zip.
+
+## Repository provenance
+git status --short:
+(clean)
+b05ebcbfeb23fbc6e5eb68df9e9e23f2daa1ae2b
+subject=feat: implement protocol v9
+parents=1dc27969931fdae8900ace9867c4d790730604a1
+author_date=2026-08-31T16:54:13+02:00
+commit_date=2026-08-31T16:54:13+02:00
+
+## Tool availability
+rustc              unavailable
+cargo              unavailable
+rustup             unavailable
+cargo-audit        unavailable
+cargo-deny         unavailable
+clippy-driver      unavailable
+miri               unavailable
+node               /opt/nvm/versions/node/v22.16.0/bin/node
+python3            /opt/pyvenv/bin/python3
+java               /usr/bin/java
+shellcheck         unavailable
+wasm-tools         unavailable
+tlc                unavailable
+proverif           unavailable
+tamarin-prover     unavailable
+v22.16.0
+Python 3.13.5
+openjdk version "21.0.11" 2026-04-21
+
+## Static source inventory
+Rust files: 75
+Rust LOC: 48625
+Static Rust test attributes: 486
+proptest! invocations: 0
+
+## Syntax checks
+Python syntax OK: 29 files
+JavaScript syntax OK: 4 files
+Shell syntax OK: 7 files
+
+## WASM artifact
+c45b372caacfce7cbc40d8cd47b21bf7ddc441a80d235aff2590fee850d2ed0d  web/fubix_web.wasm
+e956bbf52a6d017b47bef1493d0ac03b3c35717d
+web/fubix_web.wasm
+size= 1243715 magic= 0061736d version= 1
+
+## Supplied finite model
+protocol-v9 policy, checkpoint, and proof-quota model
+policy-laundering transition rejected: True
+historical root replacement rejected: True
+multi-step Delegate/Revoke policy replay accepted: True
+expired delegated ancestor rejected: True
+revoked delegated ancestor rejected: True
+temporary invalid root then restoration rejected: True
+all exact local/device/witness checkpoints accepted on their branch: True
+higher-generation alternate fork rejected: True
+dual-branch witness cannot override ancestry: True
+malicious branch selection preserves clean-client correspondence: True
+store/client proof quota agreement through 4097: True
+model output exactly matches committed expected output
+
+## Release verifier regressions
+........
+----------------------------------------------------------------------
+Ran 8 tests in 24.231s
+
+OK
+
+## Source-export regressions
+....
+----------------------------------------------------------------------
+Ran 4 tests in 1.197s
+
+OK
+
+## Independent adversarial models
+### fubix-v9-catalog-clock-purge-model.py
+catalog placement model
+recovery epochs searched: 27
+future-skewed slot visible in current scan: False
+slot expires before its epoch first enters the scan: True
+past-skewed slot visible in current scan: False
+authenticated canonical creation source available: absolute_max_expiry - MAX_LIFETIME
+purge-history liveness model
+Head remains after purge: True
+required history remains after purge: False
+clean client can reopen Drop: False
+normal CLI remove path can subsequently start: False
+### fubix-v9-catalog-merge-model.py
+opening Read Link downgrades stored Control: True
+higher-generation recovered Read replaces local Control: True
+same-generation manifest conflict is reported: False
+same-generation conflict silently keeps: local control
+duplicate-slot recovery can select weaker stale descriptor: True
+authority-lattice merge retains Control: True
+### fubix-v9-checkpoint-recovery-model.py
+post-mutation Head: A11
+persisted Shelf checkpoint: A10
+rollback to pre-mutation Head accepted: True
+successful mutation omitted from accepted ancestry: True
+checkpoint after replayed recovery: A5
+older Head accepted after recovery overwrite: True
+previously trusted A10 retained: False
+corrected rollback accepted: False
+corrected recovery may replace A11 with A5: False
+### fubix-v9-clean-recovery-freshness-model.py
+actual latest state: A10
+malicious service replays catalog and Head: A5
+all returned ciphertext/signatures remain authentic: True
+clean-device recovery accepts replay: True
+omitted later states detectable without another anchor: False
+required external monotonic evidence: witness/latest-root, replica quorum, or offline checkpoint
+### fubix-v9-quota-grant-model.py
+non-controller Drop object budget: 4032
+one Grant may consume: 4032
+other non-controller capacity afterward: 0
+controller emergency reserve: 64
+non-root Grant slots: 255
+slots after creating and revoking all Grants: 0
+new Grant can be added after revocation churn: False
+expiry toggles sufficient to consume delegated object budget: 4032
+average toggles/day over 180 days: 22.4
+average interval hours: 1.071
+
+## Final repository status after cleanup

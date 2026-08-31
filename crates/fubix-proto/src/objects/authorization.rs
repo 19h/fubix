@@ -822,6 +822,7 @@ pub fn authorities_well_formed(
         };
         if !parent.rights.contains(Rights::DELEGATE)
             || !parent.rights.attenuates_to(authority.rights)
+            || !parent.quota.attenuates_to(authority.quota)
             || authority.valid_from < parent.valid_from
             || authority.valid_until > parent.valid_until
             || !depth_ok
@@ -840,12 +841,14 @@ fn delegated_authorities(
     at: Timestamp,
     predecessor: &HeadManifest,
 ) -> bool {
-    if new.len() != old.len().saturating_add(1)
-        || !old.iter().all(|authority| new.contains(authority))
+    let retained: Vec<_> = old.iter().filter(|authority| !authority.revoked).collect();
+    if new.len() != retained.len().saturating_add(1)
+        || !retained.iter().all(|authority| new.contains(authority))
+        || new.iter().any(|authority| authority.revoked)
     {
         return false;
     }
-    let Some(child) = new.iter().find(|candidate| !old.contains(candidate)) else {
+    let Some(child) = new.iter().find(|candidate| !retained.contains(candidate)) else {
         return false;
     };
     let Some(envelope) = child.envelope else {
@@ -909,29 +912,25 @@ fn revoked_authorities(
     revoker: &ServerAuthority,
     target_id: GrantId,
 ) -> bool {
-    if old.len() != new.len() {
+    let Some(target) = old
+        .iter()
+        .find(|authority| authority.grant_id == target_id && !authority.revoked)
+    else {
+        return false;
+    };
+    if target.grant_id == revoker.grant_id || !is_descendant_of(old, target, revoker) {
         return false;
     }
-    let mut changed = None;
-    for before in old {
-        let Some(after) = new
-            .iter()
-            .find(|candidate| candidate.grant_id == before.grant_id)
-        else {
-            return false;
-        };
-        let mut expected = *before;
-        if before.grant_id == target_id && !before.revoked {
-            expected.revoked = true;
-            changed = Some(before);
-        }
-        if *after != expected {
-            return false;
-        }
-    }
-    changed.is_some_and(|target| {
-        target.grant_id != revoker.grant_id && is_descendant_of(old, target, revoker)
-    })
+    let expected: Vec<_> = old
+        .iter()
+        .filter(|authority| {
+            !authority.revoked
+                && authority.grant_id != target_id
+                && !is_descendant_of(old, authority, target)
+        })
+        .copied()
+        .collect();
+    new == expected
 }
 
 fn monotonic_epochs_valid(intent: &AuthorizationIntent) -> bool {
@@ -1075,6 +1074,7 @@ mod tests {
             rights,
             valid_from: Timestamp::EPOCH,
             valid_until: Timestamp::from_secs(valid_until),
+            quota: crate::objects::GrantQuota::CONTROLLER,
             revoked,
         }
     }
@@ -1230,7 +1230,7 @@ mod tests {
         )
     }
 
-    /// Binary regression for the pre-v9 transition-authority-laundering shape.
+    /// Binary regression for the pre-v10 transition-authority-laundering shape.
     #[test]
     fn an_editor_signature_cannot_launder_a_controller_only_repair() {
         let root = key(1);

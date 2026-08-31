@@ -3,7 +3,7 @@
 //! # Construction
 //!
 //! ```text
-//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v9" || aad, 64)
+//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v10" || aad, 64)
 //! k_enc, k_com   = okm[0..32], okm[32..64]
 //! nonce          = random(24)
 //! sealed         = version(3) || k_com || nonce

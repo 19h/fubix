@@ -5,7 +5,7 @@
 //! attester, and therefore no issuance metadata at all: a client that wants to
 //! create an object burns CPU time instead. It taxes honest phones more than it
 //! taxes a botnet and is only an anti-abuse speed bump. It is the only anonymous
-//! admission mechanism implemented by protocol v9.
+//! admission mechanism implemented by protocol v10.
 //!
 //! The client searches for a nonce whose domain-separated BLAKE3 digest has the
 //! requested zero-bit prefix. Verification is deliberately one fixed hash. A

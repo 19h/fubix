@@ -222,13 +222,49 @@ impl Session {
         grant: GrantId,
         requested_expiry: Timestamp,
     ) -> Result<Accepted> {
+        self.compare_and_swap_with_nonce(
+            operation,
+            locator,
+            expected_generation,
+            expected_manifest,
+            payload,
+            authorities,
+            signer,
+            grant,
+            requested_expiry,
+            RequestNonce::random()?,
+        )
+        .await
+    }
+
+    /// Replaces a mutable object using a caller-retained request nonce.
+    ///
+    /// Durable mutation journals use this form so the exact request identity is
+    /// recorded before the service can linearize it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a signed mutation binds its full context and durable request identity"
+    )]
+    pub async fn compare_and_swap_with_nonce(
+        &self,
+        operation: Operation,
+        locator: Locator,
+        expected_generation: u64,
+        expected_manifest: Option<Digest>,
+        payload: SealedObject,
+        authorities: Option<Vec<ServerAuthority>>,
+        signer: &SigningKey,
+        grant: GrantId,
+        requested_expiry: Timestamp,
+        request_nonce: RequestNonce,
+    ) -> Result<Accepted> {
         let body = fubix_proto::codec::Encode::to_canonical(&payload);
         let context = RequestContext {
             protocol_version: PROTOCOL_VERSION,
             operation,
             locator,
             expected_generation,
-            request_nonce: RequestNonce::random()?,
+            request_nonce,
             body_hash: body_hash(&body),
             authority_set_hash: authority_set_hash(authorities.as_deref()),
             requested_expiry,
