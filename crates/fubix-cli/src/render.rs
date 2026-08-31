@@ -142,12 +142,17 @@ pub(crate) fn history(views: &[RevisionView], now: Timestamp, style: Style) -> S
         } else {
             format!("  [{}]", flags.join(", "))
         };
+        let identity = if view.attribution == fubix_proto::objects::AttributionMode::Audit {
+            view.sigil.label()
+        } else {
+            view.attribution.to_string()
+        };
 
         let _ = writeln!(
             out,
             "{marker} {}  {}  {}{}",
             style.dim(&hash),
-            style.accent(&view.sigil.label()),
+            style.accent(&identity),
             style.dim(&format!("{age} ago (claimed)")),
             style.warn(&suffix)
         );

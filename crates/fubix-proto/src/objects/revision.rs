@@ -40,7 +40,7 @@ use subtle::ConstantTimeEq as _;
 
 use crate::codec::{self, Decode, Encode, Reader, Writer};
 use crate::crypto::{Digest, SymmetricKey, VerifyingKey, hash, kdf};
-use crate::ids::{DropScope, GrantId, RevisionId};
+use crate::ids::{DropScope, GrantId, Locator, RevisionId};
 use crate::labels;
 use crate::suite::Version;
 use crate::time::Timestamp;
@@ -120,6 +120,8 @@ pub struct RevisionBody {
     pub parents: Vec<Digest>,
     /// The content epoch whose key seals this revision.
     pub key_epoch: u32,
+    /// Selection lineage reconstructed from the authoritative public envelope.
+    pub selection_lineage: u64,
     /// The Grant under whose authority this revision was written.
     pub grant_id: GrantId,
     /// Opaque Drop scope, preventing cross-Drop replay of an attributed body.
@@ -202,7 +204,7 @@ impl RevisionBody {
 
 impl Encode for RevisionBody {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(14);
+        let mut map = writer.map(15);
         self.version.encode(map.key(1));
         self.revision_id.encode(map.key(2));
         {
@@ -234,6 +236,7 @@ impl Encode for RevisionBody {
             }
             list.finish();
         }
+        map.key(15).uint(self.selection_lineage);
         map.finish();
     }
 }
@@ -266,6 +269,7 @@ impl Decode for RevisionBody {
             .key(14)?
             .array(MAX_ATTACHMENTS)?
             .collect(AttachmentRef::decode)?;
+        let selection_lineage = map.key(15)?.uint()?;
         map.end()?;
 
         let body = Self {
@@ -273,6 +277,7 @@ impl Decode for RevisionBody {
             revision_id,
             parents,
             key_epoch,
+            selection_lineage,
             grant_id,
             scope,
             grant_commitment,
@@ -330,12 +335,14 @@ impl AttributionMode {
     pub const fn evidentiary_meaning(self) -> &'static str {
         match self {
             Self::Audit => {
-                "this Persona authored this text; the signature is transferable and permanent"
+                "content carries transferable Persona authorship; the storage service also sees the per-Drop Grant/API publisher"
             }
             Self::GroupAmbiguous => {
-                "some holder of the read key produced this; any reader could have forged it"
+                "content proves only that some read-key holder produced it, and the content tag can be forged by any such holder; the storage service still sees the per-Drop Grant/API publisher"
             }
-            Self::Unattributed => "nothing about authorship",
+            Self::Unattributed => {
+                "content makes no authorship claim; the storage service still sees the per-Drop Grant/API publisher"
+            }
         }
     }
 
@@ -348,9 +355,9 @@ impl AttributionMode {
 impl fmt::Display for AttributionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Audit => "audit",
-            Self::GroupAmbiguous => "group-ambiguous",
-            Self::Unattributed => "unattributed",
+            Self::Audit => "audit-content",
+            Self::GroupAmbiguous => "group-content-ambiguous",
+            Self::Unattributed => "content-unattributed",
         })
     }
 }
@@ -459,12 +466,29 @@ impl Revision {
         }
     }
 
-    /// The revision hash, which is what parents are referenced by.
-    ///
-    /// It covers the attestation as well as the body, so an attestation cannot be
-    /// stripped or swapped without breaking every child.
+    /// The public semantic digest by which parents and Head transitions refer
+    /// to this revision. The transition separately commits to the complete
+    /// sealed object, including content and attestation.
     pub fn hash(&self) -> Digest {
-        hash::tagged(labels::REVISION_HASH, &[&self.to_canonical()])
+        let Ok(semantic) = super::ChildSemantic::revision(
+            self.body.revision_id,
+            &self.body.parents,
+            self.body.key_epoch,
+            self.body.selection_lineage,
+        ) else {
+            return Digest::default();
+        };
+        super::ChildContext {
+            anchor: Locator::from_bytes([0; 32]),
+            scope: self.body.scope,
+            head_manifest: self.body.parent_manifest,
+            head_generation: self.body.parent_generation,
+            grant_id: self.body.grant_id,
+            grant_commitment: self.body.grant_commitment,
+            semantic: Some(semantic),
+        }
+        .semantic_digest(self.body.version, super::ObjectKind::Revision)
+        .unwrap_or_default()
     }
 
     /// Verifies the attestation against the declared mode.
@@ -524,8 +548,10 @@ impl Revision {
             .iter()
             .find(|grant| grant.grant_id == self.body.grant_id)
             .ok_or(RevisionError::UnknownGrant)?;
+        let persona_matches =
+            expected != AttributionMode::Audit || grant.delegate_persona == Some(self.body.persona);
         if grant.attribution_commitment() != self.body.grant_commitment
-            || grant.delegate_persona != Some(self.body.persona)
+            || !persona_matches
             || !grant.rights.contains(crate::rights::Rights::APPEND)
         {
             return Err(RevisionError::GrantAttributionMismatch);
@@ -535,9 +561,9 @@ impl Revision {
 }
 
 fn group_tag(body: &RevisionBody, epoch_key: &SymmetricKey) -> [u8; 32] {
-    let key = kdf::derive::<32>(epoch_key, &[labels::GROUP_ATTESTATION_KEY]);
+    let key = kdf::derive::<32>(epoch_key, &[labels::REVISION_GROUP_ATTESTATION_KEY]);
     hash::tagged(
-        labels::GROUP_ATTESTATION,
+        labels::REVISION_GROUP_ATTESTATION_HASH,
         &[key.expose_slice(), &body.to_canonical()],
     )
     .to_bytes()
@@ -559,6 +585,122 @@ impl Decode for Revision {
         let attestation = Attestation::decode(map.key(2)?)?;
         map.end()?;
         Ok(Self { body, attestation })
+    }
+}
+
+/// Public semantic fields reconstructed from the authenticated object header.
+pub(crate) struct RevisionSemanticFields {
+    pub(crate) version: Version,
+    pub(crate) revision_id: RevisionId,
+    pub(crate) parents: Vec<Digest>,
+    pub(crate) key_epoch: u32,
+    pub(crate) selection_lineage: u64,
+    pub(crate) grant_id: GrantId,
+    pub(crate) scope: DropScope,
+    pub(crate) grant_commitment: Digest,
+    pub(crate) parent_manifest: Digest,
+    pub(crate) parent_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevisionPrivate {
+    persona: VerifyingKey,
+    alias_version: u16,
+    client_time: Timestamp,
+    payload_kind: PayloadKind,
+    payload: Vec<u8>,
+    attachments: Vec<AttachmentRef>,
+    attestation: Attestation,
+}
+
+impl Encode for RevisionPrivate {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(7);
+        self.persona.encode(map.key(1));
+        map.key(2).uint(u64::from(self.alias_version));
+        self.client_time.encode(map.key(3));
+        map.key(4).uint(self.payload_kind.code());
+        map.key(5).bytes(&self.payload);
+        let mut attachments = map.key(6).array(self.attachments.len());
+        for attachment in &self.attachments {
+            attachment.encode(attachments.item());
+        }
+        attachments.finish();
+        self.attestation.encode(map.key(7));
+        map.finish();
+    }
+}
+
+impl Decode for RevisionPrivate {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let persona = VerifyingKey::decode(map.key(1)?)?;
+        let alias_version = map.key(2)?.u16()?;
+        let client_time = Timestamp::decode(map.key(3)?)?;
+        let payload_kind = PayloadKind::from_code(map.key(4)?.uint()?)
+            .ok_or(codec::CodecError::Invalid("unknown revision payload kind"))?;
+        let payload = map.key(5)?.bytes_max(MAX_PAYLOAD_LEN)?.to_vec();
+        let attachments = map
+            .key(6)?
+            .array(MAX_ATTACHMENTS)?
+            .collect(AttachmentRef::decode)?;
+        let attestation = Attestation::decode(map.key(7)?)?;
+        map.end()?;
+        Ok(Self {
+            persona,
+            alias_version,
+            client_time,
+            payload_kind,
+            payload,
+            attachments,
+            attestation,
+        })
+    }
+}
+
+impl Revision {
+    pub(crate) fn private_canonical(&self) -> Vec<u8> {
+        RevisionPrivate {
+            persona: self.body.persona,
+            alias_version: self.body.alias_version,
+            client_time: self.body.client_time,
+            payload_kind: self.body.payload_kind,
+            payload: self.body.payload.clone(),
+            attachments: self.body.attachments.clone(),
+            attestation: self.attestation,
+        }
+        .to_canonical()
+    }
+
+    pub(crate) fn from_private_canonical(
+        bytes: &[u8],
+        semantic: RevisionSemanticFields,
+    ) -> codec::Result<Self> {
+        let private = RevisionPrivate::from_canonical(bytes)?;
+        let body = RevisionBody {
+            version: semantic.version,
+            revision_id: semantic.revision_id,
+            parents: semantic.parents,
+            key_epoch: semantic.key_epoch,
+            selection_lineage: semantic.selection_lineage,
+            grant_id: semantic.grant_id,
+            scope: semantic.scope,
+            grant_commitment: semantic.grant_commitment,
+            parent_manifest: semantic.parent_manifest,
+            parent_generation: semantic.parent_generation,
+            persona: private.persona,
+            alias_version: private.alias_version,
+            client_time: private.client_time,
+            payload_kind: private.payload_kind,
+            payload: private.payload,
+            attachments: private.attachments,
+        };
+        body.validate()
+            .map_err(|_| codec::CodecError::Invalid("revision body is not canonical"))?;
+        Ok(Self {
+            body,
+            attestation: private.attestation,
+        })
     }
 }
 
@@ -626,6 +768,7 @@ mod tests {
             revision_id: RevisionId::from_bytes([1; 16]),
             parents,
             key_epoch: 0,
+            selection_lineage: 0,
             grant_id: crate::ids::ROOT_GRANT_ID,
             scope: DropScope::from_bytes([4; 16]),
             grant_commitment: Digest::from_bytes([5; 32]),
@@ -783,11 +926,53 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_covers_the_attestation() {
+    fn the_semantic_hash_is_independent_of_the_private_attestation() {
         let key = persona(1);
         let revision = Revision::sign(body(&key, vec![]), &key);
         let stripped = Revision::unattributed(revision.body.clone());
-        assert_ne!(revision.hash(), stripped.hash());
+        assert_eq!(revision.hash(), stripped.hash());
+        assert_ne!(revision.to_canonical(), stripped.to_canonical());
+    }
+
+    #[test]
+    fn sealing_refuses_private_topology_that_disagrees_with_the_public_envelope() {
+        let key = persona(1);
+        let epoch_key = SymmetricKey::new([7; 32]);
+        let revision = Revision::sign(body(&key, Vec::new()), &key);
+        let semantic = crate::objects::ChildSemantic::revision(
+            revision.body.revision_id,
+            &[Digest::from_bytes([9; 32])],
+            revision.body.key_epoch,
+            revision.body.selection_lineage,
+        )
+        .unwrap();
+        let header = crate::objects::ObjectHeader::new(
+            revision.body.version,
+            crate::objects::ObjectKind::Revision,
+            revision.body.key_epoch,
+            crate::objects::Discriminator::from_id(revision.body.revision_id.to_bytes()),
+        )
+        .with_child_context(crate::objects::ChildContext {
+            anchor: Locator::from_bytes([8; 32]),
+            scope: revision.body.scope,
+            head_manifest: revision.body.parent_manifest,
+            head_generation: revision.body.parent_generation,
+            grant_id: revision.body.grant_id,
+            grant_commitment: revision.body.grant_commitment,
+            semantic: Some(semantic),
+        });
+
+        assert!(
+            crate::objects::seal_revision(
+                header,
+                Locator::from_bytes([10; 32]),
+                &epoch_key,
+                crate::padding::Profile::PowerOfTwo,
+                0,
+                &revision,
+            )
+            .is_err()
+        );
     }
 
     #[test]

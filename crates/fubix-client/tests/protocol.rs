@@ -21,14 +21,20 @@ use fubix_client::session::Clock;
 use fubix_client::shelf::Shelf;
 use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
 use fubix_client::transport::{BoxFuture, NetworkProfile, Transport, TransportError};
-use fubix_client::{ClientError, Drop, Session};
+use fubix_client::{ClientError, Drop, RepairAnchors, Session};
 use fubix_proto::capability::Capability;
+use fubix_proto::codec::Decode as _;
+use fubix_proto::crypto::{SigningKey, SymmetricKey};
 use fubix_proto::ids::InvitationId;
 use fubix_proto::keys::{DropSecrets, PersonaKeys, RecoveryKey};
-use fubix_proto::objects::{AttributionMode, Audience, Document, DocumentFile};
+use fubix_proto::objects::{
+    AttributionMode, Audience, Checkpoint, Document, DocumentFile, HeadTransition,
+    PriorHistoryPolicy, WitnessCheckpoint,
+};
 use fubix_proto::rights::Rights;
 use fubix_proto::suite::{Suite, Version};
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
+use fubix_proto::witness::MerkleLog;
 use fubix_server::config::{AdmissionConfig, Config, StorageConfig};
 use fubix_server::{AppState, build_state};
 use http::Request;
@@ -196,6 +202,50 @@ async fn a_drop_round_trips_end_to_end() {
         "the initial revision must verify"
     );
     assert!(!reopened.is_forked());
+}
+
+/// F7-02: replay must terminate at the authority pinned by the capability, not
+/// merely at any internally valid signed genesis chosen by the service.
+#[tokio::test]
+async fn a_clean_reader_rejects_a_writer_substituted_genesis() {
+    let harness = harness();
+    let authentic = DropSecrets::generate().unwrap();
+    let trusted_reader = Capability::owner(
+        Version::CURRENT,
+        authentic.scope,
+        authentic.root.clone(),
+        authentic.authority.clone(),
+    )
+    .to_read_only(0)
+    .unwrap();
+
+    // Model a writer/server coalition: it knows the shared locator and current
+    // content material, but not the creator's authority seed. It publishes a
+    // complete, self-consistent replacement Drop under its own signing key at
+    // the same deterministic Head address.
+    let writer = DropSecrets::generate().unwrap();
+    let substituted = DropSecrets {
+        scope: authentic.scope,
+        root: authentic.root,
+        authority: writer.authority,
+    };
+    Drop::create(
+        &harness.session,
+        substituted,
+        PersonaKeys::generate().unwrap(),
+        &document("substituted"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let opened = Drop::open(
+        &harness.session,
+        trusted_reader,
+        PersonaKeys::generate().unwrap(),
+    )
+    .await;
+    assert!(matches!(opened, Err(ClientError::Tampered)));
 }
 
 #[tokio::test]
@@ -555,14 +605,7 @@ async fn a_countersigned_grant_produces_a_working_editor() {
     let delegate_persona = PersonaKeys::from_seed(fubix_proto::crypto::SymmetricKey::new([12; 32]));
     let _ = scope;
     let (grant, capability) = delegate
-        .countersign(
-            offer,
-            Some(owner.persona().public()),
-            Some(signature),
-            Rights::CONTROLLER,
-            T0,
-            &delegate_persona,
-        )
+        .countersign(offer, signature, Rights::CONTROLLER, T0, &delegate_persona)
         .unwrap();
     assert_eq!(capability.rights, Rights::EDITOR);
     assert_eq!(grant.record().grant_id, grant_id);
@@ -602,6 +645,480 @@ async fn a_countersigned_grant_produces_a_working_editor() {
         editor.document().unwrap(),
         document("two"),
         "prior content remains readable"
+    );
+}
+
+/// v8 keeps storage authorization independent from content attribution: every
+/// attribution mode still installs a dual-signed, pairwise-scoped API Grant and
+/// can perform an authenticated edit.
+#[tokio::test]
+async fn delegated_edits_work_in_every_attribution_mode() {
+    let harness = harness();
+    for (index, mode) in [
+        AttributionMode::Audit,
+        AttributionMode::GroupAmbiguous,
+        AttributionMode::Unattributed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, secrets, persona) = owner_identity();
+        let mut owner = Drop::create(
+            &harness.session,
+            secrets,
+            persona,
+            &document("one"),
+            DropOptions {
+                attribution: mode,
+                ..DropOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let byte = u8::try_from(index).unwrap().saturating_add(0x40);
+        let delegate = Delegate::invite(
+            &fubix_proto::crypto::SymmetricKey::new([byte; 32]),
+            InvitationId::from_bytes([byte; 16]),
+            Suite::Classical,
+            Rights::EDITOR,
+            T0.saturating_add(Duration::from_days(1)),
+            "mode test",
+        );
+        let terms = OfferTerms::editor(T0.saturating_add(Duration::from_days(1)), 0);
+        let grant_id = fubix_proto::ids::GrantId::from_bytes([byte.saturating_add(8); 16]);
+        let (offer, signature) = owner
+            .offer_grant(&delegate.invitation, &terms, grant_id)
+            .unwrap();
+        let delegate_persona = PersonaKeys::from_seed(fubix_proto::crypto::SymmetricKey::new(
+            [byte.saturating_add(16); 32],
+        ));
+        let (grant, capability) = delegate
+            .countersign(offer, signature, Rights::CONTROLLER, T0, &delegate_persona)
+            .unwrap();
+        assert_eq!(
+            grant.acceptance.delegate_persona.is_some(),
+            mode == AttributionMode::Audit
+        );
+
+        owner.install_grant(&grant).await.unwrap();
+        let mut editor = Drop::open(&harness.session, capability, delegate_persona)
+            .await
+            .unwrap();
+        editor.edit(&document("two")).await.unwrap();
+        owner.refresh().await.unwrap();
+        let latest = owner.history().into_iter().next_back().unwrap();
+        assert_eq!(latest.attribution, mode);
+        assert!(latest.attested);
+        assert_eq!(owner.document().unwrap(), document("two"));
+    }
+}
+
+/// An Invitation is a one-use global claim. Retrying the same Grant is safe,
+/// but using the same Invitation to gain authority over another Drop is not.
+#[tokio::test]
+async fn an_invitation_cannot_be_reused_across_drops() {
+    let harness = harness();
+    let (_, first_secrets, first_persona) = owner_identity();
+    let (_, second_secrets, second_persona) = owner_identity();
+    let mut first = Drop::create(
+        &harness.session,
+        first_secrets,
+        first_persona,
+        &document("first"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut second = Drop::create(
+        &harness.session,
+        second_secrets,
+        second_persona,
+        &document("second"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let delegate = Delegate::invite(
+        &fubix_proto::crypto::SymmetricKey::new([0x71; 32]),
+        InvitationId::from_bytes([0x71; 16]),
+        Suite::Classical,
+        Rights::EDITOR,
+        T0.saturating_add(Duration::from_days(1)),
+        "one use",
+    );
+    let terms = OfferTerms::editor(T0.saturating_add(Duration::from_days(1)), 0);
+    let persona = PersonaKeys::from_seed(fubix_proto::crypto::SymmetricKey::new([0x72; 32]));
+
+    let (first_offer, first_signature) = first
+        .offer_grant(
+            &delegate.invitation,
+            &terms,
+            fubix_proto::ids::GrantId::from_bytes([0x73; 16]),
+        )
+        .unwrap();
+    let (first_grant, _) = delegate
+        .countersign(
+            first_offer,
+            first_signature,
+            Rights::CONTROLLER,
+            T0,
+            &persona,
+        )
+        .unwrap();
+    first.install_grant(&first_grant).await.unwrap();
+
+    let (second_offer, second_signature) = second
+        .offer_grant(
+            &delegate.invitation,
+            &terms,
+            fubix_proto::ids::GrantId::from_bytes([0x74; 16]),
+        )
+        .unwrap();
+    let (second_grant, _) = delegate
+        .countersign(
+            second_offer,
+            second_signature,
+            Rights::CONTROLLER,
+            T0,
+            &persona,
+        )
+        .unwrap();
+    assert!(
+        second.install_grant(&second_grant).await.is_err(),
+        "the first Drop's global Invitation claim must reject cross-Drop reuse"
+    );
+}
+
+/// A controller repair creates a new verification floor, clears visibility and
+/// rotation state inherited from the quarantined chain, and remains unavailable
+/// to a read-only holder.
+#[tokio::test]
+async fn controller_repair_quarantines_prior_history() {
+    let harness = harness();
+    let (_, secrets, persona) = owner_identity();
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let original = owner.head().heads[0];
+    owner.edit(&document("two")).await.unwrap();
+    owner.hide(original, Audience::Everyone).await.unwrap();
+    owner.rotate().await.unwrap();
+    owner.edit(&document("three")).await.unwrap();
+
+    let mut reader = Drop::open(
+        &harness.session,
+        owner
+            .capability()
+            .to_read_only(owner.head().key_epoch)
+            .unwrap(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reader
+            .repair_unanchored_destructive(&document("forged repair"))
+            .await,
+        Err(ClientError::Unauthorized)
+    ));
+
+    let repaired = owner
+        .repair_unanchored_destructive(&document("repaired"))
+        .await
+        .unwrap();
+    assert_eq!(owner.head().heads, [repaired]);
+    assert!(owner.head().visibility_tip.is_none());
+    assert_eq!(
+        owner.head().cutover.as_ref().unwrap().prior_history,
+        PriorHistoryPolicy::Quarantined
+    );
+    assert_eq!(owner.history().len(), 1);
+    assert_eq!(owner.document().unwrap(), document("repaired"));
+
+    let reopened = Drop::open(
+        &harness.session,
+        owner.capability().clone(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.head().heads, [repaired]);
+    assert!(reopened.head().visibility_tip.is_none());
+    assert_eq!(
+        reopened.head().cutover.as_ref().unwrap().prior_history,
+        PriorHistoryPolicy::Quarantined
+    );
+    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(reopened.document().unwrap(), document("repaired"));
+}
+
+/// Binary regression for the v8 repair-rollback model. A stale predecessor
+/// below the highest local/witnessed checkpoint is rejected while the client is
+/// still read-only; the same authenticated anchors permit repair once storage
+/// serves the current Head, and are committed into the repair certificate.
+#[tokio::test]
+async fn anchored_repair_rejects_a_withheld_newer_checkpoint_before_signing() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let witness = SigningKey::from_seed(&SymmetricKey::new([0x91; 32]));
+    let witnessed_generation = owner.head().generation;
+    let witnessed_manifest = owner.head_manifest().unwrap();
+    let mut log = MerkleLog::new();
+    let leaf_index = log.append(&WitnessCheckpoint::leaf_bytes(
+        witnessed_generation,
+        witnessed_manifest,
+    ));
+    owner
+        .record_witnesses(vec![WitnessCheckpoint {
+            manifest_generation: witnessed_generation,
+            manifest_digest: witnessed_manifest,
+            leaf_index,
+            tree_head: log.sign(&witness, T0),
+            inclusion_proof: log.inclusion_proof(leaf_index).unwrap(),
+            consistency_proof: Vec::new(),
+        }])
+        .await
+        .unwrap();
+
+    // Cache this valid predecessor in the equivocating transport, then move the
+    // real Head and the device's authenticated checkpoint forward without a
+    // second fetch.
+    harness
+        .session
+        .fetch(owner.locator().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    owner.edit(&document("newer")).await.unwrap();
+    let highest = Checkpoint {
+        generation: owner.head().generation,
+        manifest_digest: owner.head_manifest().unwrap(),
+        grant_state_hash: owner.head().grant_state_hash(),
+        absolute_max_expiry: owner.head().absolute_max_expiry,
+        observed_at: T0,
+        witness_tree_heads: owner
+            .head()
+            .witnesses
+            .iter()
+            .map(|receipt| receipt.tree_head)
+            .collect(),
+    };
+    let anchors = RepairAnchors {
+        local: highest.clone(),
+        trusted_devices: Vec::new(),
+        witnessed: highest,
+    };
+
+    harness.loopback.rollback.store(true, Ordering::Relaxed);
+    let rejected = Drop::open_for_repair(
+        &harness.session,
+        owner.capability().clone(),
+        recovery.roots().persona(scope),
+        anchors.clone(),
+    )
+    .await;
+    assert!(matches!(rejected, Err(ClientError::Verification(_))));
+
+    harness.loopback.rollback.store(false, Ordering::Relaxed);
+    let repair = Drop::open_for_repair(
+        &harness.session,
+        owner.capability().clone(),
+        recovery.roots().persona(scope),
+        anchors,
+    )
+    .await
+    .unwrap();
+    let repaired = repair.repair(&document("anchored recovery")).await.unwrap();
+    let transition_ref = repaired.head().transition.unwrap();
+    let stored = harness
+        .session
+        .fetch(transition_ref.locator)
+        .await
+        .unwrap()
+        .unwrap();
+    let transition = HeadTransition::from_canonical(&stored.payload.ciphertext).unwrap();
+    let evidence = transition.repair_evidence.unwrap();
+    assert!(evidence.independently_anchored());
+    assert_eq!(
+        evidence.local_checkpoint.unwrap().generation,
+        evidence.served_generation
+    );
+    assert!(evidence.witnessed_checkpoint.is_some());
+}
+
+#[tokio::test]
+async fn controller_repair_also_works_before_the_first_rotation() {
+    let harness = harness();
+    let (_, secrets, persona) = owner_identity();
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    owner.edit(&document("two")).await.unwrap();
+    owner
+        .repair_unanchored_destructive(&document("repaired at epoch zero"))
+        .await
+        .unwrap();
+
+    let reopened = Drop::open(
+        &harness.session,
+        owner.capability().clone(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.head().key_epoch, 0);
+    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(
+        reopened.document().unwrap(),
+        document("repaired at epoch zero")
+    );
+}
+
+#[tokio::test]
+async fn quarantined_history_requires_a_fresh_controller_import() {
+    let harness = harness();
+    let (_, secrets, persona) = owner_identity();
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("original"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let original = owner.head().heads[0];
+    owner
+        .repair_unanchored_destructive(&document("repair floor"))
+        .await
+        .unwrap();
+    let lineage = owner.head().selection_lineage;
+    let epoch = owner.head().key_epoch;
+
+    let mut reader = Drop::open(
+        &harness.session,
+        owner.capability().to_read_only(epoch).unwrap(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reader.historical_import(&document("old plaintext")).await,
+        Err(ClientError::Unauthorized)
+    ));
+
+    let imported = owner
+        .historical_import(&document("old plaintext"))
+        .await
+        .unwrap();
+    assert_ne!(imported, original);
+    assert_eq!(owner.head().selection_lineage, lineage);
+    assert_eq!(owner.head().key_epoch, epoch);
+    let transition_ref = owner.head().transition.unwrap();
+    let stored = harness
+        .session
+        .fetch(transition_ref.locator)
+        .await
+        .unwrap()
+        .unwrap();
+    let transition = HeadTransition::from_canonical(&stored.payload.ciphertext).unwrap();
+    assert_eq!(
+        transition.kind,
+        fubix_proto::objects::TransitionKind::HistoricalImport
+    );
+    assert!(transition.child_parents.is_empty());
+    assert_eq!(transition.selection_lineage, lineage);
+
+    let reopened = Drop::open(
+        &harness.session,
+        owner.capability().clone(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.document().unwrap(), document("old plaintext"));
+    assert_eq!(reopened.history().len(), 1);
+}
+
+#[tokio::test]
+async fn controller_can_repair_when_normal_history_opening_fails() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let mut owner = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    owner.edit(&document("two")).await.unwrap();
+    let missing = owner.head().heads[0];
+    let capability = owner.capability().clone();
+    owner.purge(&[missing]).await.unwrap();
+
+    assert!(matches!(
+        Drop::open(
+            &harness.session,
+            capability.clone(),
+            recovery.roots().persona(scope),
+        )
+        .await,
+        Err(ClientError::IncompleteHistory)
+    ));
+
+    let recovery_handle = Drop::open_for_unanchored_destructive_recovery(
+        &harness.session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery_handle.head().heads, [missing]);
+    let repaired = recovery_handle
+        .repair_unanchored_destructive(&document("recovered without trusting the missing node"))
+        .await
+        .unwrap();
+    assert_eq!(
+        repaired.document().unwrap(),
+        document("recovered without trusting the missing node")
+    );
+
+    let reopened = Drop::open(
+        &harness.session,
+        capability,
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.document().unwrap(),
+        document("recovered without trusting the missing node")
     );
 }
 
@@ -744,9 +1261,9 @@ async fn a_rollback_is_detected_only_against_a_local_checkpoint() {
     }
 }
 
-/// §17: deleting removes everything reachable and blocks locator reuse.
+/// §17: deleting uses the authoritative inventory and blocks locator reuse.
 #[tokio::test]
-async fn deleting_removes_every_reachable_object() {
+async fn deleting_removes_every_inventoried_object() {
     let harness = harness();
     let (_, secrets, persona) = owner_identity();
     let scope = secrets.scope;
@@ -764,6 +1281,7 @@ async fn deleting_removes_every_reachable_object() {
     .unwrap();
     drop.edit(&document("two")).await.unwrap();
     let reachable = drop.reachable_locators().unwrap();
+    let latest_transition = drop.head().transition.unwrap().locator;
     assert!(reachable.len() >= 2);
 
     drop.delete().await.unwrap();
@@ -784,6 +1302,15 @@ async fn deleting_removes_every_reachable_object() {
             "a reachable object survived deletion"
         );
     }
+    assert!(
+        harness
+            .session
+            .fetch(latest_transition)
+            .await
+            .unwrap()
+            .is_none(),
+        "the server-inventoried transition survived deletion"
+    );
 
     // The locator cannot be reused: a tombstone guards it (§17).
     let recreated = Drop::create(

@@ -323,6 +323,7 @@ const fn is_creatable(kind: ObjectKind) -> bool {
             | ObjectKind::Attachment
             | ObjectKind::GrantEnvelope
             | ObjectKind::HeadTransition
+            | ObjectKind::HeadAuthorization
     )
 }
 

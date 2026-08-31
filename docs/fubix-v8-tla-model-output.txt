@@ -1,0 +1,13 @@
+FubixV8 / FubixV8.cfg
+TLC version: 1.8.0 (pinned SHA-256 verified by scripts/verify-tla-model.sh)
+Model checking completed. No error has been found.
+61,524,957 states generated, 27,766 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 10.
+Safety invariants checked:
+- ServerAcceptedImpliesCleanClient
+- SubstitutedGenesisRejected
+- SelectedChildEpochIsCurrent
+- RepairInvalidatesPriorLineage
+- RepairUsesHighestCheckpoint
+- EveryTransitionAuthorizedAtPredecessor
+- RevokedGrantCannotTransition

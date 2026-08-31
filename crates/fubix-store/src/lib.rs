@@ -18,12 +18,12 @@
 //! | Requirement | Where |
 //! |---|---|
 //! | `R-LIFE-01` — the maximum expiry is immutable from creation | [`record::ObjectRecord::lifetime`] |
-//! | `R-LIFE-02` — expired records cannot be mutated or resurrected | [`engine`] check order |
+//! | `R-LIFE-02` — expired records cannot be mutated or resurrected | `engine` check order |
 //! | `R-LIFE-03` — locator reuse is blocked through the original lifetime | [`record::Tombstone`] |
 //! | `R-ERROR-01` — missing, expired, deleted, and unauthorized are one answer | [`record::Outcome::Unavailable`] |
-//! | `R-STORAGE-01` — durable, atomic, repairable, crash-tested | [`shard`], [`Store::check`] |
-//! | §13.3 — compare-and-swap on a monotonic generation | [`engine::compare_and_swap`] |
-//! | §16.4 — idempotent operations, indexed expiry, sharded concurrency | [`engine`], [`shard`] |
+//! | `R-STORAGE-01` — durable, atomic, repairable, crash-tested | `shard`, [`Store::check`] |
+//! | §13.3 — compare-and-swap on a monotonic generation | `engine::compare_and_swap` |
+//! | §16.4 — idempotent operations, indexed expiry, sharded concurrency | `engine`, `shard` |
 //!
 //! ## Shape
 //!

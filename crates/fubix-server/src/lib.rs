@@ -6,13 +6,14 @@
 //!
 //! ## What this service can and cannot see
 //!
-//! It sees opaque 32-byte locators, padded ciphertext cells, current selected
-//! revision digests, authorization public keys with an opaque parent/depth graph,
-//! coarse timestamps, request sizes rounded to padding classes, and the
-//! control-anchor that binds immutable children to their Head. The anchor
-//! deliberately reveals within-Drop object membership so current revocation and
-//! destructive authority can be enforced. It does not receive plaintext,
-//! decryption keys, or the secret mapping from revision digests to locators.
+//! It sees opaque 32-byte locators, padded content ciphertext, current selected
+//! revision digests, the public semantic transition graph, complete public Grant
+//! evidence (including signed Invitations, policy, and optional Audit Personas),
+//! coarse timestamps, padded request sizes, and the control anchor binding every
+//! immutable child to its Head. These fields deliberately reveal within-Drop
+//! membership and publisher/delegation metadata so revocation, transition
+//! integrity, quotas, and deletion can be enforced. It does not receive content
+//! plaintext, decryption keys, or the secret digest-to-locator mapping.
 //!
 //! It also *observes traffic*, and the documentation says so rather than
 //! implying otherwise. §18.4: "no logs" means intended retained telemetry under

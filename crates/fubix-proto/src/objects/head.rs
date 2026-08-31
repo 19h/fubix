@@ -40,6 +40,7 @@ use crate::witness::{
 };
 
 use super::HeadChange;
+use super::authorization::AuthorizationRef;
 use super::grant::{GrantRecord, MAX_GRANTS};
 use super::revision::AttributionMode;
 use super::transition::TransitionRef;
@@ -51,7 +52,7 @@ pub const MAX_HEADS: usize = 32;
 /// Maximum number of independent witness receipts carried by one Head.
 pub const MAX_WITNESSES: usize = 8;
 
-/// Last content epoch accepted by the v6 format. Rotation cutovers compact a
+/// Last content epoch accepted by the v8 format. Rotation cutovers compact a
 /// current-state share to one key, so this is a malformed-state bound rather
 /// than a capability-size limit.
 pub const MAX_CONTENT_EPOCH: u32 = 65_535;
@@ -64,6 +65,9 @@ pub const MAX_VISIBILITY_SNAPSHOT: usize = 4096;
 pub enum PriorHistoryPolicy {
     /// Only a holder of the full Drop root follows links before the floor.
     RootOnly = 1,
+    /// A controller repair records the prior tips but deliberately gives the
+    /// replacement snapshot no parent edge into the quarantined graph.
+    Quarantined = 2,
 }
 
 impl Encode for PriorHistoryPolicy {
@@ -76,6 +80,7 @@ impl Decode for PriorHistoryPolicy {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         match reader.uint()? {
             1 => Ok(Self::RootOnly),
+            2 => Ok(Self::Quarantined),
             _ => Err(codec::CodecError::Invalid("unknown prior-history policy")),
         }
     }
@@ -116,7 +121,7 @@ impl Decode for VisibilityMark {
 pub struct EpochCutover {
     /// Newly selected full snapshot, encrypted under `new_epoch`.
     pub snapshot: Digest,
-    /// Revision at which scoped traversal must stop; equal to `snapshot` in v6.
+    /// Revision at which scoped traversal must stop; equal to `snapshot` in v8.
     pub history_floor: Digest,
     /// Exact tips merged by the full snapshot.
     pub previous_heads: Vec<Digest>,
@@ -148,8 +153,13 @@ impl EpochCutover {
                 .all(|pair| pair[0].target < pair[1].target)
             && self.parent_manifest != Digest::default()
             && self.parent_generation > 0
-            && self.new_epoch > 0
             && self.new_epoch <= MAX_CONTENT_EPOCH
+            && match self.prior_history {
+                PriorHistoryPolicy::RootOnly => self.new_epoch > 0,
+                PriorHistoryPolicy::Quarantined => {
+                    self.visibility_floor.is_none() && self.visibility_snapshot.is_empty()
+                }
+            }
     }
 }
 
@@ -256,6 +266,8 @@ pub struct HeadManifest {
     pub witness: Digest,
     /// Tip of the immutable semantic-transition certificate chain.
     pub transition: Option<TransitionRef>,
+    /// Tip of the proof-carrying authorization chain for every Head mutation.
+    pub authorization: Option<AuthorizationRef>,
     /// Canonical commitment shared by the signed manifest and server ACL.
     pub authority_commitment: Digest,
     /// Manifest most recently submitted to every receipt in the witness cell.
@@ -267,6 +279,12 @@ pub struct HeadManifest {
     pub witness_anchor: Option<Digest>,
     /// Clear epoch, cross-checked with both the header and decrypted state.
     pub key_epoch: u32,
+    /// Monotonic selection lineage. Rotation and repair each advance it.
+    pub selection_lineage: u64,
+    /// Monotonic policy epoch. Every Grant-set mutation advances it.
+    pub policy_epoch: u64,
+    /// Monotonic revocation epoch. Every revocation advances it.
+    pub revocation_epoch: u64,
     /// Server-enforced effective expiry.
     pub effective_expiry: Timestamp,
     /// Immutable lifetime boundary inherited by all child objects.
@@ -281,7 +299,7 @@ pub struct HeadManifest {
 
 impl HeadManifest {
     fn encode_unsigned(&self, writer: &mut Writer) {
-        let mut map = writer.map(22);
+        let mut map = writer.map(26);
         self.version.encode(map.key(1));
         self.scope.encode(map.key(2));
         map.key(3).uint(self.generation);
@@ -318,6 +336,13 @@ impl HeadManifest {
         }
         map.key(21).uint(u64::from(self.attribution.code()));
         self.authority_commitment.encode(map.key(22));
+        map.key(23).uint(self.selection_lineage);
+        match self.authorization {
+            None => map.key(24).null(),
+            Some(reference) => reference.encode(map.key(24)),
+        }
+        map.key(25).uint(self.policy_epoch);
+        map.key(26).uint(self.revocation_epoch);
         map.finish();
     }
 
@@ -331,7 +356,7 @@ impl HeadManifest {
     #[must_use]
     pub fn sign(mut self, signer: &SigningKey) -> Self {
         self.authorizer_key = signer.verifying_key();
-        self.signature = signer.sign(labels::HEAD_MANIFEST, &self.unsigned_bytes());
+        self.signature = signer.sign(labels::HEAD_MANIFEST_SIGNATURE, &self.unsigned_bytes());
         self
     }
 
@@ -339,18 +364,23 @@ impl HeadManifest {
     pub fn verify(&self) -> bool {
         self.generation > 0
             && self.authority_commitment != Digest::default()
+            && self.revocation_epoch <= self.policy_epoch
             && self.effective_expiry <= self.absolute_max_expiry
             && ((self.change == HeadChange::Genesis
                 && self.previous.is_none()
                 && self.witness_anchor.is_none()
+                && self.authorization.is_none()
+                && self.policy_epoch == 0
+                && self.revocation_epoch == 0
                 && self.generation == 1)
                 || (self.change != HeadChange::Genesis
                     && self.previous.is_some()
+                    && self.authorization.is_some()
                     && self.generation > 1))
             && self
                 .authorizer_key
                 .verify(
-                    labels::HEAD_MANIFEST,
+                    labels::HEAD_MANIFEST_SIGNATURE,
                     &self.unsigned_bytes(),
                     &self.signature,
                 )
@@ -359,7 +389,7 @@ impl HeadManifest {
 
     /// Digest used for predecessor CAS, cell binding, checkpoints, and witnesses.
     pub fn commitment(&self) -> Digest {
-        hash::tagged(labels::HEAD_MANIFEST, &[&self.to_canonical()])
+        hash::tagged(labels::HEAD_MANIFEST_HASH, &[&self.to_canonical()])
     }
 }
 
@@ -412,6 +442,10 @@ impl Decode for HeadManifest {
         let attribution = AttributionMode::from_code(fields.key(21)?.u16()?)
             .ok_or(codec::CodecError::Invalid("unknown Head attribution mode"))?;
         let authority_commitment = Digest::decode(fields.key(22)?)?;
+        let selection_lineage = fields.key(23)?.uint()?;
+        let authorization = fields.key(24)?.option(AuthorizationRef::decode)?;
+        let policy_epoch = fields.key(25)?.uint()?;
+        let revocation_epoch = fields.key(26)?.uint()?;
         fields.end()?;
         unsigned.finish()?;
         let manifest = Self {
@@ -431,9 +465,13 @@ impl Decode for HeadManifest {
             grants,
             witness,
             transition,
+            authorization,
             authority_commitment,
             witness_anchor,
             key_epoch,
+            selection_lineage,
+            policy_epoch,
+            revocation_epoch,
             effective_expiry,
             absolute_max_expiry,
             authorizer,
@@ -594,8 +632,17 @@ pub struct HeadState {
     pub visibility_tip: Option<Digest>,
     /// Tip of the immutable semantic-transition certificate chain.
     pub transition: Option<TransitionRef>,
+    /// Tip of the immutable operation-authorization proof chain.
+    pub authorization: Option<AuthorizationRef>,
     /// The current content epoch. Rotation increments it.
     pub key_epoch: u32,
+    /// Current selection lineage. Rotation and repair increment it, invalidating
+    /// every older child permit even when the content epoch is unchanged.
+    pub selection_lineage: u64,
+    /// Current Grant-policy epoch; delegate and revoke increment it.
+    pub policy_epoch: u64,
+    /// Current revocation epoch; revoke increments it.
+    pub revocation_epoch: u64,
     /// Latest authenticated full-state bridge, absent only before first rotation.
     pub cutover: Option<EpochCutover>,
     /// The attribution mode this Drop operates in.
@@ -631,7 +678,11 @@ impl HeadState {
             heads: Vec::new(),
             visibility_tip: None,
             transition: None,
+            authorization: None,
             key_epoch: 0,
+            selection_lineage: 0,
+            policy_epoch: 0,
+            revocation_epoch: 0,
             cutover: None,
             attribution,
             padding,
@@ -657,7 +708,7 @@ impl HeadState {
             grant.encode(list.item());
         }
         list.finish();
-        hash::tagged(labels::GRANT_HASH, &[&writer.into_vec()])
+        hash::tagged(labels::GRANT_STATE, &[&writer.into_vec()])
     }
 
     /// One canonical digest for both this state and the service ACL.
@@ -744,6 +795,9 @@ impl HeadState {
         if self.key_epoch > MAX_CONTENT_EPOCH {
             return Err(HeadError::EpochLimit);
         }
+        if self.revocation_epoch > self.policy_epoch || self.policy_epoch >= self.generation {
+            return Err(HeadError::InvalidPolicyEpoch);
+        }
         if self.grants.len() > MAX_GRANTS {
             return Err(HeadError::TooManyGrants);
         }
@@ -760,7 +814,7 @@ impl HeadState {
                     && cutover.new_epoch == epoch
                     && cutover.parent_generation.saturating_add(1) <= self.generation
             }
-            _ => false,
+            (None, _) => false,
         };
         if !cutover_valid {
             return Err(HeadError::InvalidCutover);
@@ -854,17 +908,20 @@ pub enum HeadError {
     /// The embedded witness receipt is not bound to this exact Head.
     #[error("witness receipt does not prove inclusion of this Head")]
     InvalidWitness,
-    /// The content epoch exceeds the explicit v6 state bound.
+    /// The content epoch exceeds the explicit v8 state bound.
     #[error("content epoch exceeds the protocol limit")]
     EpochLimit,
     /// Rotation state does not form an authenticated full-snapshot cutover.
     #[error("epoch cutover is missing or inconsistent")]
     InvalidCutover,
+    /// Grant-policy/revocation epochs are not monotonic-compatible with the Head.
+    #[error("policy and revocation epochs are inconsistent")]
+    InvalidPolicyEpoch,
 }
 
 impl Encode for HeadState {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(13);
+        let mut map = writer.map(17);
         self.version.encode(map.key(1));
         map.key(2).uint(self.generation);
         {
@@ -913,6 +970,13 @@ impl Encode for HeadState {
             None => map.key(13).null(),
             Some(reference) => reference.encode(map.key(13)),
         }
+        map.key(14).uint(self.selection_lineage);
+        match self.authorization {
+            None => map.key(15).null(),
+            Some(reference) => reference.encode(map.key(15)),
+        }
+        map.key(16).uint(self.policy_epoch);
+        map.key(17).uint(self.revocation_epoch);
         map.finish();
     }
 }
@@ -946,6 +1010,10 @@ impl Decode for HeadState {
         let witness_anchor = map.key(11)?.option(Digest::decode)?;
         let cutover = map.key(12)?.option(EpochCutover::decode)?;
         let transition = map.key(13)?.option(TransitionRef::decode)?;
+        let selection_lineage = map.key(14)?.uint()?;
+        let authorization = map.key(15)?.option(AuthorizationRef::decode)?;
+        let policy_epoch = map.key(16)?.uint()?;
+        let revocation_epoch = map.key(17)?.uint()?;
         map.end()?;
 
         let head = Self {
@@ -954,7 +1022,11 @@ impl Decode for HeadState {
             heads,
             visibility_tip,
             transition,
+            authorization,
             key_epoch,
+            selection_lineage,
+            policy_epoch,
+            revocation_epoch,
             cutover,
             attribution,
             padding,

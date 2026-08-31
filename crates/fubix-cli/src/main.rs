@@ -41,6 +41,7 @@ use fubix_proto::recovery;
 use fubix_proto::rights::Rights;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
+use zeroize::Zeroizing;
 
 use app::{Context, Options};
 use error::{CliError, Result};
@@ -433,14 +434,14 @@ fn init(options: &Options, unsafe_plaintext: bool, force: bool) -> Result<()> {
     let passphrase = if unsafe_plaintext {
         None
     } else {
-        let first = rpassword::prompt_password("Passphrase for the key file: ")?;
-        let second = rpassword::prompt_password("Again: ")?;
+        let first = Zeroizing::new(rpassword::prompt_password("Passphrase for the key file: ")?);
+        let second = Zeroizing::new(rpassword::prompt_password("Again: ")?);
         if first != second {
             return Err(CliError::Usage("those passphrases do not match".into()));
         }
         Some(first)
     };
-    keyfile::write(&path, &key, passphrase.as_deref())?;
+    keyfile::write(&path, &key, passphrase.as_deref().map(String::as_str))?;
 
     let style = if options.plain {
         render::Style::plain()
@@ -997,11 +998,7 @@ async fn grant(
     };
     let grant_id = GrantId::random()?;
     let (offer, signature) = drop.offer_grant(&invitation, &terms, grant_id)?;
-    let signed = envelope::SignedOffer {
-        offer,
-        grantor_persona: drop.persona().public(),
-        signature,
-    };
+    let signed = envelope::SignedOffer { offer, signature };
 
     println!("{}", context.style.strong("Grant offer"));
     println!();
@@ -1025,13 +1022,14 @@ async fn grant(
 fn countersign(context: &Context, offer: &str) -> Result<()> {
     let signed: envelope::SignedOffer = envelope::decode(envelope::OFFER, offer)?;
     let roots = context.roots()?;
+    let invitation = signed.offer.invitation.clone();
     let delegate = Delegate::invite(
         &roots.device_root,
-        signed.offer.invitation_id,
+        invitation.invitation_id,
         signed.offer.version.suite,
-        signed.offer.rights,
-        signed.offer.valid_until,
-        "",
+        invitation.requested_rights,
+        invitation.expiry,
+        invitation.note,
     );
 
     // The Persona is per-Drop, so it can only be derived once the offer's scope
@@ -1041,8 +1039,7 @@ fn countersign(context: &Context, offer: &str) -> Result<()> {
 
     let (grant, capability) = delegate.countersign(
         signed.offer,
-        Some(signed.grantor_persona),
-        Some(signed.signature),
+        signed.signature,
         Rights::CONTROLLER,
         context.now(),
         &persona,

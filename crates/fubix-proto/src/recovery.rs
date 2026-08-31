@@ -272,9 +272,9 @@ fn decode_share_line(expected_hrp: &str, text: &str) -> Result<Vec<u8>, Recovery
 
 fn share_envelope_checksum(share: &Share) -> [u8; 16] {
     let digest = hash::tagged(
-        labels::RECOVERY_CHECK,
+        labels::RECOVERY_SHARE_ENVELOPE,
         &[
-            b"shamir-share-envelope-v6",
+            b"shamir-share-envelope-v8",
             &[
                 SHARE_ENCODING_VERSION,
                 share.threshold,
@@ -397,7 +397,7 @@ pub fn combine(shares: &[Share]) -> Result<RecoveryKey, RecoveryError> {
 }
 
 fn share_commitment(key: &RecoveryKey) -> [u8; 32] {
-    hash::tagged(labels::RECOVERY_CHECK, &[b"shamir-share-v6", key.expose()]).to_bytes()
+    hash::tagged(labels::RECOVERY_SHARE_COMMITMENT, &[key.expose()]).to_bytes()
 }
 
 /// Addition in GF(2^8) is exclusive-or.

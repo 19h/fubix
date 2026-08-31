@@ -29,7 +29,7 @@ use crate::codec::{self, Decode, Encode, Reader, Writer};
 use subtle::ConstantTimeEq as _;
 
 use crate::crypto::{Digest, SigningKey, SymmetricKey, hash, kdf};
-use crate::ids::{DropScope, EventId, GrantId};
+use crate::ids::{DropScope, EventId, GrantId, Locator};
 use crate::labels;
 use crate::suite::Version;
 use crate::time::Timestamp;
@@ -136,6 +136,8 @@ pub struct VisibilityBody {
     pub scope: DropScope,
     /// Epoch whose key seals and, in group mode, authenticates this event.
     pub key_epoch: u32,
+    /// Selection lineage reconstructed from the authoritative public envelope.
+    pub selection_lineage: u64,
     /// Stable commitment to the exact Grant/Persona/rights tuple used.
     pub grant_commitment: Digest,
     /// Signed Head manifest current when this event child was authorized.
@@ -152,7 +154,7 @@ pub struct VisibilityBody {
 
 impl Encode for VisibilityBody {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(15);
+        let mut map = writer.map(16);
         self.version.encode(map.key(1));
         self.event_id.encode(map.key(2));
         self.target.encode(map.key(3));
@@ -171,6 +173,7 @@ impl Encode for VisibilityBody {
             None => map.key(15).null(),
             Some(parent) => parent.encode(map.key(15)),
         }
+        map.key(16).uint(self.selection_lineage);
         map.finish();
     }
 }
@@ -194,6 +197,7 @@ impl Decode for VisibilityBody {
         let client_time = Timestamp::decode(map.key(13)?)?;
         let time_source = VisibilityTimeSource::decode(map.key(14)?)?;
         let parent = map.key(15)?.option(Digest::decode)?;
+        let selection_lineage = map.key(16)?.uint()?;
         map.end()?;
         if parent_manifest == Digest::default()
             || parent_generation == 0
@@ -213,6 +217,7 @@ impl Decode for VisibilityBody {
             grant_id,
             scope,
             key_epoch,
+            selection_lineage,
             grant_commitment,
             parent_manifest,
             parent_generation,
@@ -261,7 +266,23 @@ impl VisibilityEvent {
 
     /// The event hash, by which the next event references this one.
     pub fn hash(&self) -> Digest {
-        hash::tagged(labels::VISIBILITY_SIGNATURE, &[&self.to_canonical()])
+        super::ChildContext {
+            anchor: Locator::from_bytes([0; 32]),
+            scope: self.body.scope,
+            head_manifest: self.body.parent_manifest,
+            head_generation: self.body.parent_generation,
+            grant_id: self.body.grant_id,
+            grant_commitment: self.body.grant_commitment,
+            semantic: Some(super::ChildSemantic::visibility(
+                self.body.event_id,
+                self.body.target,
+                self.body.parent,
+                self.body.key_epoch,
+                self.body.selection_lineage,
+            )),
+        }
+        .semantic_digest(self.body.version, super::ObjectKind::Visibility)
+        .unwrap_or_default()
     }
 
     /// Verifies the attestation.
@@ -315,8 +336,10 @@ impl VisibilityEvent {
             .iter()
             .find(|grant| grant.grant_id == self.body.grant_id)
             .ok_or(RevisionError::UnknownGrant)?;
+        let persona_matches =
+            expected != AttributionMode::Audit || grant.delegate_persona == Some(self.body.actor);
         if grant.attribution_commitment() != self.body.grant_commitment
-            || grant.delegate_persona != Some(self.body.actor)
+            || !persona_matches
             || !grant.rights.contains(crate::rights::Rights::HIDE)
         {
             return Err(RevisionError::GrantAttributionMismatch);
@@ -326,14 +349,10 @@ impl VisibilityEvent {
 }
 
 fn group_tag(body: &VisibilityBody, epoch_key: &SymmetricKey) -> [u8; 32] {
-    let key = kdf::derive::<32>(epoch_key, &[labels::GROUP_ATTESTATION_KEY]);
+    let key = kdf::derive::<32>(epoch_key, &[labels::VISIBILITY_GROUP_ATTESTATION_KEY]);
     hash::tagged(
-        labels::GROUP_ATTESTATION,
-        &[
-            key.expose_slice(),
-            labels::VISIBILITY_SIGNATURE,
-            &body.to_canonical(),
-        ],
+        labels::VISIBILITY_GROUP_ATTESTATION_HASH,
+        &[key.expose_slice(), &body.to_canonical()],
     )
     .to_bytes()
 }
@@ -354,6 +373,109 @@ impl Decode for VisibilityEvent {
         let attestation = Attestation::decode(map.key(2)?)?;
         map.end()?;
         Ok(Self { body, attestation })
+    }
+}
+
+/// Public semantic fields reconstructed from the authenticated object header.
+#[derive(Clone, Copy)]
+pub(crate) struct VisibilitySemanticFields {
+    pub(crate) version: Version,
+    pub(crate) event_id: EventId,
+    pub(crate) target: Digest,
+    pub(crate) grant_id: GrantId,
+    pub(crate) scope: DropScope,
+    pub(crate) key_epoch: u32,
+    pub(crate) selection_lineage: u64,
+    pub(crate) grant_commitment: Digest,
+    pub(crate) parent_manifest: Digest,
+    pub(crate) parent_generation: u64,
+    pub(crate) parent: Option<Digest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibilityPrivate {
+    hidden: bool,
+    audience: Audience,
+    actor: crate::crypto::VerifyingKey,
+    client_time: Timestamp,
+    time_source: VisibilityTimeSource,
+    attestation: Attestation,
+}
+
+impl Encode for VisibilityPrivate {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(6);
+        map.key(1).bool(self.hidden);
+        self.audience.encode(map.key(2));
+        self.actor.encode(map.key(3));
+        self.client_time.encode(map.key(4));
+        self.time_source.encode(map.key(5));
+        self.attestation.encode(map.key(6));
+        map.finish();
+    }
+}
+
+impl Decode for VisibilityPrivate {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let hidden = map.key(1)?.bool()?;
+        let audience = Audience::decode(map.key(2)?)?;
+        let actor = crate::crypto::VerifyingKey::decode(map.key(3)?)?;
+        let client_time = Timestamp::decode(map.key(4)?)?;
+        let time_source = VisibilityTimeSource::decode(map.key(5)?)?;
+        let attestation = Attestation::decode(map.key(6)?)?;
+        map.end()?;
+        Ok(Self {
+            hidden,
+            audience,
+            actor,
+            client_time,
+            time_source,
+            attestation,
+        })
+    }
+}
+
+impl VisibilityEvent {
+    pub(crate) fn private_canonical(&self) -> Vec<u8> {
+        VisibilityPrivate {
+            hidden: self.body.hidden,
+            audience: self.body.audience,
+            actor: self.body.actor,
+            client_time: self.body.client_time,
+            time_source: self.body.time_source,
+            attestation: self.attestation,
+        }
+        .to_canonical()
+    }
+
+    pub(crate) fn from_private_canonical(
+        bytes: &[u8],
+        semantic: VisibilitySemanticFields,
+    ) -> codec::Result<Self> {
+        let private = VisibilityPrivate::from_canonical(bytes)?;
+        let body = VisibilityBody {
+            version: semantic.version,
+            event_id: semantic.event_id,
+            target: semantic.target,
+            hidden: private.hidden,
+            audience: private.audience,
+            actor: private.actor,
+            grant_id: semantic.grant_id,
+            scope: semantic.scope,
+            key_epoch: semantic.key_epoch,
+            selection_lineage: semantic.selection_lineage,
+            grant_commitment: semantic.grant_commitment,
+            parent_manifest: semantic.parent_manifest,
+            parent_generation: semantic.parent_generation,
+            client_time: private.client_time,
+            time_source: private.time_source,
+            parent: semantic.parent,
+        };
+        Ok(Self {
+            body,
+            attestation: private.attestation,
+        })
     }
 }
 
@@ -414,6 +536,7 @@ mod tests {
             grant_id: crate::ids::ROOT_GRANT_ID,
             scope: DropScope::from_bytes([3; 16]),
             key_epoch: 0,
+            selection_lineage: 0,
             grant_commitment: Digest::from_bytes([4; 32]),
             parent_manifest: Digest::from_bytes([5; 32]),
             parent_generation: 1,

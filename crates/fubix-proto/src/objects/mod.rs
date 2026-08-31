@@ -20,6 +20,7 @@
 //! learning that cell's plaintext. Its stable cell AAD binds the locator and cell
 //! identity; decoded version and epoch are cross-checked with the clear header.
 
+pub mod authorization;
 pub mod catalog;
 pub mod document;
 pub mod grant;
@@ -35,11 +36,14 @@ use crate::compress::{self, CompressError};
 use crate::crypto::{
     AeadError, Digest, RandomError, Signature, SigningKey, SymmetricKey, aead, hash, kdf,
 };
-use crate::ids::{DropScope, GrantId, Locator, RequestNonce};
+use crate::ids::{DropScope, EventId, GrantId, Locator, RequestNonce, RevisionId};
 use crate::keys::LocatorKey;
 use crate::padding::{self, PaddingError, Profile};
 use crate::suite::Version;
 
+pub use authorization::{
+    AuthorizationIntent, AuthorizationRef, AuthorizedOperation, HeadAuthorization,
+};
 pub use catalog::{
     CatalogAuthority, CatalogDescriptor, CatalogSlot, Checkpoint, SlotAddress, catalog_epochs,
 };
@@ -55,7 +59,8 @@ pub use revision::{
     AttachmentRef, Attestation, AttributionMode, PayloadKind, Revision, RevisionBody, RevisionError,
 };
 pub use transition::{
-    HeadTransition, MAX_HISTORY_OBJECTS, TransitionError, TransitionKind, TransitionRef,
+    HeadTransition, MAX_HISTORY_OBJECTS, RepairEvidence, TransitionError, TransitionKind,
+    TransitionRef,
 };
 pub use visibility::{
     Audience, VisibilityBody, VisibilityEvent, VisibilityTimeSource, replay as replay_visibility,
@@ -82,6 +87,207 @@ pub enum ObjectKind {
     GrantEnvelope = 6,
     /// An immutable, server-verifiable Head semantic-transition certificate.
     HeadTransition = 7,
+    /// Immutable proof that one Head operation was authorized at its predecessor.
+    HeadAuthorization = 8,
+}
+
+/// The only authoritative logical relation of an encrypted history child.
+///
+/// Content ciphertext contains payload and mode-specific attestation only. The
+/// server can therefore validate this relation before publication, while AEAD
+/// binds the private content to the same public envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildSemantic {
+    /// Revision identity and exact DAG parent set.
+    Revision {
+        /// Random immutable revision identity.
+        revision_id: RevisionId,
+        /// Bounded canonical parent set.
+        parents: Vec<Digest>,
+        /// The sole semantic content-epoch claim for this child.
+        key_epoch: u32,
+        /// Selection lineage in which this child may be published.
+        selection_lineage: u64,
+    },
+    /// Visibility identity, target, and exact predecessor.
+    Visibility {
+        /// Random immutable event identity.
+        event_id: EventId,
+        /// Revision whose presentation changes.
+        target: Digest,
+        /// Prior visibility event.
+        parent: Option<Digest>,
+        /// The sole semantic content-epoch claim for this child.
+        key_epoch: u32,
+        /// Selection lineage in which this child may be published.
+        selection_lineage: u64,
+    },
+}
+
+impl ChildSemantic {
+    /// Builds a canonical revision relation.
+    pub fn revision(
+        revision_id: RevisionId,
+        values: &[Digest],
+        key_epoch: u32,
+        selection_lineage: u64,
+    ) -> codec::Result<Self> {
+        if values.len() > head::MAX_HEADS || values.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(codec::CodecError::Invalid(
+                "revision semantic parents are not a bounded canonical set",
+            ));
+        }
+        Ok(Self::Revision {
+            revision_id,
+            parents: values.to_vec(),
+            key_epoch,
+            selection_lineage,
+        })
+    }
+
+    /// Builds a visibility relation.
+    pub const fn visibility(
+        event_id: EventId,
+        target: Digest,
+        parent: Option<Digest>,
+        key_epoch: u32,
+        selection_lineage: u64,
+    ) -> Self {
+        Self::Visibility {
+            event_id,
+            target,
+            parent,
+            key_epoch,
+            selection_lineage,
+        }
+    }
+
+    /// Authenticated content epoch for this child.
+    pub const fn key_epoch(&self) -> u32 {
+        match self {
+            Self::Revision { key_epoch, .. } | Self::Visibility { key_epoch, .. } => *key_epoch,
+        }
+    }
+
+    /// Authenticated selection lineage for this child.
+    pub const fn selection_lineage(&self) -> u64 {
+        match self {
+            Self::Revision {
+                selection_lineage, ..
+            }
+            | Self::Visibility {
+                selection_lineage, ..
+            } => *selection_lineage,
+        }
+    }
+
+    /// Revision parents, or `None` for a visibility event.
+    pub fn revision_parents(&self) -> Option<&[Digest]> {
+        match self {
+            Self::Revision { parents, .. } => Some(parents),
+            Self::Visibility { .. } => None,
+        }
+    }
+
+    /// Visibility predecessor, or `None` for a revision.
+    pub const fn visibility_parent(&self) -> Option<Option<Digest>> {
+        match self {
+            Self::Revision { .. } => None,
+            Self::Visibility { parent, .. } => Some(*parent),
+        }
+    }
+
+    /// Visibility target, or `None` for a revision.
+    pub const fn visibility_target(&self) -> Option<Digest> {
+        match self {
+            Self::Revision { .. } => None,
+            Self::Visibility { target, .. } => Some(*target),
+        }
+    }
+}
+
+impl Encode for ChildSemantic {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Revision {
+                revision_id,
+                parents,
+                key_epoch,
+                selection_lineage,
+            } => {
+                let mut map = writer.map(5);
+                map.key(1).uint(1);
+                revision_id.encode(map.key(2));
+                let mut list = map.key(3).array(parents.len());
+                for parent in parents {
+                    parent.encode(list.item());
+                }
+                list.finish();
+                map.key(4).uint(u64::from(*key_epoch));
+                map.key(5).uint(*selection_lineage);
+                map.finish();
+            }
+            Self::Visibility {
+                event_id,
+                target,
+                parent,
+                key_epoch,
+                selection_lineage,
+            } => {
+                let mut map = writer.map(6);
+                map.key(1).uint(2);
+                event_id.encode(map.key(2));
+                target.encode(map.key(3));
+                match parent {
+                    None => map.key(4).null(),
+                    Some(parent) => parent.encode(map.key(4)),
+                }
+                map.key(5).uint(u64::from(*key_epoch));
+                map.key(6).uint(*selection_lineage);
+                map.finish();
+            }
+        }
+    }
+}
+
+impl Decode for ChildSemantic {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        match map.key(1)?.uint()? {
+            1 => {
+                let revision_id = RevisionId::decode(map.key(2)?)?;
+                let parents = map
+                    .key(3)?
+                    .array(head::MAX_HEADS)?
+                    .collect(Digest::decode)?;
+                let key_epoch = map.key(4)?.u32()?;
+                let selection_lineage = map.key(5)?.uint()?;
+                map.end()?;
+                Self::revision(revision_id, &parents, key_epoch, selection_lineage)
+            }
+            2 => {
+                let event_id = EventId::decode(map.key(2)?)?;
+                let target = Digest::decode(map.key(3)?)?;
+                let parent = map.key(4)?.option(Digest::decode)?;
+                let key_epoch = map.key(5)?.u32()?;
+                let selection_lineage = map.key(6)?.uint()?;
+                map.end()?;
+                if target == Digest::default() {
+                    return Err(codec::CodecError::Invalid(
+                        "visibility semantic target is empty",
+                    ));
+                }
+                Ok(Self::visibility(
+                    event_id,
+                    target,
+                    parent,
+                    key_epoch,
+                    selection_lineage,
+                ))
+            }
+            _ => Err(codec::CodecError::Invalid("unknown child semantic kind")),
+        }
+    }
 }
 
 /// Clear, authenticated authorization context of an immutable Drop child.
@@ -89,7 +295,7 @@ pub enum ObjectKind {
 /// Values are opaque commitments. They let the server enforce a live Head
 /// relationship and let readers compare the decrypted object's claims with the
 /// exact creation context that was AEAD-bound to its ciphertext.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildContext {
     /// Stable management and expiry-group anchor.
     pub anchor: Locator,
@@ -103,17 +309,57 @@ pub struct ChildContext {
     pub grant_id: GrantId,
     /// Stable attribution commitment of that Grant.
     pub grant_commitment: Digest,
+    /// Public authoritative history relation, present exactly for revisions and
+    /// visibility events.
+    pub semantic: Option<ChildSemantic>,
+}
+
+impl ChildContext {
+    /// Computes the logical node identity selected by a Head transition.
+    pub fn semantic_digest(&self, version: Version, kind: ObjectKind) -> Option<Digest> {
+        let semantic = self.semantic.as_ref()?;
+        if !matches!(
+            (kind, semantic),
+            (ObjectKind::Revision, ChildSemantic::Revision { .. })
+                | (ObjectKind::Visibility, ChildSemantic::Visibility { .. })
+        ) {
+            return None;
+        }
+        let mut writer = Writer::with_capacity(512);
+        let mut map = writer.map(7);
+        version.encode(map.key(1));
+        kind.encode(map.key(2));
+        self.scope.encode(map.key(3));
+        self.head_manifest.encode(map.key(4));
+        map.key(5).uint(self.head_generation);
+        {
+            let mut authority = map.key(6).map(2);
+            self.grant_id.encode(authority.key(1));
+            self.grant_commitment.encode(authority.key(2));
+            authority.finish();
+        }
+        semantic.encode(map.key(7));
+        map.finish();
+        Some(hash::tagged(
+            crate::labels::CHILD_SEMANTIC,
+            &[&writer.into_vec()],
+        ))
+    }
 }
 
 impl Encode for ChildContext {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(6);
+        let mut map = writer.map(7);
         self.anchor.encode(map.key(1));
         self.scope.encode(map.key(2));
         self.head_manifest.encode(map.key(3));
         map.key(4).uint(self.head_generation);
         self.grant_id.encode(map.key(5));
         self.grant_commitment.encode(map.key(6));
+        match &self.semantic {
+            None => map.key(7).null(),
+            Some(semantic) => semantic.encode(map.key(7)),
+        }
         map.finish();
     }
 }
@@ -127,6 +373,7 @@ impl Decode for ChildContext {
         let head_generation = map.key(4)?.uint()?;
         let grant_id = GrantId::decode(map.key(5)?)?;
         let grant_commitment = Digest::decode(map.key(6)?)?;
+        let semantic = map.key(7)?.option(ChildSemantic::decode)?;
         map.end()?;
         if head_generation == 0 || head_manifest == Digest::default() {
             return Err(codec::CodecError::Invalid(
@@ -140,6 +387,7 @@ impl Decode for ChildContext {
             head_generation,
             grant_id,
             grant_commitment,
+            semantic,
         })
     }
 }
@@ -160,6 +408,7 @@ impl ObjectKind {
             5 => Some(Self::Attachment),
             6 => Some(Self::GrantEnvelope),
             7 => Some(Self::HeadTransition),
+            8 => Some(Self::HeadAuthorization),
             _ => None,
         }
     }
@@ -184,6 +433,7 @@ impl ObjectKind {
             Self::Attachment => "attachment",
             Self::GrantEnvelope => "grant-envelope",
             Self::HeadTransition => "head-transition",
+            Self::HeadAuthorization => "head-authorization",
         }
     }
 }
@@ -245,7 +495,7 @@ impl Discriminator {
 }
 
 /// The cleartext header of a sealed object, and its associated data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHeader {
     /// Protocol version and algorithm suite.
     pub version: Version,
@@ -281,14 +531,14 @@ impl ObjectHeader {
 
     /// Attaches server-recomputable commitments to the actual Head ciphertexts.
     #[must_use]
-    pub const fn with_head_manifest(mut self, manifest: HeadManifest) -> Self {
+    pub fn with_head_manifest(mut self, manifest: HeadManifest) -> Self {
         self.head_manifest = Some(manifest);
         self
     }
 
     /// Binds an immutable child to the live Head and Grant that created it.
     #[must_use]
-    pub const fn with_child_context(mut self, context: ChildContext) -> Self {
+    pub fn with_child_context(mut self, context: ChildContext) -> Self {
         self.child_context = Some(context);
         self
     }
@@ -319,7 +569,7 @@ impl Encode for ObjectHeader {
             None => map.key(5).null(),
             Some(manifest) => manifest.encode(map.key(5)),
         }
-        match self.child_context {
+        match &self.child_context {
             None => map.key(6).null(),
             Some(context) => context.encode(map.key(6)),
         }
@@ -345,6 +595,22 @@ impl Decode for ObjectHeader {
         if kind.is_mutable() && child_context.is_some() {
             return Err(codec::CodecError::Invalid(
                 "mutable object carries child context",
+            ));
+        }
+        if child_context.as_ref().is_some_and(|context| {
+            let history = matches!(kind, ObjectKind::Revision | ObjectKind::Visibility);
+            history != context.semantic.is_some()
+                || (history
+                    && (context.semantic_digest(version, kind).is_none()
+                        || context
+                            .semantic
+                            .as_ref()
+                            .is_none_or(|semantic| semantic.key_epoch() != key_epoch)))
+        }) || (matches!(kind, ObjectKind::Revision | ObjectKind::Visibility)
+            && child_context.is_none())
+        {
+            return Err(codec::CodecError::Invalid(
+                "history child has no authoritative semantic envelope",
             ));
         }
         Ok(Self {
@@ -423,6 +689,10 @@ pub enum HeadChange {
     Grants,
     /// Witness receipt.
     Witness,
+    /// Controller snapshot that quarantines the prior semantic chain.
+    Repair,
+    /// Controller import that installs a fresh current-lineage history floor.
+    HistoricalImport,
 }
 
 impl HeadChange {
@@ -436,6 +706,8 @@ impl HeadChange {
             Self::EpochCutover => 4,
             Self::Grants => 5,
             Self::Witness => 6,
+            Self::Repair => 7,
+            Self::HistoricalImport => 8,
         }
     }
 
@@ -448,6 +720,8 @@ impl HeadChange {
             4 => Some(Self::EpochCutover),
             5 => Some(Self::Grants),
             6 => Some(Self::Witness),
+            7 => Some(Self::Repair),
+            8 => Some(Self::HistoricalImport),
             _ => None,
         }
     }
@@ -549,9 +823,13 @@ impl HeadCiphertexts {
         transition_nonce: RequestNonce,
         witness_anchor: Option<Digest>,
         key_epoch: u32,
+        selection_lineage: u64,
+        policy_epoch: u64,
+        revocation_epoch: u64,
         effective_expiry: crate::time::Timestamp,
         absolute_max_expiry: crate::time::Timestamp,
         transition: Option<TransitionRef>,
+        authorization: Option<AuthorizationRef>,
         authority_commitment: Digest,
         authorizer: GrantId,
         signer: &SigningKey,
@@ -583,9 +861,13 @@ impl HeadCiphertexts {
             grants,
             witness,
             transition,
+            authorization,
             authority_commitment,
             witness_anchor,
             key_epoch,
+            selection_lineage,
+            policy_epoch,
+            revocation_epoch,
             effective_expiry,
             absolute_max_expiry,
             authorizer,
@@ -740,11 +1022,13 @@ pub fn object_key(
 ) -> SymmetricKey {
     let label: &[u8] = match header.kind {
         ObjectKind::Head => crate::labels::HEAD_KEY,
-        ObjectKind::Revision | ObjectKind::Attachment => crate::labels::REVISION_KEY,
+        ObjectKind::Revision => crate::labels::REVISION_KEY,
+        ObjectKind::Attachment => crate::labels::ATTACHMENT_KEY,
         ObjectKind::Visibility => crate::labels::VISIBILITY_KEY,
-        ObjectKind::CatalogSlot => crate::labels::CATALOG_SLOT_KEY,
-        ObjectKind::GrantEnvelope => crate::labels::GRANT_HPKE_INFO,
-        ObjectKind::HeadTransition => crate::labels::HEAD_TRANSITION,
+        ObjectKind::CatalogSlot => crate::labels::CATALOG_OBJECT_KEY,
+        ObjectKind::GrantEnvelope => crate::labels::GRANT_ENVELOPE_KEY,
+        ObjectKind::HeadTransition => crate::labels::HEAD_TRANSITION_KEY,
+        ObjectKind::HeadAuthorization => crate::labels::HEAD_AUTHORIZATION_KEY,
     };
     crate::crypto::kdf::derive::<32>(
         epoch_key,
@@ -903,12 +1187,13 @@ fn head_plaintexts(head: &HeadState) -> [Vec<u8>; 7] {
     };
     let epoch = {
         let mut writer = Writer::with_capacity(256);
-        let mut map = writer.map(2);
+        let mut map = writer.map(3);
         map.key(1).uint(u64::from(head.key_epoch));
         match &head.cutover {
             None => map.key(2).null(),
             Some(cutover) => cutover.encode(map.key(2)),
         }
+        map.key(3).uint(head.selection_lineage);
         map.finish();
         writer.into_vec()
     };
@@ -917,12 +1202,16 @@ fn head_plaintexts(head: &HeadState) -> [Vec<u8>; 7] {
         // This encrypted list is a private cache for direct Head opening. The
         // fetched Drop path replaces it from the clear canonical ACL committed
         // by HeadManifest::authority_commitment; it is never an authority source.
-        let mut writer = Writer::with_capacity(256);
-        let mut list = writer.array(head.grants.len());
+        let mut writer = Writer::with_capacity(272);
+        let mut map = writer.map(3);
+        let mut list = map.key(1).array(head.grants.len());
         for grant in &head.grants {
             grant.encode(list.item());
         }
         list.finish();
+        map.key(2).uint(head.policy_epoch);
+        map.key(3).uint(head.revocation_epoch);
+        map.finish();
         writer.into_vec()
     };
     let witness = {
@@ -986,9 +1275,13 @@ pub fn seal_head(
         RequestNonce::random()?,
         head.witness_anchor,
         head.key_epoch,
+        head.selection_lineage,
+        head.policy_epoch,
+        head.revocation_epoch,
         head.expiry,
         head.absolute_max_expiry,
         head.transition,
+        head.authorization,
         head.authority_commitment(),
         authorizer,
         signer,
@@ -1012,17 +1305,37 @@ fn unchanged_except(before: &HeadState, after: &HeadState, change: HeadChange) -
         && before.attribution == after.attribution
         && before.padding == after.padding
         && before.absolute_max_expiry == after.absolute_max_expiry
-        && (matches!(change, HeadChange::Selection | HeadChange::EpochCutover)
-            || before.heads == after.heads)
-        && (change == HeadChange::Visibility || before.visibility_tip == after.visibility_tip)
         && (matches!(
             change,
-            HeadChange::Selection | HeadChange::Visibility | HeadChange::EpochCutover
+            HeadChange::Selection
+                | HeadChange::EpochCutover
+                | HeadChange::Repair
+                | HeadChange::HistoricalImport
+        ) || before.heads == after.heads)
+        && (matches!(
+            change,
+            HeadChange::Visibility | HeadChange::Repair | HeadChange::HistoricalImport
+        ) || before.visibility_tip == after.visibility_tip)
+        && (matches!(
+            change,
+            HeadChange::Selection
+                | HeadChange::Visibility
+                | HeadChange::EpochCutover
+                | HeadChange::Repair
+                | HeadChange::HistoricalImport
         ) || before.transition == after.transition)
-        && (change == HeadChange::EpochCutover
-            || (before.key_epoch == after.key_epoch && before.cutover == after.cutover))
+        && (matches!(
+            change,
+            HeadChange::EpochCutover | HeadChange::HistoricalImport
+        ) || (before.key_epoch == after.key_epoch
+            && (change == HeadChange::Repair || before.cutover == after.cutover)))
+        && (matches!(change, HeadChange::EpochCutover | HeadChange::Repair)
+            || before.selection_lineage == after.selection_lineage)
         && (change == HeadChange::Expiry || before.expiry == after.expiry)
         && (change == HeadChange::Grants || before.grants == after.grants)
+        && (change == HeadChange::Grants
+            || (before.policy_epoch == after.policy_epoch
+                && before.revocation_epoch == after.revocation_epoch))
         && (change == HeadChange::Witness
             || (before.witnesses == after.witnesses
                 && before.witness_anchor == after.witness_anchor))
@@ -1049,6 +1362,7 @@ pub fn reseal_head(
         .map_err(|_| codec::CodecError::Invalid("invalid Head state"))?;
     if change == HeadChange::Genesis
         || next.generation != previous.generation.saturating_add(1)
+        || next.authorization.is_none()
         || !unchanged_except(previous, next, change)
     {
         return Err(
@@ -1081,10 +1395,48 @@ pub fn reseal_head(
                 || cutover.visibility_floor != previous.visibility_tip
                 || cutover.new_epoch != previous.key_epoch.saturating_add(1)
                 || cutover.new_epoch != next.key_epoch
+                || next.selection_lineage != previous.selection_lineage.saturating_add(1)
                 || next.heads != [cutover.snapshot]
         })
     {
         return Err(codec::CodecError::Invalid("invalid rotation cutover transition").into());
+    }
+    if change == HeadChange::Repair
+        && next.cutover.as_ref().is_none_or(|cutover| {
+            cutover.snapshot != next.heads[0]
+                || cutover.history_floor != next.heads[0]
+                || cutover.previous_heads != previous.heads
+                || cutover.visibility_floor.is_some()
+                || !cutover.visibility_snapshot.is_empty()
+                || cutover.parent_manifest != previous_manifest.commitment()
+                || cutover.parent_generation != previous.generation
+                || cutover.new_epoch != previous.key_epoch
+                || next.selection_lineage != previous.selection_lineage.saturating_add(1)
+                || cutover.prior_history != PriorHistoryPolicy::Quarantined
+                || next.visibility_tip.is_some()
+        })
+    {
+        return Err(codec::CodecError::Invalid("invalid repair cutover transition").into());
+    }
+    if change == HeadChange::HistoricalImport
+        && next.cutover.as_ref().is_none_or(|cutover| {
+            cutover.snapshot != next.heads[0]
+                || cutover.history_floor != next.heads[0]
+                || cutover.previous_heads != previous.heads
+                || cutover.visibility_floor.is_some()
+                || !cutover.visibility_snapshot.is_empty()
+                || cutover.parent_manifest != previous_manifest.commitment()
+                || cutover.parent_generation != previous.generation
+                || cutover.new_epoch != previous.key_epoch
+                || next.key_epoch != previous.key_epoch
+                || next.selection_lineage != previous.selection_lineage
+                || cutover.prior_history != PriorHistoryPolicy::Quarantined
+                || next.visibility_tip.is_some()
+        })
+    {
+        return Err(
+            codec::CodecError::Invalid("invalid historical-import cutover transition").into(),
+        );
     }
     let plaintexts = head_plaintexts(next);
     let mut generation = Writer::with_capacity(9);
@@ -1108,6 +1460,34 @@ pub fn reseal_head(
                 &plaintexts[1],
                 next.padding,
                 cells.selection.len(),
+            )?;
+        }
+        HeadChange::Repair | HeadChange::HistoricalImport => {
+            cells.selected_heads.clone_from(&next.heads);
+            cells.selection = seal_head_cell(
+                locator_key,
+                locator,
+                2,
+                &plaintexts[1],
+                next.padding,
+                cells.selection.len(),
+            )?;
+            cells.visibility_tip = next.visibility_tip;
+            cells.visibility = seal_head_cell(
+                locator_key,
+                locator,
+                3,
+                &plaintexts[2],
+                next.padding,
+                cells.visibility.len(),
+            )?;
+            cells.epoch = seal_head_cell(
+                locator_key,
+                locator,
+                4,
+                &plaintexts[3],
+                next.padding,
+                cells.epoch.len(),
             )?;
         }
         HeadChange::Visibility => {
@@ -1181,9 +1561,13 @@ pub fn reseal_head(
         RequestNonce::random()?,
         next.witness_anchor,
         next.key_epoch,
+        next.selection_lineage,
+        next.policy_epoch,
+        next.revocation_epoch,
         next.expiry,
         next.absolute_max_expiry,
         next.transition,
+        next.authorization,
         next.authority_commitment(),
         authorizer,
         signer,
@@ -1260,6 +1644,7 @@ pub fn open_head(
     let mut epoch_map = reader.map()?;
     let key_epoch = epoch_map.key(1)?.u32()?;
     let cutover = epoch_map.key(2)?.option(head::EpochCutover::decode)?;
+    let selection_lineage = epoch_map.key(3)?.uint()?;
     epoch_map.end()?;
     reader.finish()?;
 
@@ -1268,9 +1653,14 @@ pub fn open_head(
 
     let grants = open_head_cell(locator_key, locator, 6, &cells.grants)?;
     let mut reader = Reader::new(&grants);
-    let grants = reader
+    let mut grant_map = reader.map()?;
+    let grants = grant_map
+        .key(1)?
         .array(grant::MAX_GRANTS)?
         .collect(GrantRecord::decode)?;
+    let policy_epoch = grant_map.key(2)?.uint()?;
+    let revocation_epoch = grant_map.key(3)?.uint()?;
+    grant_map.end()?;
     reader.finish()?;
 
     let witness = open_head_cell(locator_key, locator, 7, &cells.witness)?;
@@ -1294,7 +1684,11 @@ pub fn open_head(
         heads,
         visibility_tip,
         transition: manifest.transition,
+        authorization: manifest.authorization,
         key_epoch,
+        selection_lineage,
+        policy_epoch,
+        revocation_epoch,
         cutover,
         attribution,
         padding: profile,
@@ -1312,10 +1706,14 @@ pub fn open_head(
         || manifest.attribution != head.attribution
         || manifest.generation != head.generation
         || manifest.key_epoch != head.key_epoch
+        || manifest.selection_lineage != head.selection_lineage
+        || manifest.policy_epoch != head.policy_epoch
+        || manifest.revocation_epoch != head.revocation_epoch
         || manifest.effective_expiry != head.expiry
         || manifest.absolute_max_expiry != head.absolute_max_expiry
         || manifest.witness_anchor != head.witness_anchor
         || manifest.transition != head.transition
+        || manifest.authorization != head.authorization
         || cells.visibility_tip != head.visibility_tip
         || head.cutover.as_ref().is_some_and(|cutover| {
             cutover.parent_generation >= head.generation
@@ -1353,9 +1751,8 @@ pub fn seal_transition(
         .map_err(|_| codec::CodecError::Invalid("invalid Head-transition certificate"))?;
     if header.kind != ObjectKind::HeadTransition
         || header.version != transition.version
-        || header.key_epoch != transition.key_epoch
         || header.head_manifest.is_some()
-        || header.child_context.is_none_or(|context| {
+        || header.child_context.as_ref().is_none_or(|context| {
             context.scope != transition.scope
                 || context.head_manifest != transition.predecessor_manifest
                 || context.head_generation != transition.predecessor_generation
@@ -1392,8 +1789,7 @@ pub fn open_transition(
         || locator != expected.locator
         || locator_key.transition(transition.commitment()) != locator
         || sealed.header.version != transition.version
-        || sealed.header.key_epoch != transition.key_epoch
-        || sealed.header.child_context.is_none_or(|context| {
+        || sealed.header.child_context.as_ref().is_none_or(|context| {
             context.scope != transition.scope
                 || context.head_manifest != transition.predecessor_manifest
                 || context.head_generation != transition.predecessor_generation
@@ -1404,6 +1800,71 @@ pub fn open_transition(
         return Err(codec::CodecError::Invalid("Head-transition commitment mismatch").into());
     }
     Ok(transition)
+}
+
+/// Encodes a signed proof-carrying Head authorization.
+pub fn seal_authorization(
+    header: ObjectHeader,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    authorization: &HeadAuthorization,
+) -> Result<SealedObject, ObjectError> {
+    let Some(reference) = authorization.successor.authorization else {
+        return Err(codec::CodecError::Invalid("successor has no authorization reference").into());
+    };
+    if header.kind != ObjectKind::HeadAuthorization
+        || header.version != authorization.intent.version
+        || header.key_epoch != authorization.intent.successor_key_epoch
+        || header.head_manifest.is_some()
+        || header.child_context.as_ref().is_none_or(|context| {
+            context.scope != authorization.intent.scope
+                || context.head_manifest != authorization.intent.predecessor_manifest
+                || context.head_generation != authorization.intent.predecessor_generation
+                || context.grant_id != authorization.intent.authorizer
+        })
+        || locator_key.authorization(authorization.intent.commitment()) != locator
+        || reference.locator != locator
+        || !authorization.verify(reference)
+    {
+        return Err(codec::CodecError::Invalid("Head-authorization context mismatch").into());
+    }
+    Ok(SealedObject {
+        header,
+        ciphertext: authorization.to_canonical(),
+    })
+}
+
+/// Opens and independently verifies a proof-carrying Head authorization.
+pub fn open_authorization(
+    sealed: &SealedObject,
+    locator: Locator,
+    locator_key: &LocatorKey,
+    expected: AuthorizationRef,
+    expected_scope: DropScope,
+) -> Result<HeadAuthorization, ObjectError> {
+    if sealed.header.kind != ObjectKind::HeadAuthorization {
+        return Err(ObjectError::WrongKind {
+            expected: ObjectKind::HeadAuthorization,
+            found: sealed.header.kind,
+        });
+    }
+    let authorization = HeadAuthorization::from_canonical(&sealed.ciphertext)?;
+    if authorization.intent.scope != expected_scope
+        || locator != expected.locator
+        || locator_key.authorization(authorization.intent.commitment()) != locator
+        || sealed.header.version != authorization.intent.version
+        || sealed.header.key_epoch != authorization.intent.successor_key_epoch
+        || sealed.header.child_context.as_ref().is_none_or(|context| {
+            context.scope != authorization.intent.scope
+                || context.head_manifest != authorization.intent.predecessor_manifest
+                || context.head_generation != authorization.intent.predecessor_generation
+                || context.grant_id != authorization.intent.authorizer
+        })
+        || !authorization.verify(expected)
+    {
+        return Err(codec::CodecError::Invalid("Head-authorization proof mismatch").into());
+    }
+    Ok(authorization)
 }
 
 /// Encodes a complete countersigned Grant as public immutable evidence.
@@ -1424,6 +1885,7 @@ pub fn seal_grant_envelope(
         || header.head_manifest.is_some()
         || header
             .child_context
+            .as_ref()
             .is_none_or(|context| context.scope != scope)
         || locator_key.grant(grant.hash()) != locator
     {
@@ -1456,6 +1918,7 @@ pub fn open_grant_envelope(
         || sealed
             .header
             .child_context
+            .as_ref()
             .is_none_or(|context| context.scope != expected_scope)
         || locator_key.grant(grant.hash()) != locator
     {
@@ -1471,25 +1934,15 @@ pub fn open_grant_envelope(
 /// content became shorter. It is a *stored* length, so the fixed AEAD expansion
 /// is removed before it is compared against a padding class; passing the value a
 /// caller actually has is less error-prone than requiring them to subtract it.
-pub fn seal<T: Encode>(
+fn seal_bytes(
     header: ObjectHeader,
     locator: Locator,
     epoch_key: &SymmetricKey,
     profile: Profile,
     floor: usize,
-    value: &T,
+    plaintext: &[u8],
 ) -> Result<SealedObject, ObjectError> {
-    if matches!(
-        header.kind,
-        ObjectKind::Head | ObjectKind::HeadTransition | ObjectKind::GrantEnvelope
-    ) {
-        return Err(codec::CodecError::Invalid(
-            "Head, Head-transition, and Grant-envelope objects require dedicated sealing",
-        )
-        .into());
-    }
-    let plaintext = value.to_canonical();
-    let framed = compress::compress(&plaintext);
+    let framed = compress::compress(plaintext);
     let padding_floor = floor.saturating_sub(aead::OVERHEAD);
     let padded = padding::pad_with_floor(profile, &framed, padding_floor)?;
     let key = object_key(epoch_key, &header, locator);
@@ -1500,34 +1953,282 @@ pub fn seal<T: Encode>(
     })
 }
 
+/// Seals a non-history value that has no dedicated public semantic envelope.
+pub fn seal<T: Encode>(
+    header: ObjectHeader,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+    profile: Profile,
+    floor: usize,
+    value: &T,
+) -> Result<SealedObject, ObjectError> {
+    if matches!(
+        header.kind,
+        ObjectKind::Head
+            | ObjectKind::Revision
+            | ObjectKind::Visibility
+            | ObjectKind::HeadTransition
+            | ObjectKind::HeadAuthorization
+            | ObjectKind::GrantEnvelope
+    ) {
+        return Err(
+            codec::CodecError::Invalid("this object kind requires dedicated sealing").into(),
+        );
+    }
+    seal_bytes(
+        header,
+        locator,
+        epoch_key,
+        profile,
+        floor,
+        &value.to_canonical(),
+    )
+}
+
+/// Seals revision content under one authoritative public semantic envelope.
+pub fn seal_revision(
+    header: ObjectHeader,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+    profile: Profile,
+    floor: usize,
+    revision: &Revision,
+) -> Result<SealedObject, ObjectError> {
+    let context = header
+        .child_context
+        .as_ref()
+        .ok_or(codec::CodecError::Invalid(
+            "revision has no public semantic envelope",
+        ))?;
+    let Some(ChildSemantic::Revision { revision_id, .. }) = context.semantic.as_ref() else {
+        return Err(codec::CodecError::Invalid("revision semantic kind mismatch").into());
+    };
+    if header.kind != ObjectKind::Revision
+        || header.version != revision.body.version
+        || header.key_epoch != revision.body.key_epoch
+        || context
+            .semantic
+            .as_ref()
+            .is_none_or(|semantic| semantic.selection_lineage() != revision.body.selection_lineage)
+        || header.discriminator != Discriminator::from_id(revision_id.to_bytes())
+        || *revision_id != revision.body.revision_id
+        || context.scope != revision.body.scope
+        || context.head_manifest != revision.body.parent_manifest
+        || context.head_generation != revision.body.parent_generation
+        || context.grant_id != revision.body.grant_id
+        || context.grant_commitment != revision.body.grant_commitment
+        || context
+            .semantic
+            .as_ref()
+            .and_then(ChildSemantic::revision_parents)
+            != Some(revision.body.parents.as_slice())
+        || context.semantic_digest(header.version, header.kind) != Some(revision.hash())
+    {
+        return Err(codec::CodecError::Invalid("revision semantic envelope mismatch").into());
+    }
+    seal_bytes(
+        header,
+        locator,
+        epoch_key,
+        profile,
+        floor,
+        &revision.private_canonical(),
+    )
+}
+
+/// Seals visibility content under one authoritative public semantic envelope.
+pub fn seal_visibility(
+    header: ObjectHeader,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+    profile: Profile,
+    floor: usize,
+    event: &VisibilityEvent,
+) -> Result<SealedObject, ObjectError> {
+    let context = header
+        .child_context
+        .as_ref()
+        .ok_or(codec::CodecError::Invalid(
+            "visibility event has no public semantic envelope",
+        ))?;
+    let Some(ChildSemantic::Visibility {
+        event_id,
+        target,
+        parent,
+        ..
+    }) = context.semantic.as_ref()
+    else {
+        return Err(codec::CodecError::Invalid("visibility semantic kind mismatch").into());
+    };
+    if header.kind != ObjectKind::Visibility
+        || header.version != event.body.version
+        || header.key_epoch != event.body.key_epoch
+        || context
+            .semantic
+            .as_ref()
+            .is_none_or(|semantic| semantic.selection_lineage() != event.body.selection_lineage)
+        || header.discriminator != Discriminator::from_id(event_id.to_bytes())
+        || *event_id != event.body.event_id
+        || *target != event.body.target
+        || *parent != event.body.parent
+        || context.scope != event.body.scope
+        || context.head_manifest != event.body.parent_manifest
+        || context.head_generation != event.body.parent_generation
+        || context.grant_id != event.body.grant_id
+        || context.grant_commitment != event.body.grant_commitment
+        || context.semantic_digest(header.version, header.kind) != Some(event.hash())
+    {
+        return Err(codec::CodecError::Invalid("visibility semantic envelope mismatch").into());
+    }
+    seal_bytes(
+        header,
+        locator,
+        epoch_key,
+        profile,
+        floor,
+        &event.private_canonical(),
+    )
+}
+
 /// Opens a sealed object of the expected kind.
-pub fn open<T: Decode>(
+fn open_bytes(
     sealed: &SealedObject,
     expected: ObjectKind,
     locator: Locator,
     epoch_key: &SymmetricKey,
-) -> Result<T, ObjectError> {
+) -> Result<Vec<u8>, ObjectError> {
     if sealed.header.kind != expected {
         return Err(ObjectError::WrongKind {
             expected,
             found: sealed.header.kind,
         });
     }
-    if matches!(
-        expected,
-        ObjectKind::Head | ObjectKind::HeadTransition | ObjectKind::GrantEnvelope
-    ) {
-        return Err(codec::CodecError::Invalid(
-            "Head, Head-transition, and Grant-envelope objects require dedicated opening",
-        )
-        .into());
-    }
     let key = object_key(epoch_key, &sealed.header, locator);
     let aad = sealed.header.associated_data(locator);
     let padded = aead::open(&key, &aad, &sealed.ciphertext)?;
     let framed = padding::unpad(&padded)?;
     let plaintext = compress::decompress(framed)?;
-    Ok(T::from_canonical(&plaintext)?)
+    Ok(plaintext)
+}
+
+/// Opens a non-history object that has no dedicated semantic envelope.
+pub fn open<T: Decode>(
+    sealed: &SealedObject,
+    expected: ObjectKind,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+) -> Result<T, ObjectError> {
+    if matches!(
+        expected,
+        ObjectKind::Head
+            | ObjectKind::Revision
+            | ObjectKind::Visibility
+            | ObjectKind::HeadTransition
+            | ObjectKind::HeadAuthorization
+            | ObjectKind::GrantEnvelope
+    ) {
+        return Err(
+            codec::CodecError::Invalid("this object kind requires dedicated opening").into(),
+        );
+    }
+    Ok(T::from_canonical(&open_bytes(
+        sealed, expected, locator, epoch_key,
+    )?)?)
+}
+
+/// Opens revision content and reconstructs all topology from its public envelope.
+pub fn open_revision(
+    sealed: &SealedObject,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+) -> Result<Revision, ObjectError> {
+    let context = sealed
+        .header
+        .child_context
+        .as_ref()
+        .ok_or(codec::CodecError::Invalid(
+            "revision has no public semantic envelope",
+        ))?;
+    let Some(ChildSemantic::Revision {
+        revision_id,
+        parents,
+        key_epoch,
+        selection_lineage,
+    }) = context.semantic.as_ref()
+    else {
+        return Err(codec::CodecError::Invalid("revision semantic kind mismatch").into());
+    };
+    let bytes = open_bytes(sealed, ObjectKind::Revision, locator, epoch_key)?;
+    let revision = Revision::from_private_canonical(
+        &bytes,
+        revision::RevisionSemanticFields {
+            version: sealed.header.version,
+            revision_id: *revision_id,
+            parents: parents.clone(),
+            key_epoch: *key_epoch,
+            selection_lineage: *selection_lineage,
+            grant_id: context.grant_id,
+            scope: context.scope,
+            grant_commitment: context.grant_commitment,
+            parent_manifest: context.head_manifest,
+            parent_generation: context.head_generation,
+        },
+    )?;
+    if *key_epoch != sealed.header.key_epoch
+        || context.semantic_digest(sealed.header.version, sealed.header.kind)
+            != Some(revision.hash())
+    {
+        return Err(codec::CodecError::Invalid("revision semantic digest mismatch").into());
+    }
+    Ok(revision)
+}
+
+/// Opens visibility content and reconstructs its target/chain from the public envelope.
+pub fn open_visibility(
+    sealed: &SealedObject,
+    locator: Locator,
+    epoch_key: &SymmetricKey,
+) -> Result<VisibilityEvent, ObjectError> {
+    let context = sealed
+        .header
+        .child_context
+        .as_ref()
+        .ok_or(codec::CodecError::Invalid(
+            "visibility event has no public semantic envelope",
+        ))?;
+    let Some(ChildSemantic::Visibility {
+        event_id,
+        target,
+        parent,
+        key_epoch,
+        selection_lineage,
+    }) = context.semantic.as_ref()
+    else {
+        return Err(codec::CodecError::Invalid("visibility semantic kind mismatch").into());
+    };
+    let bytes = open_bytes(sealed, ObjectKind::Visibility, locator, epoch_key)?;
+    let event = VisibilityEvent::from_private_canonical(
+        &bytes,
+        visibility::VisibilitySemanticFields {
+            version: sealed.header.version,
+            event_id: *event_id,
+            target: *target,
+            grant_id: context.grant_id,
+            scope: context.scope,
+            key_epoch: *key_epoch,
+            selection_lineage: *selection_lineage,
+            grant_commitment: context.grant_commitment,
+            parent_manifest: context.head_manifest,
+            parent_generation: context.head_generation,
+            parent: *parent,
+        },
+    )?;
+    if *key_epoch != sealed.header.key_epoch
+        || context.semantic_digest(sealed.header.version, sealed.header.kind) != Some(event.hash())
+    {
+        return Err(codec::CodecError::Invalid("visibility semantic digest mismatch").into());
+    }
+    Ok(event)
 }
 
 #[cfg(test)]
@@ -1542,6 +2243,13 @@ mod tests {
 
     fn head_signer() -> SigningKey {
         SigningKey::from_seed(&SymmetricKey::new([0x44; 32]))
+    }
+
+    fn authorization(marker: u8) -> AuthorizationRef {
+        AuthorizationRef {
+            locator: Locator::from_bytes([marker; 32]),
+            commitment: Digest::from_bytes([marker.saturating_add(1); 32]),
+        }
     }
 
     fn header(kind: ObjectKind, epoch: u32, generation: u64) -> ObjectHeader {
@@ -1639,11 +2347,11 @@ mod tests {
             &Sample(vec![]),
         )
         .unwrap();
-        let result: Result<Sample, _> = open(&sealed, ObjectKind::Revision, locator, &key);
+        let result: Result<Sample, _> = open(&sealed, ObjectKind::Attachment, locator, &key);
         assert_eq!(
             result.unwrap_err(),
             ObjectError::WrongKind {
-                expected: ObjectKind::Revision,
+                expected: ObjectKind::Attachment,
                 found: ObjectKind::CatalogSlot
             }
         );
@@ -1679,7 +2387,7 @@ mod tests {
         let key = SymmetricKey::new([1; 32]);
         let locator = Locator::from_bytes([2; 32]);
         let sealed = seal(
-            header(ObjectKind::Revision, 3, 0),
+            header(ObjectKind::Attachment, 3, 0),
             locator,
             &key,
             Profile::PowerOfTwo,
@@ -1688,11 +2396,36 @@ mod tests {
         )
         .unwrap();
         let forged = SealedObject {
-            header: header(ObjectKind::Revision, 4, 0),
+            header: header(ObjectKind::Attachment, 4, 0),
             ..sealed
         };
-        let result: Result<Sample, _> = open(&forged, ObjectKind::Revision, locator, &key);
+        let result: Result<Sample, _> = open(&forged, ObjectKind::Attachment, locator, &key);
         assert!(matches!(result, Err(ObjectError::Aead(_))));
+    }
+
+    /// Binary regression for the pre-v8 epoch-substitution shape: a semantic child
+    /// has one epoch claim, and its enclosing header must repeat that exact
+    /// value or fail canonical decoding before storage authorization.
+    #[test]
+    fn v8_rejects_the_pre_v8_child_epoch_substitution_shape() {
+        let malformed = ObjectHeader::new(
+            Version::CURRENT,
+            ObjectKind::Revision,
+            4,
+            Discriminator::from_id([0x31; 16]),
+        )
+        .with_child_context(ChildContext {
+            anchor: Locator::from_bytes([0x32; 32]),
+            scope: TEST_SCOPE,
+            head_manifest: Digest::from_bytes([0x33; 32]),
+            head_generation: 8,
+            grant_id: crate::ids::ROOT_GRANT_ID,
+            grant_commitment: Digest::from_bytes([0x34; 32]),
+            semantic: Some(
+                ChildSemantic::revision(RevisionId::from_bytes([0x35; 16]), &[], 3, 7).unwrap(),
+            ),
+        });
+        assert!(ObjectHeader::from_canonical(&malformed.to_canonical()).is_err());
     }
 
     #[test]
@@ -1702,7 +2435,7 @@ mod tests {
         let mut lengths = std::collections::BTreeSet::new();
         for length in [0usize, 1, 100, 2000, 3500] {
             let sealed = seal(
-                header(ObjectKind::Revision, 0, 0),
+                header(ObjectKind::Attachment, 0, 0),
                 locator,
                 &key,
                 Profile::PowerOfTwo,
@@ -1724,7 +2457,7 @@ mod tests {
         let key = SymmetricKey::new([5; 32]);
         let locator = Locator::from_bytes([6; 32]);
         let large = seal(
-            header(ObjectKind::Revision, 0, 0),
+            header(ObjectKind::Attachment, 0, 0),
             locator,
             &key,
             Profile::PowerOfTwo,
@@ -1733,7 +2466,7 @@ mod tests {
         )
         .unwrap();
         let small = seal(
-            header(ObjectKind::Revision, 0, 1),
+            header(ObjectKind::Attachment, 0, 1),
             locator,
             &key,
             Profile::PowerOfTwo,
@@ -1751,7 +2484,7 @@ mod tests {
         let sealed = seal(
             ObjectHeader::new(
                 Version::CURRENT,
-                ObjectKind::Revision,
+                ObjectKind::CatalogSlot,
                 2,
                 Discriminator::from_id(RevisionId::from_bytes([4; 16]).to_bytes()),
             ),
@@ -1821,6 +2554,7 @@ mod tests {
         .unwrap();
         let next = previous.advance(|state| {
             state.heads = vec![Digest::from_bytes([0x77; 32])];
+            state.authorization = Some(authorization(0x80));
         });
         let next_sealed = reseal_head(
             locator,
@@ -1868,6 +2602,7 @@ mod tests {
         let next = previous.advance(|state| {
             state.heads = vec![Digest::from_bytes([0x78; 32])];
             state.visibility_tip = Some(Digest::from_bytes([0x79; 32]));
+            state.authorization = Some(authorization(0x81));
         });
 
         assert!(
@@ -1900,7 +2635,10 @@ mod tests {
         )
         .unwrap();
         let previous_tip = Digest::from_bytes([0x69; 32]);
-        let previous = genesis.advance(|state| state.heads = vec![previous_tip]);
+        let previous = genesis.advance(|state| {
+            state.heads = vec![previous_tip];
+            state.authorization = Some(authorization(0x82));
+        });
         let previous_sealed = reseal_head(
             locator,
             &locator_key,
@@ -1928,7 +2666,9 @@ mod tests {
         let next = previous.advance(|state| {
             state.heads = vec![snapshot];
             state.key_epoch = 1;
+            state.selection_lineage = 1;
             state.cutover = Some(cutover.clone());
+            state.authorization = Some(authorization(0x83));
         });
         let rotated = reseal_head(
             locator,
@@ -2039,6 +2779,7 @@ mod tests {
                     .as_secs()
                     .saturating_sub(Duration::from_days(1).as_secs()),
             );
+            state.authorization = Some(authorization(0x84));
         });
         let next_sealed = reseal_head(
             locator,
@@ -2105,9 +2846,13 @@ mod tests {
             RequestNonce::from_bytes([0xEE; 16]),
             manifest.witness_anchor,
             manifest.key_epoch,
+            manifest.selection_lineage,
+            manifest.policy_epoch,
+            manifest.revocation_epoch,
             manifest.effective_expiry,
             manifest.absolute_max_expiry,
             manifest.transition,
+            manifest.authorization,
             manifest.authority_commitment,
             manifest.authorizer,
             &head_signer(),
@@ -2147,6 +2892,7 @@ mod tests {
         let next = previous.advance(|state| {
             state.witnesses = vec![receipt.clone()];
             state.witness_anchor = Some(predecessor.commitment());
+            state.authorization = Some(authorization(0x85));
         });
         let sealed = reseal_head(
             locator,
@@ -2169,6 +2915,7 @@ mod tests {
             forged.manifest_digest = Digest::from_bytes([0xEF; 32]);
             state.witnesses = vec![forged];
             state.witness_anchor = Some(Digest::from_bytes([0xEF; 32]));
+            state.authorization = Some(authorization(0x86));
         });
         assert!(
             reseal_head(

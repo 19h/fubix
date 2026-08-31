@@ -579,7 +579,7 @@ mod status {
 
 /// Answers one outstanding request.
 ///
-/// `response_status` is [`status::OK`] with a body, [`status::UNREACHABLE`] when
+/// `response_status` is `status::OK` with a body, `status::UNREACHABLE` when
 /// the service could not be reached, or an HTTP status code.
 ///
 /// # Safety
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn operations_against_a_missing_engine_fail_rather_than_panic() {
-        let (link, len) = bytes_of("v6/nonsense");
+        let (link, len) = bytes_of("v8/nonsense");
         // SAFETY: the pointer addresses a live string literal.
         assert_eq!(unsafe { fubix_op_open(4242, link, len) }, 0);
         let error = text(fubix_take_error());

@@ -43,11 +43,20 @@ pub struct ObjectRecord {
     pub payload_len: u32,
     /// Stable current-management anchor for a child object.
     pub control_anchor: Option<fubix_proto::ids::Locator>,
-    /// Number of revision/visibility permits ever issued for this Drop.
-    ///
-    /// Reservations are monotonic, including abandoned creates, so concurrency
-    /// cannot oversubscribe the protocol traversal budget.
+    /// Number of revision/visibility objects selected into committed history.
     pub history_objects: u32,
+    /// Unexpired revision/visibility reservations not yet selected by a Head CAS.
+    pub pending_history_objects: u32,
+    /// Persisted immutable children currently attributed to this Drop.
+    pub child_objects: u32,
+    /// Bytes in persisted immutable children.
+    pub child_bytes: u64,
+    /// Authorized but not yet persisted immutable children.
+    pub pending_child_objects: u32,
+    /// Bytes reserved by authorized but not yet persisted immutable children.
+    pub pending_child_bytes: u64,
+    /// Whether an authorized whole-Drop deletion has frozen new mutations.
+    pub deleting: bool,
 }
 
 impl ObjectRecord {
@@ -81,7 +90,7 @@ impl ObjectRecord {
 
 impl Encode for ObjectRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(10);
+        let mut map = writer.map(16);
         self.kind.encode(map.key(1));
         map.key(2).uint(self.generation);
         self.created_at.encode(map.key(3));
@@ -101,6 +110,12 @@ impl Encode for ObjectRecord {
             Some(locator) => locator.encode(map.key(9)),
         }
         map.key(10).uint(u64::from(self.history_objects));
+        map.key(11).uint(u64::from(self.pending_history_objects));
+        map.key(12).uint(u64::from(self.child_objects));
+        map.key(13).uint(self.child_bytes);
+        map.key(14).uint(u64::from(self.pending_child_objects));
+        map.key(15).uint(self.pending_child_bytes);
+        map.key(16).bool(self.deleting);
         map.finish();
     }
 }
@@ -121,6 +136,12 @@ impl Decode for ObjectRecord {
         let payload_len = map.key(8)?.u32()?;
         let control_anchor = map.key(9)?.option(fubix_proto::ids::Locator::decode)?;
         let history_objects = map.key(10)?.u32()?;
+        let pending_history_objects = map.key(11)?.u32()?;
+        let child_objects = map.key(12)?.u32()?;
+        let child_bytes = map.key(13)?.uint()?;
+        let pending_child_objects = map.key(14)?.u32()?;
+        let pending_child_bytes = map.key(15)?.uint()?;
+        let deleting = map.key(16)?.bool()?;
         map.end()?;
         Ok(Self {
             kind,
@@ -133,6 +154,12 @@ impl Decode for ObjectRecord {
             payload_len,
             control_anchor,
             history_objects,
+            pending_history_objects,
+            child_objects,
+            child_bytes,
+            pending_child_objects,
+            pending_child_bytes,
+            deleting,
         })
     }
 }
@@ -480,6 +507,12 @@ mod tests {
             payload_len: 4096,
             control_anchor: None,
             history_objects: 0,
+            pending_history_objects: 0,
+            child_objects: 0,
+            child_bytes: 0,
+            pending_child_objects: 0,
+            pending_child_bytes: 0,
+            deleting: false,
         }
     }
 

@@ -15,7 +15,7 @@ use crate::codec::{self, Decode, Encode, Reader, Writer};
 use crate::crypto::hpke::KemId;
 
 /// The protocol version implemented by this crate.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// An algorithm suite identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -24,7 +24,7 @@ pub enum Suite {
     /// Classical suite: `DHKEM(X25519, HKDF-SHA256)`, HKDF-SHA-256,
     /// XChaCha20-Poly1305, Ed25519, BLAKE3.
     ///
-    /// The protocol v6 default. Post-quantum confidentiality is *not* claimed.
+    /// The protocol v8 default. Post-quantum confidentiality is *not* claimed.
     #[default]
     Classical = 1,
 

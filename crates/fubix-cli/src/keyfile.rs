@@ -27,6 +27,7 @@ use fubix_proto::codec::{Decode, Encode, Reader, Writer};
 use fubix_proto::crypto::{SymmetricKey, aead, random};
 use fubix_proto::keys::{RecoveryKey, passphrase_wrapping_key};
 use fubix_proto::recovery;
+use zeroize::Zeroizing;
 
 use crate::error::{CliError, Result};
 
@@ -40,18 +41,18 @@ pub(crate) const WRAP_MEMORY_KIB: u32 = 256 * 1024;
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) const WRAP_PASSES: u32 = 3;
 
-const WRAP_AAD: &[u8] = b"fubix/recovery-keyfile-v6";
+const MAX_KEYFILE_BYTES: u64 = 4096;
 
 /// A Recovery Key as it is stored on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeyFile {
     /// Stored in the clear, protected only by file permissions.
-    Plain { encoded: String },
+    Plain { encoded: Zeroizing<String> },
     /// Wrapped under a passphrase.
     Wrapped {
         salt: [u8; 16],
         profile: KdfProfile,
-        sealed: Vec<u8>,
+        sealed: Zeroizing<Vec<u8>>,
     },
 }
 
@@ -111,7 +112,7 @@ impl Decode for KeyFile {
         let value = map.key(2)?;
         let file = match tag {
             1 => Self::Plain {
-                encoded: value.text_max(256)?.to_owned(),
+                encoded: Zeroizing::new(value.text_max(256)?.to_owned()),
             },
             2 => {
                 let mut inner = value.map()?;
@@ -124,7 +125,7 @@ impl Decode for KeyFile {
                         ));
                     }
                 };
-                let sealed = inner.key(3)?.bytes_max(256)?.to_vec();
+                let sealed = Zeroizing::new(inner.key(3)?.bytes_max(256)?.to_vec());
                 inner.end()?;
                 Self::Wrapped {
                     salt,
@@ -147,7 +148,7 @@ impl Decode for KeyFile {
 pub(crate) fn write(path: &Path, key: &RecoveryKey, passphrase: Option<&str>) -> Result<()> {
     let file = match passphrase {
         None => KeyFile::Plain {
-            encoded: recovery::encode(key),
+            encoded: Zeroizing::new(recovery::encode(key)),
         },
         Some(phrase) => {
             let salt = random::random_array::<16>()?;
@@ -158,37 +159,41 @@ pub(crate) fn write(path: &Path, key: &RecoveryKey, passphrase: Option<&str>) ->
             KeyFile::Wrapped {
                 salt,
                 profile,
-                sealed: aead::seal(&wrapping, WRAP_AAD, key.expose())?,
+                sealed: Zeroizing::new(aead::seal(
+                    &wrapping,
+                    fubix_proto::labels::RECOVERY_KEYFILE_AAD,
+                    key.expose(),
+                )?),
             }
         }
     };
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    atomic_write(path, &file.to_canonical())
+    let encoded = Zeroizing::new(file.to_canonical());
+    atomic_write(path, &encoded)
 }
 
 /// Reads a Recovery Key from `path`, prompting for a passphrase if it is wrapped.
 pub(crate) fn read(path: &Path, passphrase: Option<&str>) -> Result<RecoveryKey> {
-    let bytes = read_regular_file(path)?;
+    let bytes = Zeroizing::new(read_regular_file(path)?);
     let file = KeyFile::from_canonical(&bytes).map_err(|_| CliError::KeyFileMalformed)?;
-    match file {
-        KeyFile::Plain { encoded } => recovery::decode(&encoded).map_err(CliError::from),
+    match &file {
+        KeyFile::Plain { encoded } => recovery::decode(encoded).map_err(CliError::from),
         KeyFile::Wrapped {
             salt,
             profile,
             sealed,
         } => {
-            let phrase = match passphrase {
+            let phrase = Zeroizing::new(match passphrase {
                 Some(phrase) => phrase.to_owned(),
                 None => rpassword::prompt_password("Passphrase for the key file: ")?,
-            };
+            });
             let (memory_kib, passes) = profile.parameters();
-            let wrapping = passphrase_wrapping_key(&phrase, &salt, memory_kib, passes)
+            let wrapping = passphrase_wrapping_key(&phrase, salt, memory_kib, passes)
                 .ok_or(CliError::Passphrase)?;
-            let opened =
-                aead::open(&wrapping, WRAP_AAD, &sealed).map_err(|_| CliError::Passphrase)?;
+            let opened = Zeroizing::new(
+                aead::open(&wrapping, fubix_proto::labels::RECOVERY_KEYFILE_AAD, sealed)
+                    .map_err(|_| CliError::Passphrase)?,
+            );
             let secret = SymmetricKey::from_slice(&opened).ok_or(CliError::KeyFileMalformed)?;
             Ok(RecoveryKey::from_secret(secret))
         }
@@ -197,7 +202,7 @@ pub(crate) fn read(path: &Path, passphrase: Option<&str>) -> Result<RecoveryKey>
 
 /// Whether a key file at `path` is passphrase-wrapped.
 pub(crate) fn is_wrapped(path: &Path) -> Result<bool> {
-    let bytes = read_regular_file(path)?;
+    let bytes = Zeroizing::new(read_regular_file(path)?);
     let file = KeyFile::from_canonical(&bytes).map_err(|_| CliError::KeyFileMalformed)?;
     Ok(matches!(file, KeyFile::Wrapped { .. }))
 }
@@ -224,15 +229,57 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = options.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_KEYFILE_BYTES {
         return Err(CliError::KeyFileMalformed);
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::KeyFileMalformed);
+        }
+    }
+    let capacity = usize::try_from(metadata.len()).map_err(|_| CliError::KeyFileMalformed)?;
+    let mut bytes = Vec::with_capacity(capacity);
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_KEYFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KEYFILE_BYTES {
+        return Err(CliError::KeyFileMalformed);
+    }
     Ok(bytes)
+}
+
+fn secure_parent(parent: &Path) -> Result<()> {
+    let existed = parent.exists();
+    if !existed {
+        std::fs::create_dir_all(parent)?;
+    }
+    for component in parent.ancestors() {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(component)?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+            return Err(CliError::KeyFileMalformed);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !existed {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let metadata = std::fs::symlink_metadata(parent)?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(CliError::KeyFileMalformed);
+        }
+    }
+    Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -240,7 +287,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    secure_parent(parent)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(CliError::KeyFileMalformed);
+    }
     let random = random::random_array::<16>()?;
     let mut suffix = String::with_capacity(32);
     for byte in random {
@@ -255,7 +305,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
@@ -276,10 +328,30 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn private_path(directory: &tempfile::TempDir, name: &str) -> PathBuf {
+        let parent = directory.path().join("private");
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        parent.join(name)
+    }
+
+    fn write_fixture(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn a_plain_key_file_round_trips() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
+        let path = private_path(&directory, "recovery.key");
         let key = RecoveryKey::generate().unwrap();
 
         write(&path, &key, None).unwrap();
@@ -290,7 +362,7 @@ mod tests {
     #[test]
     fn a_wrapped_key_file_needs_its_passphrase() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
+        let path = private_path(&directory, "recovery.key");
         let key = RecoveryKey::generate().unwrap();
 
         // Cheap parameters: the property under test is the wrapping, not its cost.
@@ -299,9 +371,15 @@ mod tests {
         let file = KeyFile::Wrapped {
             salt,
             profile: KdfProfile::Desktop,
-            sealed: aead::seal(&wrapping, WRAP_AAD, key.expose()).unwrap(),
+            sealed: aead::seal(
+                &wrapping,
+                fubix_proto::labels::RECOVERY_KEYFILE_AAD,
+                key.expose(),
+            )
+            .unwrap()
+            .into(),
         };
-        std::fs::write(&path, file.to_canonical()).unwrap();
+        write_fixture(&path, &file.to_canonical());
 
         assert!(is_wrapped(&path).unwrap());
         assert_eq!(
@@ -317,15 +395,15 @@ mod tests {
     #[test]
     fn a_malformed_key_file_is_reported_rather_than_guessed() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
-        std::fs::write(&path, b"not a key file").unwrap();
+        let path = private_path(&directory, "recovery.key");
+        write_fixture(&path, b"not a key file");
         assert!(matches!(read(&path, None), Err(CliError::KeyFileMalformed)));
     }
 
     #[test]
     fn an_unknown_kdf_profile_is_rejected_before_derivation() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
+        let path = private_path(&directory, "recovery.key");
         let mut writer = Writer::new();
         let mut outer = writer.map(2);
         outer.key(1).uint(2);
@@ -335,7 +413,7 @@ mod tests {
         wrapped.key(3).bytes(&[0; 48]);
         wrapped.finish();
         outer.finish();
-        std::fs::write(&path, writer.into_vec()).unwrap();
+        write_fixture(&path, &writer.into_vec());
 
         assert!(matches!(
             read(&path, Some("irrelevant")),
@@ -349,8 +427,8 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("real.key");
-        let link = directory.path().join("recovery.key");
+        let target = private_path(&directory, "real.key");
+        let link = private_path(&directory, "recovery.key");
         write(&target, &RecoveryKey::generate().unwrap(), None).unwrap();
         symlink(&target, &link).unwrap();
 
@@ -363,7 +441,7 @@ mod tests {
     fn key_files_are_owner_only() {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
+        let path = private_path(&directory, "recovery.key");
         write(&path, &RecoveryKey::generate().unwrap(), None).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -372,19 +450,94 @@ mod tests {
     #[test]
     fn a_wrapped_file_contains_no_recovery_key_material() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("recovery.key");
+        let path = private_path(&directory, "recovery.key");
         let key = RecoveryKey::generate().unwrap();
         let salt = [1u8; 16];
         let wrapping = passphrase_wrapping_key("phrase", &salt, 1024, 1).unwrap();
         let file = KeyFile::Wrapped {
             salt,
             profile: KdfProfile::Desktop,
-            sealed: aead::seal(&wrapping, WRAP_AAD, key.expose()).unwrap(),
+            sealed: aead::seal(
+                &wrapping,
+                fubix_proto::labels::RECOVERY_KEYFILE_AAD,
+                key.expose(),
+            )
+            .unwrap()
+            .into(),
         };
-        std::fs::write(&path, file.to_canonical()).unwrap();
+        write_fixture(&path, &file.to_canonical());
 
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(32).any(|window| window == key.expose()));
         assert!(!String::from_utf8_lossy(&raw).contains(&recovery::encode(&key)));
+    }
+
+    #[test]
+    fn an_oversized_key_file_is_rejected_before_decoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = private_path(&directory, "oversized.key");
+        let oversized = usize::try_from(MAX_KEYFILE_BYTES)
+            .unwrap()
+            .saturating_add(1);
+        write_fixture(&path, &vec![0u8; oversized]);
+
+        assert!(matches!(read(&path, None), Err(CliError::KeyFileMalformed)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_file_permissions_are_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = private_path(&directory, "shared.key");
+        std::fs::write(&path, b"not relevant").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(matches!(read(&path, None), Err(CliError::KeyFileMalformed)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_shared_parent_is_refused_without_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("recovery.key");
+
+        assert!(matches!(
+            write(&path, &RecoveryKey::generate().unwrap(), None),
+            Err(CliError::KeyFileMalformed)
+        ));
+        assert_eq!(
+            std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_is_never_used_for_writes() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let real_parent = directory.path().join("real");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let linked_parent = directory.path().join("linked");
+        symlink(&real_parent, &linked_parent).unwrap();
+
+        assert!(matches!(
+            write(
+                &linked_parent.join("recovery.key"),
+                &RecoveryKey::generate().unwrap(),
+                None,
+            ),
+            Err(CliError::KeyFileMalformed)
+        ));
+        assert!(!real_parent.join("recovery.key").exists());
     }
 }

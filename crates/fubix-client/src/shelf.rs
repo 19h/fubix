@@ -710,7 +710,7 @@ fn slot_authority(roots: &RootKeys, address: SlotAddress) -> AuthoritySeed {
     AuthoritySeed::from_secret(kdf::derive::<32>(
         &roots.locator,
         &[
-            b"fubix/catalog-authority-v6",
+            fubix_proto::labels::CATALOG_AUTHORITY_SEED,
             &address.epoch.to_be_bytes(),
             &address.index.to_be_bytes(),
         ],
@@ -748,7 +748,7 @@ pub fn export(shelf: &Shelf, key: &SymmetricKey) -> Result<Vec<u8>> {
     let padded = fubix_proto::padding::pad(Profile::PowerOfTwo, &framed)?;
     Ok(fubix_proto::crypto::aead::seal(
         key,
-        b"fubix/shelf-export-v6",
+        fubix_proto::labels::SHELF_EXPORT_AAD,
         &padded,
     )?)
 }
@@ -763,7 +763,7 @@ pub fn import(
     profile: ShelfProfile,
     roots: Option<RootKeys>,
 ) -> Result<Shelf> {
-    let padded = fubix_proto::crypto::aead::open(key, b"fubix/shelf-export-v6", bytes)
+    let padded = fubix_proto::crypto::aead::open(key, fubix_proto::labels::SHELF_EXPORT_AAD, bytes)
         .map_err(|_| ClientError::ShelfCorrupt)?;
     let framed = fubix_proto::padding::unpad(&padded).map_err(|_| ClientError::ShelfCorrupt)?;
     let plaintext =

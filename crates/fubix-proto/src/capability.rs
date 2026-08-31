@@ -46,7 +46,7 @@ use std::collections::BTreeMap;
 use data_encoding::BASE64URL_NOPAD;
 
 use crate::codec::{self, Decode, Encode, Reader, Writer};
-use crate::crypto::{Secret, SymmetricKey, hash, random};
+use crate::crypto::{Secret, SymmetricKey, VerifyingKey, hash, random};
 use crate::ids::{DropScope, GrantId, Locator};
 use crate::keys::{AuthoritySeed, ContentRoot, DropRoot, LocatorKey};
 use crate::labels;
@@ -57,7 +57,7 @@ use crate::suite::Version;
 const CHECKSUM_LEN: usize = 4;
 
 /// Route prefix of a capability link fragment.
-pub const FRAGMENT_PREFIX: &str = "v6/";
+pub const FRAGMENT_PREFIX: &str = "v8/";
 
 /// Largest number of epoch keys a single capability may carry.
 pub const MAX_EPOCH_KEYS: usize = 64;
@@ -236,6 +236,11 @@ pub struct Capability {
     pub version: Version,
     /// The Drop scope nonce, needed to reproduce the Persona.
     pub scope: DropScope,
+    /// Immutable trust anchor for Head authorization replay. A clean client
+    /// accepts a generation-one Head only when it is signed by this exact key.
+    /// Without this pin, a writer who knows the locator and content keys could
+    /// substitute a fully self-consistent Drop rooted in its own authority.
+    pub genesis_authority: VerifyingKey,
     /// What this holder may do. The server enforces the same set against the
     /// registered authorization key; this copy exists so the client can refuse an
     /// operation locally rather than learning about it from a rejection.
@@ -254,9 +259,11 @@ impl Capability {
         root: DropRoot,
         authority: AuthoritySeed,
     ) -> Self {
+        let genesis_authority = authority.public();
         Self {
             version,
             scope,
+            genesis_authority,
             rights: Rights::CONTROLLER,
             content: ContentAccess::Root(root),
             authority: Some(AuthorityGrant {
@@ -297,6 +304,7 @@ impl Capability {
         Ok(Self {
             version: self.version,
             scope: self.scope,
+            genesis_authority: self.genesis_authority,
             rights: Rights::READER,
             content: ContentAccess::Scoped {
                 locator_key,
@@ -404,6 +412,7 @@ impl fmt::Debug for Capability {
         f.debug_struct("Capability")
             .field("version", &self.version)
             .field("scope", &self.scope)
+            .field("genesis_authority", &self.genesis_authority)
             .field("rights", &self.rights)
             .field("tier", &self.tier())
             .field("content", &self.content)
@@ -414,7 +423,7 @@ impl fmt::Debug for Capability {
 
 impl Encode for Capability {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(6);
+        let mut map = writer.map(7);
         self.version.encode(map.key(1));
         self.scope.encode(map.key(2));
         self.rights.encode(map.key(3));
@@ -454,6 +463,7 @@ impl Encode for Capability {
                 }
             }
         }
+        self.genesis_authority.encode(map.key(7));
         map.finish();
     }
 }
@@ -509,6 +519,7 @@ impl Decode for Capability {
                 Ok(AuthorityGrant { grant, seed })
             })?
         };
+        let genesis_authority = VerifyingKey::decode(map.key(7)?)?;
         map.end()?;
 
         if authority.is_none() && rights.intersects(Rights::MUTATING) {
@@ -516,9 +527,18 @@ impl Decode for Capability {
                 "capability claims mutating rights without authorization material",
             ));
         }
+        if authority.as_ref().is_some_and(|authority| {
+            authority.grant == crate::ids::ROOT_GRANT_ID
+                && authority.seed.public() != genesis_authority
+        }) {
+            return Err(codec::CodecError::Invalid(
+                "root capability does not match its pinned genesis authority",
+            ));
+        }
         Ok(Self {
             version,
             scope,
+            genesis_authority,
             rights,
             content,
             authority,
@@ -545,7 +565,7 @@ mod tests {
     fn owner_capability_round_trips_through_a_link() {
         let capability = owner();
         let link = capability.to_link("https://drop.example");
-        assert!(link.starts_with("https://drop.example/#v6/"));
+        assert!(link.starts_with("https://drop.example/#v8/"));
         assert_eq!(Capability::parse(&link).unwrap(), capability);
         assert_eq!(
             Capability::parse(&capability.to_fragment()).unwrap(),
@@ -592,6 +612,10 @@ mod tests {
             "a read link must not retain the root"
         );
         assert!(matches!(reader.content, ContentAccess::Scoped { .. }));
+        assert_eq!(
+            reader.genesis_authority, capability.genesis_authority,
+            "attenuation must preserve the immutable Head trust root"
+        );
     }
 
     #[test]
@@ -645,7 +669,7 @@ mod tests {
             Capability::parse("v2/!!!!"),
             Err(CapabilityError::NotACapability)
         );
-        assert_eq!(Capability::parse("v6/!!!!"), Err(CapabilityError::Encoding));
+        assert_eq!(Capability::parse("v8/!!!!"), Err(CapabilityError::Encoding));
     }
 
     /// §10.4: neither channel alone is sufficient.
@@ -655,6 +679,7 @@ mod tests {
         let capability = Capability {
             version: Version::CURRENT,
             scope: DropScope::random().unwrap(),
+            genesis_authority: owner().genesis_authority,
             rights: Rights::READER,
             content: ContentAccess::SplitHalf(first),
             authority: None,
@@ -692,6 +717,7 @@ mod tests {
         let capability = Capability {
             version: Version::CURRENT,
             scope: secrets.scope,
+            genesis_authority: secrets.authority.public(),
             rights: Rights::READER,
             content: ContentAccess::Scoped {
                 locator_key: secrets.root.locator_key(),
@@ -730,6 +756,16 @@ mod tests {
         let fragment = forged.to_fragment();
         assert!(matches!(
             Capability::parse(&fragment),
+            Err(CapabilityError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_root_capability_cannot_name_a_different_genesis_authority() {
+        let mut forged = owner();
+        forged.genesis_authority = owner().genesis_authority;
+        assert!(matches!(
+            Capability::parse(&forged.to_fragment()),
             Err(CapabilityError::Malformed(_))
         ));
     }

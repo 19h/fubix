@@ -1,53 +1,63 @@
-# Protocol v6 implementation map
+# Protocol v8 implementation map
 
 This document describes the source currently in this workspace. Earlier
-architectures and audits are historical input. The disposition of every v5
-finding is recorded in
-[`FUBIX-v6-SECURITY-DISPOSITION.md`](FUBIX-v6-SECURITY-DISPOSITION.md).
+protocol and review artifacts remain historical evidence. The disposition of
+every v7 finding is recorded in
+[`FUBIX-v8-SECURITY-DISPOSITION.md`](FUBIX-v8-SECURITY-DISPOSITION.md); the
+normative security transition is [`PROTOCOL-v8.md`](PROTOCOL-v8.md).
 
 ## Load-bearing invariants
 
 | Invariant | Enforcement | Regression evidence |
 |---|---|---|
-| Semantic Head pointers name exact durable children | A semantic CAS consumes one persisted child permit and one persisted `HeadTransition` permit. The certificate binds the exact child bytes, before/after tips, visibility parent, predecessor manifest/generation, authorizing Grant, epoch, and previous certificate. | transition relation unit tests; arbitrary-tip, parentless, incomplete-merge, stale-visibility, broken-chain, and rollback rejection; client protocol tests |
-| Clean clients verify the whole semantic ledger | The signed Head manifest commits to the newest content-addressed transition. Opening walks to genesis, verifies every certificate and exact sealed child, and rejects gaps or mismatches. | clean reopen, rollback, transition-chain, and exact-child tests |
-| Every reachable tip set remains escapable | `MAX_PARENTS == MAX_HEADS == 32`; merge and rotation require every current tip as a parent. | exact 32-tip merge and rotation tests |
-| Long-lived history is resource-bounded before client traversal | The store monotonically reserves at most 2,048 Revision/Visibility objects per Drop, including abandoned authorized writes. Client traversal uses the same bound. | object 2,049 rejection and finite adversarial model |
-| Post-cutover scoped reads cannot be bricked by old targets | A current-epoch visibility event targeting authenticated pre-cutover history remains valid, but has no effect on a scoped view whose retained revision set excludes that target. Full-root history still validates it. | `post_cutover_visibility_of_old_history_keeps_scoped_links_usable` |
-| Delegation requires consent and reconstructible evidence | A Grant binds version, Drop target, wrapped capability scope, attribution mode, current epoch, parent, grantor Persona, recipient acceptance, validity, rights, and depth. Its complete countersigned body is a content-addressed `GrantEnvelope` child persisted before Head delegation. | Grant mismatch/validity/attribution tests and end-to-end editor grant test |
-| There is one authoritative ACL view | Every Head manifest commits to the exact canonical service ACL. Every non-root entry names a verified persisted Grant envelope. Fetch rebuilds private Grant cache state from that ACL; encrypted cache divergence confers no authority. | authority commitment, envelope, ghost-authority, and divergent-cache tests/models |
-| Rights describe implemented operations | `TRANSFER` was removed. Delegation, revocation, rotation, merge, expiry, visibility, purge, and delete retain distinct signed operations and rights. | rights canonicalization and operation-label tests |
-| Immutable children never self-authorize | `ChildContext` and a two-phase durable permit bind the live anchor, manifest, generation, exact ciphertext, authorizer, right, expiry, and command. A reverse locator index finds and atomically consumes the one exact permit. | stale-anchor, invented-ACL, replay, and concurrent store invariants |
-| Idempotency cannot cross commands or tenants | Typed phase namespace plus full canonical command commitment gates replay; execution reloads durable records rather than trusting callers. | changed-field, cross-shard/tenant, purge replay, and killed-process tests |
-| Expiry and deletion remain fail-closed | Absolute lifetime never slides; child reads share the live anchor boundary; purge requires complete bounded signed target manifests. | lifetime, tombstone, anchored-child, purge, and durability suites |
-| Local key wrapping cannot select hostile costs or expose partial files | Wrapped keyfiles carry a closed KDF profile name. Reads use no-follow regular-file checks. Writes create an owner-only same-directory temporary file, fsync, atomically rename, and fsync the directory. | unknown-profile, symlink, permissions, round-trip, and wrong-passphrase tests |
-| Release quorum sees one immutable byte snapshot | The trusted verifier opens the distribution directory without following symlinks, snapshots one manifest/assets/signatures/keys into private owned trees, and verifies signatures and assets only there. | six release-policy regressions, including continuous manifest replacement and symlink refusal |
-| Public exposure is not implied by PoW | Create puzzles are locator/body/size/time bound, start at 20 bits, add up to eight size bits, and have fixed-cost verification. Non-loopback listeners are rejected until global storage/egress budgets and one-use admission exist. | admission substitution/transfer/size tests and public-listener config test |
-| Populated legacy state is never reinterpreted | Protocol, domain, endpoint, envelope, link, and store-schema namespaces are v6. | schema and legacy-envelope/capability rejection tests |
+| Child epoch has one authority | `ChildSemantic.key_epoch` is authenticated and the enclosing header must match. Store CAS compares persisted semantics, permit, transition, current manifest, and control state. | pre-v8 substitution decode test; honest-store stale-child-after-rotation test |
+| Selection lineage is exact | Head state/manifest, child semantics/body, permits, inventory, reservations, transition, and authorization intent all carry the lineage. Ordinary operations require equality; Rotation and Repair advance exactly once. | store lineage tests; executable and TLA+ models |
+| Repair/rotation is a linearization barrier | The Head transaction calls `quarantine_prior_lineage_permits`, releases prior reservations/accounting, and marks persisted prior-lineage children quarantined. | `repair_atomically_quarantines_every_prior_lineage_permit` |
+| Every Head mutation proves historical authority | A persisted `HeadAuthorization` binds exact signed predecessor/successor manifests, full predecessor ACL, both policy commitments, operation/right, authorizer, validity/revocation/ancestry, transition, and monotonic epochs. Store verification and consumption are atomic with CAS. | authority-laundering, expired/revoked/ancestor/stale-policy tests |
+| Clean clients do not trust server history authorization | `Capability.genesis_authority` is preserved by read attenuation and countersigned Grant delivery. `verify_authorization_chain` follows every proof below semantic Repair/Historical Import boundaries to that exact root signer and checks nondecreasing declared times. | client open/reopen suite; laundering and substituted-genesis regressions |
+| Manifest deltas are operation-exact | `manifest_delta_valid` permits only the cells and policy/epoch counters assigned to each closed `AuthorizedOperation`. | authorization unit suite and store transition tests |
+| Anchored repair cannot sign below known state | `open_for_repair` validates local, trusted-device, and independently witnessed checkpoints against the served predecessor before yielding the safe repair handle. `RepairEvidence` commits classified anchors and the exact quarantine interval. | withheld-newer-checkpoint integration test |
+| Unanchored repair makes no rollback claim | Separate `open_for_unanchored_destructive_recovery` and `repair_unanchored_destructive` APIs; the safe `repair` method is unavailable without anchors. | damaged-history recovery integration tests |
+| Quarantined material needs fresh import | `HeadHistoricalImport` is controller-only and creates a new parentless snapshot in the current epoch/lineage; it never revives an old permit or ciphertext. | `quarantined_history_requires_a_fresh_controller_import` |
+| Public/private topology cannot disagree | Revision and Visibility topology exists in authenticated `ChildSemantic`; dedicated open paths reconstruct and cross-check the encrypted object. | semantic mismatch and transition relation tests |
+| One semantic child cannot fund certificate spam | One transactional transition reservation exists per child and is released on success, cancellation, expiry, purge, quarantine, or deletion. | transition reservation and quarantine tests |
+| Every reachable tip set remains escapable | `MAX_PARENTS == MAX_HEADS == 32`; Merge and Rotation require every current tip as parent. | exact 32-tip merge and rotation tests |
+| Grant evidence proves scoped recipient consent | Complete signed Invitation, grantor offer, Invitation-key proof, fresh scoped-key proof, bounded times, one-use claim, and optional Audit Persona evidence are verified. | Grant signature-role, expiry, reuse, and chain tests |
+| There is one authoritative policy view | Every Head commits the canonical service ACL; every non-root entry names verified persisted Grant evidence. Policy and revocation epochs are signed and operation-monotonic. | authority commitment, ghost-authority, revocation, and proof tests |
+| Storage is resource-bounded | Pending permits expire; committed and pending history are separate; Drop/Grant byte/object/permit ceilings and controller reserves are transactional. | quota, expiry, collector, large-history, and model tests |
+| Whole-Drop deletion is inventory-driven | Delete freezes creates, consumes authoritative inventory, cancels permits/reservations, fences cross-shard locators, and buries Head only after counters and inventory are empty. | deletion, purge, tombstone, collision, and model tests |
+| Populated legacy state is never reinterpreted | Protocol, endpoint, envelope, link, local-state, release-manifest, store-schema, and cryptographic-domain namespaces are v8. | schema, label uniqueness/suffix, envelope/link, and release tests |
 
 ## Protocol and deployment truth
 
-- `PROTOCOL_VERSION` is 6. Pre-v6 links, objects, requests, local state, and
-  populated stores are rejected; no automatic migration exists.
-- The service sees the clear control anchor, selected opaque revision digests,
-  visibility tip, authority topology, coarse times, and padded sizes. It does not
-  receive plaintext or secret locator/content keys.
+- `PROTOCOL_VERSION` and the store schema are 8. Pre-v8 links, objects,
+  requests, local state, release manifests, and populated stores are rejected;
+  no automatic migration exists.
+- The service sees the control anchor, exact within-Drop membership and public
+  topology, current selections, scoped authority graph, coarse times, and
+  padded sizes. It does not receive plaintext or secret locator/content keys.
+- Authorization proof time is a signed client assertion checked for chain
+  order and Grant validity, not an external trusted timestamp. Alternate valid
+  signed forks require independent checkpoints or witnesses to distinguish.
 - Direct HTTP(S) reveals source and timing. This repository supplies no Tor,
   onion, OHTTP, independent witness, independent builder, or separated-operator
   deployment.
+- Delete proves completion only to the honest active store. Signed exact
+  receipts, replica erasure, backup expiry, and recipient-copy erasure are not
+  implemented or remotely provable.
 - Browser code trusts its origin on every load. Native release verification is
-  meaningful only with an independently distributed trust policy and distinct
-  offline key custody.
-- The executable v6 model is output-compared. The pinned local TLC run exhausted
-  176,998,901 generated / 698,648 distinct states at depth 10 without a safety
-  violation. The ProVerif model is present but was not executable in this
-  workspace because the tool is not installed.
+  meaningful only with independently distributed policy and offline key
+  custody. Same-administration CI rebuild jobs are not independent trust roots.
+- The executable v8 model output matches its checked transcript. Checksum-pinned
+  TLC 1.8.0 completed 61,524,957 generated / 27,766 distinct states at depth 10
+  with no error. Checksum-pinned ProVerif 2.05 proves both supplied
+  proof-carrying authorization correspondence queries.
 
 ## Operational requirements outside unit tests
 
-Do not publicly expose the loopback service through a reverse proxy. A public
-profile remains blocked until persistent global storage and egress budgets,
-anonymous one-use or prepaid admission, and representative phone/browser/GPU/
-server measurements exist. Sensitive deployment also requires independent
-audit, artifact provenance, TLS/logging/backup/retention review, independent
-witnesses and pins, and independently published formal-tool runs.
+Do not expose the loopback service through a reverse proxy. A public profile
+remains blocked until persistent global storage and egress budgets, one-use or
+prepaid admission, and representative device measurements exist. Sensitive
+deployment also requires an independent audit, artifact provenance, TLS,
+logging, backup and retention review, independent witnesses and pins, and
+independently published formal-tool runs.

@@ -6,7 +6,7 @@
 //! 1. invite       delegate generates keys, signs an Invitation with its own
 //!                 authorization key, and hands it over out of band
 //! 2. offer        grantor seals content material to the Invitation's HPKE key
-//!                 and signs the canonical offer with its Persona
+//!                 and signs the canonical offer with its installed API key
 //! 3. countersign  delegate verifies the offer, signs its acceptance, and only
 //!                 then holds a usable capability
 //! ```
@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use fubix_proto::capability::{AuthorityGrant, Capability, ContentAccess};
-use fubix_proto::crypto::{Signature, SymmetricKey, hpke};
+use fubix_proto::crypto::{Signature, SymmetricKey, VerifyingKey, hpke, kdf};
 use fubix_proto::ids::{GrantId, InvitationId};
 use fubix_proto::keys::{AuthoritySeed, PersonaKeys};
 use fubix_proto::objects::{
@@ -108,28 +108,18 @@ impl Delegate {
     pub fn countersign(
         &self,
         offer: GrantOffer,
-        grantor_persona: Option<fubix_proto::crypto::VerifyingKey>,
-        grantor_signature: Option<Signature>,
+        grantor_signature: Signature,
         root_rights: Rights,
         now: Timestamp,
         persona: &PersonaKeys,
     ) -> Result<(Grant, Capability)> {
-        self.countersign_inner(
-            offer,
-            grantor_persona,
-            grantor_signature,
-            None,
-            root_rights,
-            now,
-            persona,
-        )
+        self.countersign_inner(offer, grantor_signature, None, root_rights, now, persona)
     }
 
     /// Verifies and accepts an offer descended from `parent`.
     pub fn countersign_subgrant(
         &self,
         offer: GrantOffer,
-        grantor_persona: fubix_proto::crypto::VerifyingKey,
         grantor_signature: Signature,
         parent: &Grant,
         now: Timestamp,
@@ -137,8 +127,7 @@ impl Delegate {
     ) -> Result<(Grant, Capability)> {
         self.countersign_inner(
             offer,
-            Some(grantor_persona),
-            Some(grantor_signature),
+            grantor_signature,
             Some(parent),
             parent.offer.rights,
             now,
@@ -146,24 +135,16 @@ impl Delegate {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "verification keeps every Grant-chain input explicit"
-    )]
     fn countersign_inner(
         &self,
         offer: GrantOffer,
-        grantor_persona: Option<fubix_proto::crypto::VerifyingKey>,
-        grantor_signature: Option<Signature>,
+        grantor_signature: Signature,
         parent: Option<&Grant>,
         root_rights: Rights,
         now: Timestamp,
         persona: &PersonaKeys,
     ) -> Result<(Grant, Capability)> {
-        if offer.delegate_api_public_key != self.invitation.api_public_key
-            || offer.invitation_id != self.invitation.invitation_id
-            || offer.version != self.invitation.version
-        {
+        if offer.invitation != self.invitation || offer.version != self.invitation.version {
             return Err(ClientError::Verification(
                 "this offer was not made to this invitation".into(),
             ));
@@ -171,22 +152,47 @@ impl Delegate {
         self.invitation.verify(now)?;
 
         let capabilities = offer.unwrap_capabilities(&self.hpke_private)?;
-        let acceptance = GrantAcceptance::sign(&offer, persona.signing_key(), now);
+        let delegate_authority = self.scoped_authority(capabilities.scope, offer.hash());
+        let content_persona =
+            (offer.attribution == AttributionMode::Audit).then_some(persona.signing_key());
+        let acceptance = GrantAcceptance::sign(
+            &offer,
+            &self.authority,
+            &delegate_authority,
+            content_persona,
+            now,
+        );
         let grant = Grant {
             offer,
             grantor_signature,
-            grantor_persona,
             acceptance,
         };
         grant.verify(parent, root_rights, now)?;
 
-        let capability = capability_from(&grant, &capabilities, &self.authority)?;
+        let capability = capability_from(&grant, &capabilities, &delegate_authority)?;
         Ok((grant, capability))
     }
 
     /// The delegate's authorization identity.
     pub const fn authority(&self) -> &AuthoritySeed {
         &self.authority
+    }
+
+    fn scoped_authority(
+        &self,
+        scope: fubix_proto::ids::DropScope,
+        offer: fubix_proto::crypto::Digest,
+    ) -> AuthoritySeed {
+        let root = SymmetricKey::new(*self.authority.expose());
+        let seed = kdf::derive::<32>(
+            &root,
+            &[
+                fubix_proto::labels::DELEGATE_API_SEED,
+                scope.as_bytes(),
+                offer.as_bytes(),
+            ],
+        );
+        AuthoritySeed::from_secret(seed)
     }
 }
 
@@ -205,6 +211,7 @@ fn capability_from(
     Ok(Capability {
         version: grant.offer.version,
         scope: capabilities.scope,
+        genesis_authority: capabilities.genesis_authority,
         rights: grant.offer.rights,
         content: ContentAccess::Scoped {
             locator_key: capabilities.locator_key.clone(),
@@ -272,6 +279,7 @@ pub fn make_offer(
     version: Version,
     grant_id: GrantId,
     scope: fubix_proto::ids::DropScope,
+    genesis_authority: VerifyingKey,
     locator_key: &fubix_proto::keys::LocatorKey,
     epoch_keys: &BTreeMap<u32, SymmetricKey>,
     attribution: AttributionMode,
@@ -279,13 +287,14 @@ pub fn make_offer(
     terms: &OfferTerms,
     available: Rights,
     content_key_epoch: u32,
-    grantor_persona: &PersonaKeys,
+    grantor_authority: &AuthoritySeed,
     now: Timestamp,
 ) -> Result<(GrantOffer, Signature)> {
     make_offer_inner(
         version,
         grant_id,
         scope,
+        genesis_authority,
         locator_key,
         epoch_keys,
         attribution,
@@ -293,7 +302,7 @@ pub fn make_offer(
         terms,
         available,
         content_key_epoch,
-        grantor_persona,
+        grantor_authority,
         now,
         None,
     )
@@ -308,6 +317,7 @@ pub fn make_suboffer(
     version: Version,
     grant_id: GrantId,
     scope: fubix_proto::ids::DropScope,
+    genesis_authority: VerifyingKey,
     locator_key: &fubix_proto::keys::LocatorKey,
     epoch_keys: &BTreeMap<u32, SymmetricKey>,
     attribution: AttributionMode,
@@ -315,7 +325,7 @@ pub fn make_suboffer(
     terms: &OfferTerms,
     available: Rights,
     content_key_epoch: u32,
-    grantor_persona: &PersonaKeys,
+    grantor_authority: &AuthoritySeed,
     now: Timestamp,
     parent: &Grant,
 ) -> Result<(GrantOffer, Signature)> {
@@ -334,6 +344,7 @@ pub fn make_suboffer(
         version,
         grant_id,
         scope,
+        genesis_authority,
         locator_key,
         epoch_keys,
         attribution,
@@ -341,7 +352,7 @@ pub fn make_suboffer(
         terms,
         available,
         content_key_epoch,
-        grantor_persona,
+        grantor_authority,
         now,
         Some(parent),
     )
@@ -355,6 +366,7 @@ fn make_offer_inner(
     version: Version,
     grant_id: GrantId,
     scope: fubix_proto::ids::DropScope,
+    genesis_authority: VerifyingKey,
     locator_key: &fubix_proto::keys::LocatorKey,
     epoch_keys: &BTreeMap<u32, SymmetricKey>,
     attribution: AttributionMode,
@@ -362,7 +374,7 @@ fn make_offer_inner(
     terms: &OfferTerms,
     available: Rights,
     content_key_epoch: u32,
-    grantor_persona: &PersonaKeys,
+    grantor_authority: &AuthoritySeed,
     now: Timestamp,
     parent: Option<&Grant>,
 ) -> Result<(GrantOffer, Signature)> {
@@ -383,6 +395,7 @@ fn make_offer_inner(
 
     let capabilities = WrappedCapabilities {
         scope,
+        genesis_authority,
         locator_key: locator_key.clone(),
         epochs,
         attribution,
@@ -396,11 +409,13 @@ fn make_offer_inner(
         terms.valid_until,
         terms.max_delegation_depth,
         invitation,
+        grantor_authority.public(),
+        now,
         parent.map(Grant::hash),
         content_key_epoch,
         &capabilities,
     )?;
-    let signature = grantor_persona.signing_key().sign(
+    let signature = grantor_authority.signing_key().sign(
         fubix_proto::labels::GRANT_OFFER_SIGNATURE,
         &fubix_proto::codec::Encode::to_canonical(&offer),
     );
@@ -436,7 +451,7 @@ mod tests {
 
     fn issue(
         secrets: &DropSecrets,
-        grantor: &PersonaKeys,
+        _grantor: &PersonaKeys,
         delegate: &Delegate,
         terms: &OfferTerms,
         available: Rights,
@@ -449,6 +464,7 @@ mod tests {
             Version::with_suite(delegate.invitation.version.suite),
             GrantId::from_bytes([7; 16]),
             secrets.scope,
+            secrets.authority.public(),
             &secrets.root.locator_key(),
             &epoch_keys,
             AttributionMode::Audit,
@@ -456,18 +472,11 @@ mod tests {
             terms,
             available,
             0,
-            grantor,
+            &secrets.authority,
             NOW,
         )?;
         let persona = PersonaKeys::from_seed(SymmetricKey::new([77; 32]));
-        delegate.countersign(
-            offer,
-            Some(grantor.public()),
-            Some(signature),
-            available,
-            NOW,
-            &persona,
-        )
+        delegate.countersign(offer, signature, available, NOW, &persona)
     }
 
     #[test]
@@ -482,6 +491,7 @@ mod tests {
 
         assert_eq!(capability.rights, Rights::EDITOR);
         assert_eq!(capability.scope, secrets.scope);
+        assert_eq!(capability.genesis_authority, secrets.authority.public());
         assert_eq!(capability.head_locator().unwrap(), secrets.head_locator());
         assert_eq!(
             capability.content.epoch_key(0).unwrap(),
@@ -491,7 +501,7 @@ mod tests {
 
         // The delegate holds its own authorization key, and it is not the grantor's.
         let authority = capability.authority.as_ref().unwrap();
-        assert_eq!(authority.seed.public(), delegate.invitation.api_public_key);
+        assert_ne!(authority.seed.public(), delegate.invitation.api_public_key);
         assert_ne!(authority.seed.public(), secrets.authority.public());
     }
 
@@ -499,7 +509,6 @@ mod tests {
     #[test]
     fn a_delegate_receives_only_the_named_epochs() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let delegate = delegate(3, Rights::READER, Suite::Classical);
         let mut terms = OfferTerms::read_only(later(1800), 2);
         terms.epochs = vec![2];
@@ -512,6 +521,7 @@ mod tests {
             Version::CURRENT,
             GrantId::from_bytes([8; 16]),
             secrets.scope,
+            secrets.authority.public(),
             &secrets.root.locator_key(),
             &epoch_keys,
             AttributionMode::Audit,
@@ -519,20 +529,13 @@ mod tests {
             &terms,
             Rights::CONTROLLER,
             2,
-            &grantor,
+            &secrets.authority,
             NOW,
         )
         .unwrap();
         let persona = PersonaKeys::from_seed(SymmetricKey::new([78; 32]));
         let (_, capability) = delegate
-            .countersign(
-                offer,
-                Some(grantor.public()),
-                Some(signature),
-                Rights::CONTROLLER,
-                NOW,
-                &persona,
-            )
+            .countersign(offer, signature, Rights::CONTROLLER, NOW, &persona)
             .unwrap();
 
         assert!(capability.content.epoch_key(2).is_ok());
@@ -568,7 +571,10 @@ mod tests {
         .unwrap();
 
         let parent_persona = PersonaKeys::from_seed(SymmetricKey::new([77; 32]));
-        assert_eq!(parent.acceptance.delegate_persona, parent_persona.public());
+        assert_eq!(
+            parent.acceptance.delegate_persona,
+            Some(parent_persona.public())
+        );
         let child_delegate = delegate(22, Rights::READER, Suite::Classical);
         let child_terms = OfferTerms::read_only(later(1800), 0);
         let mut epoch_keys = BTreeMap::new();
@@ -577,6 +583,7 @@ mod tests {
             Version::CURRENT,
             GrantId::from_bytes([22; 16]),
             secrets.scope,
+            parent_capability.genesis_authority,
             &secrets.root.locator_key(),
             &epoch_keys,
             AttributionMode::Audit,
@@ -584,21 +591,14 @@ mod tests {
             &child_terms,
             parent_capability.rights,
             0,
-            &parent_persona,
+            &parent_capability.authority.as_ref().unwrap().seed,
             NOW,
             &parent,
         )
         .unwrap();
         let child_persona = PersonaKeys::from_seed(SymmetricKey::new([88; 32]));
         let (child, capability) = child_delegate
-            .countersign_subgrant(
-                offer,
-                parent_persona.public(),
-                signature,
-                &parent,
-                NOW,
-                &child_persona,
-            )
+            .countersign_subgrant(offer, signature, &parent, NOW, &child_persona)
             .unwrap();
 
         assert_eq!(child.offer.parent_grant_hash, Some(parent.hash()));
@@ -648,7 +648,6 @@ mod tests {
     #[test]
     fn an_offer_for_another_invitation_is_refused() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let intended = delegate(6, Rights::READER, Suite::Classical);
         let interloper = delegate(7, Rights::READER, Suite::Classical);
         let terms = OfferTerms::read_only(later(1800), 0);
@@ -659,6 +658,7 @@ mod tests {
             Version::CURRENT,
             GrantId::from_bytes([9; 16]),
             secrets.scope,
+            secrets.authority.public(),
             &secrets.root.locator_key(),
             &epoch_keys,
             AttributionMode::Audit,
@@ -666,7 +666,7 @@ mod tests {
             &terms,
             Rights::CONTROLLER,
             0,
-            &grantor,
+            &secrets.authority,
             NOW,
         )
         .unwrap();
@@ -674,8 +674,7 @@ mod tests {
         assert!(matches!(
             interloper.countersign(
                 offer,
-                Some(grantor.public()),
-                Some(signature),
+                signature,
                 Rights::CONTROLLER,
                 NOW,
                 &PersonaKeys::from_seed(SymmetricKey::new([79; 32])),
@@ -687,7 +686,6 @@ mod tests {
     #[test]
     fn an_expired_invitation_cannot_be_used() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = PersonaKeys::from_seed(SymmetricKey::new([1; 32]));
         let delegate = delegate(8, Rights::READER, Suite::Classical);
         let mut epoch_keys = BTreeMap::new();
         epoch_keys.insert(0, secrets.root.epoch_key(0));
@@ -697,6 +695,7 @@ mod tests {
                 Version::CURRENT,
                 GrantId::from_bytes([9; 16]),
                 secrets.scope,
+                secrets.authority.public(),
                 &secrets.root.locator_key(),
                 &epoch_keys,
                 AttributionMode::Audit,
@@ -704,7 +703,7 @@ mod tests {
                 &terms,
                 Rights::CONTROLLER,
                 0,
-                &grantor,
+                &secrets.authority,
                 later(7200),
             )
             .is_err()

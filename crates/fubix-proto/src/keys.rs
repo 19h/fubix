@@ -4,12 +4,12 @@
 //!
 //! ```text
 //! R                <- 256 random bits, the Recovery Key
-//! PRK              = HKDF-Extract(salt = "drop-root-v6", IKM = R)
-//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v6",    32)
-//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v6", 32)
-//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v6",    32)
-//! K_device_root    = HKDF-Expand(PRK, "device-grants-v6",   32)
-//! K_check          = HKDF-Expand(PRK, "recovery-check-v6",  32)
+//! PRK              = HKDF-Extract(salt = "drop-root-v8", IKM = R)
+//! K_catalog        = HKDF-Expand(PRK, "catalog-aead-v8",    32)
+//! K_locator        = HKDF-Expand(PRK, "catalog-locator-v8", 32)
+//! K_persona_root   = HKDF-Expand(PRK, "persona-root-v8",    32)
+//! K_device_root    = HKDF-Expand(PRK, "device-grants-v8",   32)
+//! K_check          = HKDF-Expand(PRK, "recovery-check-v8",  32)
 //! ```
 //!
 //! The eight rules attached to that derivation in §8 are enforced by the *shape*
@@ -41,7 +41,7 @@
 //! single place where "which Drops are mine" is recorded.
 //!
 //! The Persona is the deliberate exception: §12 specifies it as
-//! `HKDF-Expand(K_persona_root, "drop-persona-v6" || D, 32)` so that a recovered
+//! `HKDF-Expand(K_persona_root, "drop-persona-v8" || D, 32)` so that a recovered
 //! Shelf reproduces the same signing identity, and therefore the same Sigil, that
 //! collaborators already recognise.
 
@@ -50,6 +50,7 @@ use core::fmt;
 use crate::crypto::{Digest, Secret, SigningKey, SymmetricKey, VerifyingKey, hash, kdf, random};
 use crate::ids::{DropScope, Locator};
 use crate::labels;
+use zeroize::Zeroizing;
 
 /// The client-owned 256-bit root secret.
 ///
@@ -86,7 +87,7 @@ impl RecoveryKey {
             locator: kdf::expand::<32>(&prk, &[labels::CATALOG_LOCATOR]),
             persona_root: kdf::expand::<32>(&prk, &[labels::PERSONA_ROOT]),
             device_root: kdf::expand::<32>(&prk, &[labels::DEVICE_ROOT]),
-            check: kdf::expand::<32>(&prk, &[labels::RECOVERY_CHECK]),
+            check: kdf::expand::<32>(&prk, &[labels::RECOVERY_CHECK_ROOT]),
         }
     }
 }
@@ -123,7 +124,7 @@ impl RootKeys {
     /// from `K_check`, is never transmitted, and reveals nothing about `R` to
     /// anyone who does not already hold the local state.
     pub fn check_value(&self) -> Digest {
-        hash::tagged(labels::RECOVERY_CHECK, &[self.check.expose_slice()])
+        hash::tagged(labels::RECOVERY_CHECK_VALUE, &[self.check.expose_slice()])
     }
 
     /// Derives the Persona key for one Drop scope, per §12.
@@ -345,6 +346,11 @@ impl LocatorKey {
         self.locate(b"head-transition", digest.as_bytes())
     }
 
+    /// The address of one proof-carrying Head authorization.
+    pub fn authorization(&self, digest: Digest) -> Locator {
+        self.locate(b"head-authorization", digest.as_bytes())
+    }
+
     /// The address of a complete countersigned Grant envelope.
     pub fn grant(&self, digest: Digest) -> Locator {
         self.locate(b"grant-envelope", digest.as_bytes())
@@ -511,9 +517,9 @@ pub fn passphrase_wrapping_key(
 /// different platform, or pasted from a different editor — must unwrap the same
 /// value. Leading and trailing whitespace is stripped first, because it is
 /// invisible and users routinely acquire it from a copy-paste.
-fn normalize_nfkd(input: &str) -> String {
+fn normalize_nfkd(input: &str) -> Zeroizing<String> {
     use unicode_normalization::UnicodeNormalization as _;
-    input.trim().nfkd().collect()
+    Zeroizing::new(input.trim().nfkd().collect())
 }
 
 #[cfg(test)]

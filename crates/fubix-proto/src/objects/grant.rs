@@ -5,7 +5,7 @@
 //!
 //! | Failure | §  | Answer |
 //! |---|---|---|
-//! | Anyone could encrypt a grant and claim any sender | 6.2.10 | [`Invitation`] is signed by the delegate's own authorization key; the offer is signed by the grantor's Persona |
+//! | Anyone could encrypt a grant and claim any sender | 6.2.10 | [`Invitation`] is signed by the delegate's invitation key; the offer is signed by the grantor's installed API authority |
 //! | A read grant omitted the key, so it granted nothing | 6.2.11 | [`WrappedCapabilities`] always carries locator and epoch material, and the offer cannot be built without it |
 //! | `edit` and `own` conferred identical authority | 6.2.12 | [`crate::rights::Rights`], enforced separately by client and server |
 //! | "Countersign" was a product word with no cryptography behind it | 6.2.13 | [`GrantAcceptance`] carries the delegate's signature over the offer hash, and [`Grant`] is not complete without it |
@@ -15,8 +15,8 @@
 //! The invitation carries the delegate's *public* authorization key. The grantor
 //! registers that key with the server and never learns the private half, so a
 //! Grant creates authority for the delegate without creating a copy of it for
-//! anyone else. This is why [`WrappedCapabilities`] contains only content
-//! material: there is no authorization secret to hand over.
+//! anyone else. This is why [`WrappedCapabilities`] contains content material
+//! and the public genesis-authority trust anchor, but no authorization secret.
 //!
 //! # HPKE base mode, deliberately
 //!
@@ -44,7 +44,7 @@ use crate::keys::{AuthoritySeed, LocatorKey};
 use crate::labels;
 use crate::rights::Rights;
 use crate::suite::{Suite, Version};
-use crate::time::Timestamp;
+use crate::time::{MAX_LIFETIME, Timestamp};
 
 use super::revision::AttributionMode;
 
@@ -126,7 +126,8 @@ pub struct Invitation {
     pub requested_rights: Rights,
     /// After this instant the invitation must not be used.
     pub expiry: Timestamp,
-    /// A short note shown to the grantor. Never leaves the client unencrypted.
+    /// A short public note shown to the grantor. Invitation tokens are encoded,
+    /// not encrypted; callers must never place a secret here.
     pub note: String,
     /// The delegate's signature over every field above.
     pub signature: Signature,
@@ -155,7 +156,7 @@ impl Invitation {
         };
         invitation.signature = api_key
             .signing_key()
-            .sign(labels::INVITATION_SEED, &invitation.signing_bytes());
+            .sign(labels::INVITATION_SIGNATURE, &invitation.signing_bytes());
         invitation
     }
 
@@ -177,7 +178,7 @@ impl Invitation {
     pub fn verify(&self, now: Timestamp) -> Result<(), GrantError> {
         self.api_public_key
             .verify(
-                labels::INVITATION_SEED,
+                labels::INVITATION_SIGNATURE,
                 &self.signing_bytes(),
                 &self.signature,
             )
@@ -191,6 +192,11 @@ impl Invitation {
         Ok(())
     }
 
+    /// Commitment to the complete canonical signed Invitation.
+    pub fn hash(&self) -> Digest {
+        hash::tagged(labels::INVITATION_HASH, &[&self.to_canonical()])
+    }
+
     /// Derives the deterministic invitation keypair from a Shelf's device root.
     ///
     /// Deterministic derivation means an invitation issued before a device wipe
@@ -202,7 +208,7 @@ impl Invitation {
     ) -> (hpke::PrivateKey, hpke::PublicKey, AuthoritySeed) {
         let ikm = kdf::derive::<64>(
             device_root,
-            &[labels::INVITATION_SEED, invitation_id.as_bytes()],
+            &[labels::INVITATION_KEY_SEED, invitation_id.as_bytes()],
         );
         let bytes = ikm.expose();
         let (kem_ikm, api_seed) = bytes.split_at(32);
@@ -262,6 +268,10 @@ impl Decode for Invitation {
 pub struct WrappedCapabilities {
     /// The Drop scope, so the delegate can reproduce Sigils and addresses.
     pub scope: DropScope,
+    /// Creator authority that must sign the generation-one Head. This trust
+    /// anchor survives every delegation and prevents a writer/server coalition
+    /// from replacing the Drop with a new self-consistent authority root.
+    pub genesis_authority: VerifyingKey,
     /// Address derivation for the Drop's objects.
     pub locator_key: LocatorKey,
     /// The content epochs this delegate may decrypt.
@@ -279,6 +289,7 @@ impl fmt::Debug for WrappedCapabilities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WrappedCapabilities")
             .field("scope", &self.scope)
+            .field("genesis_authority", &self.genesis_authority)
             .field("epochs", &self.epochs.keys().collect::<Vec<_>>())
             .field("attribution", &self.attribution)
             .finish_non_exhaustive()
@@ -287,7 +298,7 @@ impl fmt::Debug for WrappedCapabilities {
 
 impl Encode for WrappedCapabilities {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(4);
+        let mut map = writer.map(5);
         self.scope.encode(map.key(1));
         map.key(2).bytes(self.locator_key.expose());
         {
@@ -301,6 +312,7 @@ impl Encode for WrappedCapabilities {
             list.finish();
         }
         map.key(4).uint(u64::from(self.attribution.code()));
+        self.genesis_authority.encode(map.key(5));
         map.finish();
     }
 }
@@ -324,9 +336,11 @@ impl Decode for WrappedCapabilities {
         }
         let attribution = AttributionMode::from_code(map.key(4)?.u16()?)
             .ok_or(codec::CodecError::Invalid("unknown attribution mode"))?;
+        let genesis_authority = VerifyingKey::decode(map.key(5)?)?;
         map.end()?;
         Ok(Self {
             scope,
+            genesis_authority,
             locator_key,
             epochs: entries.into_iter().collect(),
             attribution,
@@ -351,10 +365,13 @@ pub struct GrantOffer {
     pub valid_until: Timestamp,
     /// How many further levels of delegation this Grant permits.
     pub max_delegation_depth: u8,
-    /// The delegate's server authorization public key, taken from the invitation.
-    pub delegate_api_public_key: VerifyingKey,
-    /// The invitation this offer answers.
-    pub invitation_id: InvitationId,
+    /// Complete signed one-time Invitation this offer answers.
+    pub invitation: Invitation,
+    /// API authority that signed this offer. It is independent of content
+    /// attribution and must equal the currently installed parent authority.
+    pub grantor_api_public_key: VerifyingKey,
+    /// Grantor-asserted issuance time, checked against the Invitation lifetime.
+    pub issued_at: Timestamp,
     /// The parent Grant in the delegation chain, if any.
     pub parent_grant_hash: Option<Digest>,
     /// The content epoch current when the offer was made.
@@ -377,12 +394,18 @@ impl GrantOffer {
         valid_until: Timestamp,
         max_delegation_depth: u8,
         invitation: &Invitation,
+        grantor_api_public_key: VerifyingKey,
+        issued_at: Timestamp,
         parent_grant_hash: Option<Digest>,
         content_key_epoch: u32,
         capabilities: &WrappedCapabilities,
     ) -> Result<Self, GrantError> {
         let rights = rights.normalize();
-        if target != TargetScope::Drop(capabilities.scope)
+        invitation.verify(issued_at)?;
+        if version != invitation.version
+            || invitation.expiry > issued_at.saturating_add(MAX_LIFETIME)
+            || target != TargetScope::Drop(capabilities.scope)
+            || issued_at.is_at_or_after(valid_until)
             || (rights.contains(Rights::READ)
                 && !capabilities.epochs.contains_key(&content_key_epoch))
             || capabilities
@@ -392,7 +415,7 @@ impl GrantOffer {
         {
             return Err(GrantError::PolicyMismatch);
         }
-        let aad = offer_associated_data(grant_id, target, rights, invitation.invitation_id);
+        let aad = offer_associated_data(grant_id, target, rights, invitation.hash());
         let wrapped = hpke::seal(
             &invitation.hpke_public_key,
             labels::GRANT_HPKE_INFO,
@@ -408,8 +431,9 @@ impl GrantOffer {
             valid_from,
             valid_until,
             max_delegation_depth: max_delegation_depth.min(MAX_DELEGATION_DEPTH),
-            delegate_api_public_key: invitation.api_public_key,
-            invitation_id: invitation.invitation_id,
+            invitation: invitation.clone(),
+            grantor_api_public_key,
+            issued_at,
             parent_grant_hash,
             content_key_epoch,
             attribution: capabilities.attribution,
@@ -422,8 +446,12 @@ impl GrantOffer {
         &self,
         invitation_key: &hpke::PrivateKey,
     ) -> Result<WrappedCapabilities, GrantError> {
-        let aad =
-            offer_associated_data(self.grant_id, self.target, self.rights, self.invitation_id);
+        let aad = offer_associated_data(
+            self.grant_id,
+            self.target,
+            self.rights,
+            self.invitation.hash(),
+        );
         let plaintext = hpke::open(
             invitation_key,
             &self.wrapped_capabilities,
@@ -449,7 +477,7 @@ impl GrantOffer {
 
     /// The offer hash, which the acceptance signs.
     pub fn hash(&self) -> Digest {
-        hash::tagged(labels::GRANT_HASH, &[&self.to_canonical()])
+        hash::tagged(labels::GRANT_OFFER_HASH, &[&self.to_canonical()])
     }
 }
 
@@ -461,21 +489,21 @@ fn offer_associated_data(
     grant_id: GrantId,
     target: TargetScope,
     rights: Rights,
-    invitation_id: InvitationId,
+    invitation_hash: Digest,
 ) -> Vec<u8> {
     let mut writer = Writer::with_capacity(96);
     let mut map = writer.map(4);
     grant_id.encode(map.key(1));
     target.encode(map.key(2));
     rights.encode(map.key(3));
-    invitation_id.encode(map.key(4));
+    invitation_hash.encode(map.key(4));
     map.finish();
     writer.into_vec()
 }
 
 impl Encode for GrantOffer {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(12);
+        let mut map = writer.map(13);
         self.version.encode(map.key(1));
         self.grant_id.encode(map.key(2));
         self.target.encode(map.key(3));
@@ -483,8 +511,8 @@ impl Encode for GrantOffer {
         self.valid_from.encode(map.key(5));
         self.valid_until.encode(map.key(6));
         map.key(7).uint(u64::from(self.max_delegation_depth));
-        self.delegate_api_public_key.encode(map.key(8));
-        self.invitation_id.encode(map.key(9));
+        self.invitation.encode(map.key(8));
+        self.grantor_api_public_key.encode(map.key(9));
         {
             let mut inner = map.key(10).map(2);
             match &self.parent_grant_hash {
@@ -496,6 +524,7 @@ impl Encode for GrantOffer {
         }
         self.wrapped_capabilities.encode(map.key(11));
         map.key(12).uint(u64::from(self.attribution.code()));
+        self.issued_at.encode(map.key(13));
         map.finish();
     }
 }
@@ -510,8 +539,8 @@ impl Decode for GrantOffer {
         let valid_from = Timestamp::decode(map.key(5)?)?;
         let valid_until = Timestamp::decode(map.key(6)?)?;
         let max_delegation_depth = map.key(7)?.u8()?;
-        let delegate_api_public_key = VerifyingKey::decode(map.key(8)?)?;
-        let invitation_id = InvitationId::decode(map.key(9)?)?;
+        let invitation = Invitation::decode(map.key(8)?)?;
+        let grantor_api_public_key = VerifyingKey::decode(map.key(9)?)?;
         let (parent_grant_hash, content_key_epoch) = {
             let mut inner = map.key(10)?.map()?;
             let parent = inner.key(1)?.option(Digest::decode)?;
@@ -522,13 +551,14 @@ impl Decode for GrantOffer {
         let wrapped_capabilities = hpke::Sealed::decode(map.key(11)?)?;
         let attribution = AttributionMode::from_code(map.key(12)?.u16()?)
             .ok_or(codec::CodecError::Invalid("unknown Grant attribution mode"))?;
+        let issued_at = Timestamp::decode(map.key(13)?)?;
         map.end()?;
         if max_delegation_depth > MAX_DELEGATION_DEPTH {
             return Err(codec::CodecError::Invalid(
                 "delegation depth exceeds the protocol maximum",
             ));
         }
-        if valid_until <= valid_from {
+        if valid_until <= valid_from || issued_at.is_at_or_after(valid_until) {
             return Err(codec::CodecError::Invalid(
                 "grant validity interval is empty",
             ));
@@ -541,8 +571,9 @@ impl Decode for GrantOffer {
             valid_from,
             valid_until,
             max_delegation_depth,
-            delegate_api_public_key,
-            invitation_id,
+            invitation,
+            grantor_api_public_key,
+            issued_at,
             parent_grant_hash,
             content_key_epoch,
             attribution,
@@ -556,53 +587,102 @@ impl Decode for GrantOffer {
 pub struct GrantAcceptance {
     /// The offer this accepts.
     pub offer_hash: Digest,
-    /// The delegate's per-Drop Persona, under which their revisions will appear.
-    pub delegate_persona: VerifyingKey,
+    /// Commitment to the complete signed Invitation.
+    pub invitation_hash: Digest,
+    /// Fresh per-Drop API authority selected by the delegate after opening the offer.
+    pub delegate_api_public_key: VerifyingKey,
+    /// Optional content Persona. Present only for transferable Audit attribution.
+    pub delegate_persona: Option<VerifyingKey>,
     /// The delegate's own clock at acceptance. Client-asserted.
     pub accepted_at: Timestamp,
-    /// The delegate's signature over the three fields above.
-    pub signature: Signature,
+    /// Proof that the original Invitation holder accepted this exact offer.
+    pub invitation_signature: Signature,
+    /// Proof of possession of the newly selected per-Drop API key.
+    pub api_signature: Signature,
+    /// Optional Audit Persona signature over the same acceptance.
+    pub persona_signature: Option<Signature>,
 }
 
 impl GrantAcceptance {
-    /// Signs an acceptance with the delegate's Persona key.
-    pub fn sign(offer: &GrantOffer, persona: &SigningKey, accepted_at: Timestamp) -> Self {
+    /// Signs an acceptance with both the Invitation authority and a fresh
+    /// per-Drop API authority. Audit mode additionally binds a content Persona.
+    pub fn sign(
+        offer: &GrantOffer,
+        invitation_authority: &AuthoritySeed,
+        delegate_authority: &AuthoritySeed,
+        persona: Option<&SigningKey>,
+        accepted_at: Timestamp,
+    ) -> Self {
         let offer_hash = offer.hash();
-        let delegate_persona = persona.verifying_key();
-        let signature = persona.sign(
-            labels::GRANT_ACCEPTANCE_SIGNATURE,
-            &acceptance_bytes(offer_hash, delegate_persona, accepted_at),
-        );
-        Self {
+        let invitation_hash = offer.invitation.hash();
+        let delegate_api_public_key = delegate_authority.public();
+        let delegate_persona = persona.map(SigningKey::verifying_key);
+        let bytes = acceptance_bytes(
             offer_hash,
+            invitation_hash,
+            delegate_api_public_key,
             delegate_persona,
             accepted_at,
-            signature,
+        );
+        let invitation_signature = invitation_authority
+            .signing_key()
+            .sign(labels::GRANT_INVITATION_ACCEPTANCE_SIGNATURE, &bytes);
+        let api_signature = delegate_authority
+            .signing_key()
+            .sign(labels::GRANT_SCOPED_API_ACCEPTANCE_SIGNATURE, &bytes);
+        let persona_signature =
+            persona.map(|key| key.sign(labels::GRANT_PERSONA_ACCEPTANCE_SIGNATURE, &bytes));
+        Self {
+            offer_hash,
+            invitation_hash,
+            delegate_api_public_key,
+            delegate_persona,
+            accepted_at,
+            invitation_signature,
+            api_signature,
+            persona_signature,
         }
     }
 }
 
 fn acceptance_bytes(
     offer_hash: Digest,
-    delegate_persona: VerifyingKey,
+    invitation_hash: Digest,
+    delegate_api_public_key: VerifyingKey,
+    delegate_persona: Option<VerifyingKey>,
     accepted_at: Timestamp,
 ) -> Vec<u8> {
-    let mut writer = Writer::with_capacity(128);
-    let mut map = writer.map(3);
+    let mut writer = Writer::with_capacity(256);
+    let mut map = writer.map(5);
     offer_hash.encode(map.key(1));
-    delegate_persona.encode(map.key(2));
-    accepted_at.encode(map.key(3));
+    invitation_hash.encode(map.key(2));
+    delegate_api_public_key.encode(map.key(3));
+    match delegate_persona {
+        None => map.key(4).null(),
+        Some(persona) => persona.encode(map.key(4)),
+    }
+    accepted_at.encode(map.key(5));
     map.finish();
     writer.into_vec()
 }
 
 impl Encode for GrantAcceptance {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(4);
+        let mut map = writer.map(8);
         self.offer_hash.encode(map.key(1));
-        self.delegate_persona.encode(map.key(2));
-        self.accepted_at.encode(map.key(3));
-        self.signature.encode(map.key(4));
+        self.invitation_hash.encode(map.key(2));
+        self.delegate_api_public_key.encode(map.key(3));
+        match self.delegate_persona {
+            None => map.key(4).null(),
+            Some(persona) => persona.encode(map.key(4)),
+        }
+        self.accepted_at.encode(map.key(5));
+        self.invitation_signature.encode(map.key(6));
+        self.api_signature.encode(map.key(7));
+        match self.persona_signature {
+            None => map.key(8).null(),
+            Some(signature) => signature.encode(map.key(8)),
+        }
         map.finish();
     }
 }
@@ -611,15 +691,23 @@ impl Decode for GrantAcceptance {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         let mut map = reader.map()?;
         let offer_hash = Digest::decode(map.key(1)?)?;
-        let delegate_persona = VerifyingKey::decode(map.key(2)?)?;
-        let accepted_at = Timestamp::decode(map.key(3)?)?;
-        let signature = Signature::decode(map.key(4)?)?;
+        let invitation_hash = Digest::decode(map.key(2)?)?;
+        let delegate_api_public_key = VerifyingKey::decode(map.key(3)?)?;
+        let delegate_persona = map.key(4)?.option(VerifyingKey::decode)?;
+        let accepted_at = Timestamp::decode(map.key(5)?)?;
+        let invitation_signature = Signature::decode(map.key(6)?)?;
+        let api_signature = Signature::decode(map.key(7)?)?;
+        let persona_signature = map.key(8)?.option(Signature::decode)?;
         map.end()?;
         Ok(Self {
             offer_hash,
+            invitation_hash,
+            delegate_api_public_key,
             delegate_persona,
             accepted_at,
-            signature,
+            invitation_signature,
+            api_signature,
+            persona_signature,
         })
     }
 }
@@ -629,10 +717,8 @@ impl Decode for GrantAcceptance {
 pub struct Grant {
     /// The offer.
     pub offer: GrantOffer,
-    /// The grantor's Persona signature over the offer, in audit mode.
-    pub grantor_signature: Option<Signature>,
-    /// The grantor's Persona, so the signature is verifiable from the Grant alone.
-    pub grantor_persona: Option<VerifyingKey>,
+    /// Mode-neutral authorization signature by the installed grantor API key.
+    pub grantor_signature: Signature,
     /// The delegate's acceptance.
     pub acceptance: GrantAcceptance,
 }
@@ -680,7 +766,7 @@ impl Grant {
                 if self.offer.parent_grant_hash != Some(parent.hash()) {
                     return Err(GrantError::BrokenChain);
                 }
-                if self.grantor_persona != Some(parent.acceptance.delegate_persona) {
+                if self.offer.grantor_api_public_key != parent.acceptance.delegate_api_public_key {
                     return Err(GrantError::BadSignature);
                 }
                 if self.offer.version != parent.offer.version
@@ -727,6 +813,9 @@ impl Grant {
         policy: GrantAuthorityPolicy,
     ) -> Result<(), GrantError> {
         self.verify_evidence(policy.now)?;
+        if policy.now.is_at_or_after(self.offer.invitation.expiry) {
+            return Err(GrantError::Expired);
+        }
         if self.offer.version != policy.version
             || self.offer.target != TargetScope::Drop(policy.scope)
             || self.offer.attribution != policy.attribution
@@ -736,7 +825,7 @@ impl Grant {
         }
         let (available, remaining_depth) = if let Some(parent) = parent {
             if self.offer.parent_grant_hash != Some(parent.grant_hash)
-                || self.grantor_persona != parent.delegate_persona
+                || self.offer.grantor_api_public_key != parent.public_key
                 || !parent.rights.contains(Rights::DELEGATE)
                 || parent.depth == 0
                 || self.offer.valid_from < parent.valid_from
@@ -761,49 +850,96 @@ impl Grant {
     }
 
     fn verify_evidence(&self, now: Timestamp) -> Result<(), GrantError> {
-        // The delegate actually accepted this exact offer.
-        if self.acceptance.offer_hash != self.offer.hash() {
-            return Err(GrantError::AcceptanceMismatch);
+        self.offer.invitation.verify(self.offer.issued_at)?;
+        if self.offer.version != self.offer.invitation.version {
+            return Err(GrantError::SuiteMismatch);
         }
-        self.acceptance
-            .delegate_persona
+        self.offer
+            .grantor_api_public_key
             .verify(
-                labels::GRANT_ACCEPTANCE_SIGNATURE,
-                &acceptance_bytes(
-                    self.acceptance.offer_hash,
-                    self.acceptance.delegate_persona,
-                    self.acceptance.accepted_at,
-                ),
-                &self.acceptance.signature,
+                labels::GRANT_OFFER_SIGNATURE,
+                &self.offer.to_canonical(),
+                &self.grantor_signature,
             )
             .map_err(|_| GrantError::BadSignature)?;
 
-        // The grantor authorised it exactly as the advertised attribution mode requires.
-        if (self.offer.attribution == AttributionMode::Audit)
-            != (self.grantor_persona.is_some() && self.grantor_signature.is_some())
+        // The original Invitation holder and the fresh per-Drop API key both
+        // accepted this exact offer.
+        if self.acceptance.offer_hash != self.offer.hash()
+            || self.acceptance.invitation_hash != self.offer.invitation.hash()
+        {
+            return Err(GrantError::AcceptanceMismatch);
+        }
+        self.offer
+            .invitation
+            .api_public_key
+            .verify(
+                labels::GRANT_INVITATION_ACCEPTANCE_SIGNATURE,
+                &acceptance_bytes(
+                    self.acceptance.offer_hash,
+                    self.acceptance.invitation_hash,
+                    self.acceptance.delegate_api_public_key,
+                    self.acceptance.delegate_persona,
+                    self.acceptance.accepted_at,
+                ),
+                &self.acceptance.invitation_signature,
+            )
+            .map_err(|_| GrantError::BadSignature)?;
+        let bytes = acceptance_bytes(
+            self.acceptance.offer_hash,
+            self.acceptance.invitation_hash,
+            self.acceptance.delegate_api_public_key,
+            self.acceptance.delegate_persona,
+            self.acceptance.accepted_at,
+        );
+        self.acceptance
+            .delegate_api_public_key
+            .verify(
+                labels::GRANT_SCOPED_API_ACCEPTANCE_SIGNATURE,
+                &bytes,
+                &self.acceptance.api_signature,
+            )
+            .map_err(|_| GrantError::BadSignature)?;
+        if self.offer.attribution == AttributionMode::Audit {
+            let (Some(persona), Some(signature)) = (
+                self.acceptance.delegate_persona,
+                self.acceptance.persona_signature,
+            ) else {
+                return Err(GrantError::PolicyMismatch);
+            };
+            persona
+                .verify(
+                    labels::GRANT_PERSONA_ACCEPTANCE_SIGNATURE,
+                    &bytes,
+                    &signature,
+                )
+                .map_err(|_| GrantError::BadSignature)?;
+        } else if self.acceptance.delegate_persona.is_some()
+            || self.acceptance.persona_signature.is_some()
         {
             return Err(GrantError::PolicyMismatch);
         }
-        match (self.grantor_persona, self.grantor_signature) {
-            (Some(persona), Some(signature)) => persona
-                .verify(
-                    labels::GRANT_OFFER_SIGNATURE,
-                    &self.offer.to_canonical(),
-                    &signature,
-                )
-                .map_err(|_| GrantError::BadSignature)?,
-            (None, None) => {}
-            _ => return Err(GrantError::BadSignature),
-        }
 
         // Validity window.
-        if self.acceptance.accepted_at < self.offer.valid_from
+        if self.offer.issued_at > now
+            || self.acceptance.accepted_at > now
+            || self.offer.invitation.expiry > self.offer.issued_at.saturating_add(MAX_LIFETIME)
+            || self.acceptance.accepted_at < self.offer.issued_at
+            || self.acceptance.accepted_at < self.offer.valid_from
             || self
                 .acceptance
                 .accepted_at
                 .is_at_or_after(self.offer.valid_until)
             || now < self.offer.valid_from
             || now.is_at_or_after(self.offer.valid_until)
+            || self
+                .offer
+                .issued_at
+                .is_at_or_after(self.offer.invitation.expiry)
+            || self
+                .acceptance
+                .accepted_at
+                .is_at_or_after(self.offer.invitation.expiry)
         {
             return Err(GrantError::Expired);
         }
@@ -815,12 +951,12 @@ impl Grant {
         GrantRecord {
             grant_id: self.offer.grant_id,
             rights: self.offer.rights,
-            api_public_key: self.offer.delegate_api_public_key,
+            api_public_key: self.acceptance.delegate_api_public_key,
             valid_from: self.offer.valid_from,
             valid_until: self.offer.valid_until,
             parent: self.offer.parent_grant_hash,
             depth: self.offer.max_delegation_depth,
-            delegate_persona: Some(self.acceptance.delegate_persona),
+            delegate_persona: self.acceptance.delegate_persona,
             grant_hash: self.hash(),
             envelope: None,
             revoked: false,
@@ -830,17 +966,10 @@ impl Grant {
 
 impl Encode for Grant {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(4);
+        let mut map = writer.map(3);
         self.offer.encode(map.key(1));
-        match &self.grantor_persona {
-            None => map.key(2).null(),
-            Some(persona) => persona.encode(map.key(2)),
-        }
-        match &self.grantor_signature {
-            None => map.key(3).null(),
-            Some(signature) => signature.encode(map.key(3)),
-        }
-        self.acceptance.encode(map.key(4));
+        self.grantor_signature.encode(map.key(2));
+        self.acceptance.encode(map.key(3));
         map.finish();
     }
 }
@@ -849,19 +978,12 @@ impl Decode for Grant {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         let mut map = reader.map()?;
         let offer = GrantOffer::decode(map.key(1)?)?;
-        let grantor_persona = map.key(2)?.option(VerifyingKey::decode)?;
-        let grantor_signature = map.key(3)?.option(Signature::decode)?;
-        let acceptance = GrantAcceptance::decode(map.key(4)?)?;
+        let grantor_signature = Signature::decode(map.key(2)?)?;
+        let acceptance = GrantAcceptance::decode(map.key(3)?)?;
         map.end()?;
-        if grantor_persona.is_some() != grantor_signature.is_some() {
-            return Err(codec::CodecError::Invalid(
-                "a grantor signature requires a grantor Persona and vice versa",
-            ));
-        }
         Ok(Self {
             offer,
             grantor_signature,
-            grantor_persona,
             acceptance,
         })
     }
@@ -901,6 +1023,22 @@ impl GrantRecord {
         owner_persona: VerifyingKey,
         valid_until: Timestamp,
     ) -> Self {
+        Self::root_for_attribution(
+            api_public_key,
+            owner_persona,
+            valid_until,
+            AttributionMode::Audit,
+        )
+    }
+
+    /// Root record with Persona evidence only when the Drop explicitly uses
+    /// audit-content attribution.
+    pub fn root_for_attribution(
+        api_public_key: VerifyingKey,
+        owner_persona: VerifyingKey,
+        valid_until: Timestamp,
+        attribution: AttributionMode,
+    ) -> Self {
         Self {
             grant_id: crate::ids::ROOT_GRANT_ID,
             rights: Rights::CONTROLLER,
@@ -909,7 +1047,7 @@ impl GrantRecord {
             valid_until,
             parent: None,
             depth: MAX_DELEGATION_DEPTH,
-            delegate_persona: Some(owner_persona),
+            delegate_persona: (attribution == AttributionMode::Audit).then_some(owner_persona),
             grant_hash: Digest::default(),
             envelope: None,
             revoked: false,
@@ -1111,6 +1249,7 @@ mod tests {
     struct Delegate {
         invitation: Invitation,
         hpke_private: hpke::PrivateKey,
+        authority: AuthoritySeed,
         persona: SigningKey,
     }
 
@@ -1131,13 +1270,29 @@ mod tests {
         Delegate {
             invitation,
             hpke_private,
+            authority: api_key,
             persona: SigningKey::from_seed(&SymmetricKey::new([seed.wrapping_add(100); 32])),
+        }
+    }
+
+    impl Delegate {
+        fn scoped_authority(&self, scope: DropScope, offer: Digest) -> AuthoritySeed {
+            let root = SymmetricKey::new(*self.authority.expose());
+            AuthoritySeed::from_secret(kdf::derive::<32>(
+                &root,
+                &[
+                    labels::DELEGATE_API_SEED,
+                    scope.as_bytes(),
+                    offer.as_bytes(),
+                ],
+            ))
         }
     }
 
     fn capabilities(secrets: &DropSecrets, epochs: &[u32]) -> WrappedCapabilities {
         WrappedCapabilities {
             scope: secrets.scope,
+            genesis_authority: secrets.authority.public(),
             locator_key: secrets.root.locator_key(),
             epochs: epochs
                 .iter()
@@ -1149,7 +1304,7 @@ mod tests {
 
     fn issue(
         secrets: &DropSecrets,
-        grantor: &SigningKey,
+        grantor: &AuthoritySeed,
         delegate: &Delegate,
         rights: Rights,
         depth: u8,
@@ -1164,17 +1319,27 @@ mod tests {
             later(1800),
             depth,
             &delegate.invitation,
+            grantor.public(),
+            NOW,
             parent.map(Grant::hash),
             0,
             &capabilities(secrets, &[0]),
         )
         .unwrap();
-        let signature = grantor.sign(labels::GRANT_OFFER_SIGNATURE, &offer.to_canonical());
-        let acceptance = GrantAcceptance::sign(&offer, &delegate.persona, NOW);
+        let signature = grantor
+            .signing_key()
+            .sign(labels::GRANT_OFFER_SIGNATURE, &offer.to_canonical());
+        let delegate_authority = delegate.scoped_authority(secrets.scope, offer.hash());
+        let acceptance = GrantAcceptance::sign(
+            &offer,
+            &delegate.authority,
+            &delegate_authority,
+            Some(&delegate.persona),
+            NOW,
+        );
         Grant {
             offer,
-            grantor_signature: Some(signature),
-            grantor_persona: Some(grantor.verifying_key()),
+            grantor_signature: signature,
             acceptance,
         }
     }
@@ -1199,7 +1364,7 @@ mod tests {
     #[test]
     fn a_full_countersigned_grant_verifies_and_delivers_keys() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(2, Rights::EDITOR, Suite::Classical);
         let grant = issue(&secrets, &grantor, &delegate, Rights::EDITOR, 2, None);
 
@@ -1218,7 +1383,7 @@ mod tests {
     #[test]
     fn the_post_quantum_suite_delivers_the_same_grant() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(3, Rights::READER, Suite::Hybrid);
         let grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
         grant.verify(None, Rights::CONTROLLER, NOW).unwrap();
@@ -1234,7 +1399,7 @@ mod tests {
     #[test]
     fn a_grant_without_a_valid_acceptance_is_not_a_grant() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(4, Rights::EDITOR, Suite::Classical);
         let grant = issue(&secrets, &grantor, &delegate, Rights::EDITOR, 1, None);
 
@@ -1249,9 +1414,52 @@ mod tests {
         // Acceptance signed by someone other than the named Persona.
         let mut impersonated = grant.clone();
         impersonated.acceptance.delegate_persona =
-            SigningKey::from_seed(&SymmetricKey::new([55; 32])).verifying_key();
+            Some(SigningKey::from_seed(&SymmetricKey::new([55; 32])).verifying_key());
         assert_eq!(
             impersonated.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::BadSignature)
+        );
+
+        let mut wrong_invitation_proof = grant.clone();
+        wrong_invitation_proof.acceptance.invitation_signature = grant.acceptance.api_signature;
+        assert_eq!(
+            wrong_invitation_proof.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::BadSignature)
+        );
+
+        let mut wrong_scoped_api_proof = grant.clone();
+        wrong_scoped_api_proof.acceptance.api_signature = grant.acceptance.invitation_signature;
+        assert_eq!(
+            wrong_scoped_api_proof.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn a_grant_requires_the_embedded_invitation_signature() {
+        let secrets = DropSecrets::generate().unwrap();
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
+        let delegate = delegate(41, Rights::EDITOR, Suite::Classical);
+        let mut grant = issue(&secrets, &grantor, &delegate, Rights::EDITOR, 1, None);
+
+        // Re-sign the complete offer and acceptance after corrupting the
+        // Invitation. This isolates the Invitation's own proof: neither outer
+        // signature is allowed to substitute for it.
+        grant.offer.invitation.signature = Signature::from_bytes([0; 64]);
+        grant.grantor_signature = grantor
+            .signing_key()
+            .sign(labels::GRANT_OFFER_SIGNATURE, &grant.offer.to_canonical());
+        let scoped = delegate.scoped_authority(secrets.scope, grant.offer.hash());
+        grant.acceptance = GrantAcceptance::sign(
+            &grant.offer,
+            &delegate.authority,
+            &scoped,
+            Some(&delegate.persona),
+            NOW,
+        );
+
+        assert_eq!(
+            grant.verify(None, Rights::CONTROLLER, NOW),
             Err(GrantError::BadSignature)
         );
     }
@@ -1259,14 +1467,14 @@ mod tests {
     #[test]
     fn a_tampered_offer_breaks_the_grantor_signature() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(5, Rights::READER, Suite::Classical);
         let mut grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
         grant.offer.rights = Rights::CONTROLLER;
         assert_eq!(
             grant.verify(None, Rights::CONTROLLER, NOW),
-            Err(GrantError::AcceptanceMismatch),
-            "changing the offer must invalidate the acceptance binding first"
+            Err(GrantError::BadSignature),
+            "changing the offer must invalidate the grantor signature"
         );
     }
 
@@ -1274,7 +1482,7 @@ mod tests {
     #[test]
     fn delegation_cannot_amplify_rights() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let editor_delegate = delegate(6, Rights::EDITOR, Suite::Classical);
         let parent = issue(
             &secrets,
@@ -1287,10 +1495,10 @@ mod tests {
         parent.verify(None, Rights::CONTROLLER, NOW).unwrap();
 
         let child_delegate = delegate(7, Rights::CONTROLLER, Suite::Classical);
-        let child_grantor = &editor_delegate.persona;
+        let child_grantor = editor_delegate.scoped_authority(secrets.scope, parent.offer.hash());
         let child = issue(
             &secrets,
-            child_grantor,
+            &child_grantor,
             &child_delegate,
             Rights::CONTROLLER,
             1,
@@ -1304,7 +1512,7 @@ mod tests {
         // Attenuating instead of amplifying is accepted.
         let ok = issue(
             &secrets,
-            child_grantor,
+            &child_grantor,
             &child_delegate,
             Rights::READER,
             0,
@@ -1316,7 +1524,7 @@ mod tests {
     #[test]
     fn a_parent_without_delegate_rights_cannot_issue() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let parent_delegate = delegate(8, Rights::EDITOR, Suite::Classical);
         let parent = issue(
             &secrets,
@@ -1328,9 +1536,10 @@ mod tests {
         );
 
         let child_delegate = delegate(9, Rights::READER, Suite::Classical);
+        let parent_authority = parent_delegate.scoped_authority(secrets.scope, parent.offer.hash());
         let child = issue(
             &secrets,
-            &parent_delegate.persona,
+            &parent_authority,
             &child_delegate,
             Rights::READER,
             0,
@@ -1345,7 +1554,7 @@ mod tests {
     #[test]
     fn a_broken_parent_reference_is_rejected() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let parent_delegate = delegate(10, Rights::CONTROLLER, Suite::Classical);
         let parent = issue(
             &secrets,
@@ -1365,9 +1574,10 @@ mod tests {
         );
 
         let child_delegate = delegate(11, Rights::READER, Suite::Classical);
+        let parent_authority = parent_delegate.scoped_authority(secrets.scope, parent.offer.hash());
         let child = issue(
             &secrets,
-            &parent_delegate.persona,
+            &parent_authority,
             &child_delegate,
             Rights::READER,
             0,
@@ -1386,7 +1596,7 @@ mod tests {
     #[test]
     fn the_capability_envelope_is_bound_to_the_offer_policy() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(12, Rights::READER, Suite::Classical);
         let grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
 
@@ -1417,6 +1627,7 @@ mod tests {
         let secrets = DropSecrets::generate().unwrap();
         let foreign = DropSecrets::generate().unwrap();
         let delegate = delegate(15, Rights::READER, Suite::Classical);
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let terms = |target, epoch, capabilities: &WrappedCapabilities| {
             GrantOffer::create(
                 delegate.invitation.version,
@@ -1427,6 +1638,8 @@ mod tests {
                 later(1800),
                 0,
                 &delegate.invitation,
+                grantor.public(),
+                NOW,
                 None,
                 epoch,
                 capabilities,
@@ -1465,20 +1678,150 @@ mod tests {
     #[test]
     fn acceptance_must_occur_inside_the_grants_validity_window() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(16, Rights::READER, Suite::Classical);
         let mut grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
 
-        grant.acceptance = GrantAcceptance::sign(&grant.offer, &delegate.persona, Timestamp::EPOCH);
+        let delegate_authority = delegate.scoped_authority(secrets.scope, grant.offer.hash());
+        grant.acceptance = GrantAcceptance::sign(
+            &grant.offer,
+            &delegate.authority,
+            &delegate_authority,
+            Some(&delegate.persona),
+            Timestamp::EPOCH,
+        );
         assert_eq!(
             grant.verify(None, Rights::CONTROLLER, NOW),
             Err(GrantError::Expired)
         );
 
-        grant.acceptance =
-            GrantAcceptance::sign(&grant.offer, &delegate.persona, grant.offer.valid_until);
+        grant.acceptance = GrantAcceptance::sign(
+            &grant.offer,
+            &delegate.authority,
+            &delegate_authority,
+            Some(&delegate.persona),
+            grant.offer.valid_until,
+        );
         assert_eq!(
             grant.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::Expired)
+        );
+    }
+
+    #[test]
+    fn grant_evidence_cannot_be_dated_after_server_verification() {
+        let secrets = DropSecrets::generate().unwrap();
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
+        let delegate = delegate(17, Rights::READER, Suite::Classical);
+        let mut grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
+        let delegate_authority = delegate.scoped_authority(secrets.scope, grant.offer.hash());
+
+        grant.acceptance = GrantAcceptance::sign(
+            &grant.offer,
+            &delegate.authority,
+            &delegate_authority,
+            Some(&delegate.persona),
+            later(60),
+        );
+        assert_eq!(
+            grant.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::Expired)
+        );
+
+        let offer = GrantOffer::create(
+            delegate.invitation.version,
+            GrantId::from_bytes([17; 16]),
+            TargetScope::Drop(secrets.scope),
+            Rights::READER,
+            NOW,
+            later(1800),
+            0,
+            &delegate.invitation,
+            grantor.public(),
+            later(60),
+            None,
+            0,
+            &capabilities(&secrets, &[0]),
+        )
+        .unwrap();
+        let grantor_signature = grantor
+            .signing_key()
+            .sign(labels::GRANT_OFFER_SIGNATURE, &offer.to_canonical());
+        let delegate_authority = delegate.scoped_authority(secrets.scope, offer.hash());
+        let acceptance = GrantAcceptance::sign(
+            &offer,
+            &delegate.authority,
+            &delegate_authority,
+            Some(&delegate.persona),
+            later(60),
+        );
+        let future = Grant {
+            offer,
+            grantor_signature,
+            acceptance,
+        };
+        assert_eq!(
+            future.verify(None, Rights::CONTROLLER, NOW),
+            Err(GrantError::Expired)
+        );
+    }
+
+    #[test]
+    fn invitation_lifetime_is_bounded() {
+        let secrets = DropSecrets::generate().unwrap();
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
+        let mut delegate = delegate(18, Rights::READER, Suite::Classical);
+        delegate.invitation.expiry = later(MAX_LIFETIME.as_secs().saturating_add(1));
+        delegate.invitation.signature = delegate.authority.signing_key().sign(
+            labels::INVITATION_SIGNATURE,
+            &delegate.invitation.signing_bytes(),
+        );
+
+        assert_eq!(
+            GrantOffer::create(
+                delegate.invitation.version,
+                GrantId::from_bytes([18; 16]),
+                TargetScope::Drop(secrets.scope),
+                Rights::READER,
+                NOW,
+                later(1800),
+                0,
+                &delegate.invitation,
+                grantor.public(),
+                NOW,
+                None,
+                0,
+                &capabilities(&secrets, &[0]),
+            )
+            .unwrap_err(),
+            GrantError::PolicyMismatch
+        );
+    }
+
+    #[test]
+    fn an_expired_invitation_cannot_install_a_preaccepted_grant() {
+        let secrets = DropSecrets::generate().unwrap();
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
+        let mut delegate = delegate(19, Rights::READER, Suite::Classical);
+        delegate.invitation.expiry = later(100);
+        delegate.invitation.signature = delegate.authority.signing_key().sign(
+            labels::INVITATION_SIGNATURE,
+            &delegate.invitation.signing_bytes(),
+        );
+        let grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
+
+        assert_eq!(
+            grant.verify_for_authority(
+                None,
+                GrantAuthorityPolicy {
+                    root_rights: Rights::CONTROLLER,
+                    version: Version::CURRENT,
+                    scope: secrets.scope,
+                    attribution: AttributionMode::Audit,
+                    current_epoch: 0,
+                    now: later(101),
+                },
+            ),
             Err(GrantError::Expired)
         );
     }
@@ -1501,7 +1844,7 @@ mod tests {
     #[test]
     fn every_grant_structure_round_trips() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(13, Rights::EDITOR, Suite::Classical);
         let grant = issue(&secrets, &grantor, &delegate, Rights::EDITOR, 1, None);
 
@@ -1529,7 +1872,7 @@ mod tests {
     #[test]
     fn an_empty_validity_window_is_rejected_on_decode() {
         let secrets = DropSecrets::generate().unwrap();
-        let grantor = SigningKey::from_seed(&SymmetricKey::new([1; 32]));
+        let grantor = AuthoritySeed::from_secret(SymmetricKey::new([1; 32]));
         let delegate = delegate(14, Rights::READER, Suite::Classical);
         let mut grant = issue(&secrets, &grantor, &delegate, Rights::READER, 0, None);
         grant.offer.valid_until = grant.offer.valid_from;

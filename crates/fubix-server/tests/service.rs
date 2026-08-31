@@ -13,9 +13,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use fubix_proto::codec::{Decode, Encode};
 use fubix_proto::crypto::{SigningKey, SymmetricKey, pow};
-use fubix_proto::ids::{Locator, ROOT_GRANT_ID, RequestNonce};
+use fubix_proto::ids::{DropScope, Locator, ROOT_GRANT_ID, RequestNonce};
+use fubix_proto::keys::LocatorKey;
 use fubix_proto::objects::{
-    Discriminator, HeadCiphertexts, ObjectHeader, ObjectKind, SealedObject,
+    AuthorizationIntent, AuthorizedOperation, ChildContext, Discriminator, HeadAuthorization,
+    HeadCiphertexts, ObjectHeader, ObjectKind, SealedObject,
 };
 use fubix_proto::padding::Profile;
 use fubix_proto::rights::Rights;
@@ -127,9 +129,16 @@ fn sealed(kind: ObjectKind, generation: u64, content: &str) -> fubix_proto::obje
             RequestNonce::from_bytes([generation.to_be_bytes()[7]; 16]),
             None,
             0,
+            0,
+            0,
+            0,
             T0.saturating_add(Duration::from_days(30)),
             T0.saturating_add(MAX_LIFETIME),
             None,
+            (generation > 1).then_some(fubix_proto::objects::AuthorizationRef {
+                locator: fubix_proto::ids::Locator::from_bytes([0xA1; 32]),
+                commitment: fubix_proto::crypto::Digest::from_bytes([0xA2; 32]),
+            }),
             fubix_proto::wire::canonical_authority_set_hash(&[ServerAuthority {
                 grant_id: ROOT_GRANT_ID,
                 grant_hash: fubix_proto::crypto::Digest::default(),
@@ -214,6 +223,7 @@ fn context_with_authorities(
         sealed
             .header
             .child_context
+            .as_ref()
             .map(|child| child.head_manifest)
             .or_else(|| {
                 sealed
@@ -347,25 +357,128 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
     let mut cells = HeadCiphertexts::from_canonical(&next.ciphertext).unwrap();
     cells.generation[1..9].copy_from_slice(&2u64.to_be_bytes());
     *cells.expiry.last_mut().unwrap() ^= 1;
+    let predecessor = payload.header.head_manifest.unwrap();
+    let scope = DropScope::from_bytes([0x44; 16]);
+    let authorized_operation = AuthorizedOperation::Expiry;
+    let intent = AuthorizationIntent {
+        version: Version::CURRENT,
+        scope,
+        operation: authorized_operation,
+        predecessor_manifest: predecessor.commitment(),
+        predecessor_generation: 1,
+        successor_generation: 2,
+        predecessor_policy: predecessor.authority_commitment,
+        successor_policy: predecessor.authority_commitment,
+        required_right: authorized_operation.required_right().normalize(),
+        authorizer: ROOT_GRANT_ID,
+        authorizer_key: key.verifying_key(),
+        authorized_at: T0,
+        previous: None,
+        semantic_transition: None,
+        predecessor_key_epoch: 0,
+        successor_key_epoch: 0,
+        predecessor_lineage: 0,
+        successor_lineage: 0,
+        predecessor_policy_epoch: 0,
+        successor_policy_epoch: 0,
+        predecessor_revocation_epoch: 0,
+        successor_revocation_epoch: 0,
+        nonce: RequestNonce::from_bytes([0xA0; 16]),
+    };
+    let locator_key = LocatorKey::from_secret(SymmetricKey::new([0xA3; 32]));
+    let authorization_ref = intent.reference(locator_key.authorization(intent.commitment()));
     next.header.head_manifest = Some(cells.sign_manifest(
-        fubix_proto::ids::DropScope::from_bytes([0x44; 16]),
+        scope,
         Version::CURRENT,
         fubix_proto::objects::AttributionMode::Audit,
         2,
-        Some(payload.header.head_manifest.unwrap().commitment()),
+        Some(predecessor.commitment()),
         fubix_proto::objects::HeadChange::Expiry,
         RequestNonce::from_bytes([2; 16]),
         None,
         0,
+        0,
+        0,
+        0,
         shortened,
         T0.saturating_add(MAX_LIFETIME),
-        payload.header.head_manifest.unwrap().transition,
-        payload.header.head_manifest.unwrap().authority_commitment,
+        predecessor.transition,
+        Some(authorization_ref),
+        predecessor.authority_commitment,
         ROOT_GRANT_ID,
         &key,
     ));
     next.header.discriminator = Discriminator::from_generation(2);
     next.ciphertext = cells.to_canonical();
+    let successor = next.header.head_manifest.unwrap();
+    let authorization =
+        HeadAuthorization::sign(intent, predecessor, successor, authorities.clone(), &key);
+    let grant_commitment =
+        fubix_proto::objects::GrantRecord::from_server_authority(&authorities[0])
+            .attribution_commitment();
+    let authorization_sealed = fubix_proto::objects::seal_authorization(
+        ObjectHeader::new(
+            Version::CURRENT,
+            ObjectKind::HeadAuthorization,
+            0,
+            Discriminator::from_id(intent.nonce.to_bytes()),
+        )
+        .with_child_context(ChildContext {
+            anchor: locator,
+            scope,
+            head_manifest: predecessor.commitment(),
+            head_generation: 1,
+            grant_id: ROOT_GRANT_ID,
+            grant_commitment,
+            semantic: None,
+        }),
+        authorization_ref.locator,
+        &locator_key,
+        &authorization,
+    )
+    .unwrap();
+    let authorization_body = authorization_sealed.to_canonical();
+    let authorization_create = CreateRequest {
+        request: RequestContext {
+            protocol_version: fubix_proto::suite::PROTOCOL_VERSION,
+            operation: Operation::Create,
+            locator: authorization_ref.locator,
+            expected_generation: 1,
+            request_nonce: RequestNonce::from_bytes([0xA4; 16]),
+            body_hash: body_hash(&authorization_body),
+            authority_set_hash: fubix_proto::wire::authority_set_hash(Some(&[])),
+            requested_expiry: expiry,
+            grant_id: ROOT_GRANT_ID,
+            key_epoch: 0,
+            control_anchor: Some(locator),
+            expected_manifest: Some(predecessor.commitment()),
+            object_kind: ObjectKind::HeadAuthorization,
+        }
+        .sign(&key),
+        kind: ObjectKind::HeadAuthorization,
+        payload: authorization_sealed,
+        authorities: Vec::new(),
+        admission: Admission::None,
+        control_anchor: Some(locator),
+    };
+    let (_, response) = call(&state, endpoint::CREATE, &authorization_create).await;
+    let ResponseKind::Challenge(challenge) = response else {
+        panic!("expected an authorization-object challenge, got {response:?}");
+    };
+    let solution = pow::solve(&challenge, 8192).expect("solvable at difficulty 4");
+    let authorization_create = CreateRequest {
+        admission: Admission::ProofOfWork {
+            challenge,
+            solution,
+        },
+        ..authorization_create
+    };
+    let (_, response) = call(&state, endpoint::CREATE, &authorization_create).await;
+    assert!(
+        matches!(response, ResponseKind::Accepted { .. }),
+        "authorization proof fixture rejected: {response:?}"
+    );
+
     let next_body = next.to_canonical();
     let cas = CasRequest {
         request: context(

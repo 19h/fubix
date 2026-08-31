@@ -11,11 +11,11 @@
 //! padded request body:
 //!
 //! ```text
-//! POST /v6/object/fetch
-//! POST /v6/object/create
-//! POST /v6/object/cas
-//! POST /v6/object/purge
-//! POST /v6/quota/redeem
+//! POST /v8/object/fetch
+//! POST /v8/object/create
+//! POST /v8/object/cas
+//! POST /v8/object/purge
+//! POST /v8/quota/redeem
 //! ```
 //!
 //! This reduces accidental retention. It does not hide anything from the running
@@ -32,7 +32,7 @@
 //! hash, the requested expiry, the Grant, and the key epoch:
 //!
 //! ```text
-//! request_signature = Sign(sk_grant_api, "drop-api-request-v6" || RequestContext)
+//! request_signature = Sign(sk_grant_api, "drop-api-request-v8" || RequestContext)
 //! ```
 //!
 //! A malicious server can still deny service or withhold state. It cannot
@@ -81,15 +81,15 @@ pub const MAX_PURGE_TOTAL_TARGETS: u32 = 65_536;
 /// The endpoint paths of §16.1.
 pub mod endpoint {
     /// Retrieve an object by locator.
-    pub const FETCH: &str = "/v6/object/fetch";
+    pub const FETCH: &str = "/v8/object/fetch";
     /// Create a new object.
-    pub const CREATE: &str = "/v6/object/create";
+    pub const CREATE: &str = "/v8/object/create";
     /// Compare-and-swap a mutable object.
-    pub const CAS: &str = "/v6/object/cas";
+    pub const CAS: &str = "/v8/object/cas";
     /// Purge ciphertext from active storage.
-    pub const PURGE: &str = "/v6/object/purge";
+    pub const PURGE: &str = "/v8/object/purge";
     /// Obtain the deployment's proof-of-work admission policy.
-    pub const QUOTA: &str = "/v6/quota/redeem";
+    pub const QUOTA: &str = "/v8/quota/redeem";
 }
 
 /// The operation a signed request authorises.
@@ -119,6 +119,10 @@ pub enum Operation {
     HeadWitness = 11,
     /// Replace a catalog slot at an expected generation.
     CatalogCas = 12,
+    /// Install a controller-authorized snapshot and quarantine prior history.
+    HeadRepair = 13,
+    /// Re-encrypt historical plaintext into the current epoch and lineage.
+    HeadHistoricalImport = 14,
 }
 
 impl Operation {
@@ -134,6 +138,8 @@ impl Operation {
                 | Self::HeadDelegate
                 | Self::HeadRevoke
                 | Self::HeadWitness
+                | Self::HeadRepair
+                | Self::HeadHistoricalImport
                 | Self::CatalogCas
         )
     }
@@ -151,7 +157,7 @@ impl Operation {
             Self::HeadRotate => Rights::ROTATE,
             Self::HeadDelegate => Rights::DELEGATE,
             Self::HeadRevoke => Rights::REVOKE,
-            Self::HeadWitness => Rights::CONTROLLER,
+            Self::HeadWitness | Self::HeadRepair | Self::HeadHistoricalImport => Rights::CONTROLLER,
             Self::CatalogCas => Rights::APPEND,
         }
     }
@@ -174,6 +180,8 @@ impl Operation {
             10 => Some(Self::HeadRevoke),
             11 => Some(Self::HeadWitness),
             12 => Some(Self::CatalogCas),
+            13 => Some(Self::HeadRepair),
+            14 => Some(Self::HeadHistoricalImport),
             _ => None,
         }
     }
@@ -193,6 +201,8 @@ impl Operation {
             Self::HeadRevoke => "head-revoke",
             Self::HeadWitness => "head-witness",
             Self::CatalogCas => "catalog-cas",
+            Self::HeadRepair => "head-repair",
+            Self::HeadHistoricalImport => "head-historical-import",
         }
     }
 }
@@ -378,10 +388,7 @@ pub fn authority_set_hash(authorities: Option<&[ServerAuthority]>) -> Digest {
         }
     }
     map.finish();
-    hash::tagged(
-        labels::GRANT_HASH,
-        &[b"server-authority-set-v6", &writer.into_vec()],
-    )
+    hash::tagged(labels::AUTHORITY_SET, &[&writer.into_vec()])
 }
 
 /// Canonical commitment to an effective authority list.
@@ -472,9 +479,11 @@ pub fn purge_body(
 
 /// An authorization key registered against an object.
 ///
-/// This is all the server learns about delegation: a public key, attenuated
-/// rights and lifetime, an opaque Grant-chain commitment, remaining depth, and
-/// a revocation flag. It never sees a Grant, Persona, or invitation.
+/// This is the server's canonical authorization summary. The immutable public
+/// Grant envelope additionally exposes the signed Invitation, policy, optional
+/// Audit Persona, and countersignatures; only the HPKE-wrapped capabilities stay
+/// confidential. Protocol v8 does not claim to hide the delegation graph from
+/// the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerAuthority {
     /// The Grant this key acts under.
@@ -899,9 +908,9 @@ pub struct PurgeRequest {
     pub request: SignedRequest,
     /// Additional objects to remove alongside the one named in the context.
     ///
-    /// A Drop's revisions are independent objects with no server-visible link to
-    /// their Head, so purging a Drop means naming them. The client knows the list;
-    /// the server never learns what the list means.
+    /// A targeted purge commits to explicit child locators. Every child carries
+    /// a server-visible control anchor, so the service verifies that each target
+    /// belongs to the authorizing Head; Delete instead snapshots server inventory.
     pub targets: Vec<Locator>,
     /// Full operation identity and target-set commitment.
     pub manifest: PurgeManifest,
@@ -1528,7 +1537,7 @@ mod tests {
             endpoint::PURGE,
             endpoint::QUOTA,
         ] {
-            assert!(path.starts_with("/v6/"));
+            assert!(path.starts_with("/v8/"));
             assert!(!path.contains('{'));
             assert!(!path.contains(':'));
         }

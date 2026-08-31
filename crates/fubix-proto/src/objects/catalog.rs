@@ -12,8 +12,8 @@
 //! Sharding replaces the single object with a fixed grid of candidate slots:
 //!
 //! ```text
-//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v6"     || u64be(e) || u16be(i))
-//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v6" || u64be(e) || u16be(i), 32)
+//! slot_locator[e,i] = HMAC-SHA-256(K_locator, "catalog-slot-v8"     || u64be(e) || u16be(i))
+//! slot_key[e,i]     = HKDF-Expand (K_catalog, "catalog-slot-key-v8" || u64be(e) || u16be(i), 32)
 //! ```
 //!
 //! With weekly epochs across the 180-day maximum lifetime there are
@@ -513,7 +513,7 @@ mod tests {
             authority: CatalogAuthority {
                 rights: Rights::READER,
                 grant_id: crate::ids::ROOT_GRANT_ID,
-                capability: "v6/abc".into(),
+                capability: "v8/abc".into(),
             },
             title: Some("notes".into()),
             tags: vec!["work".into()],
@@ -543,7 +543,7 @@ mod tests {
         let expected_locator = Locator::from_bytes(kdf::hmac_sha256(
             roots.locator.expose_slice(),
             &[
-                b"catalog-slot-v6",
+                b"catalog-slot-v8",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],
@@ -553,7 +553,7 @@ mod tests {
         let expected_key = kdf::derive::<32>(
             &roots.catalog,
             &[
-                b"catalog-slot-key-v6",
+                b"catalog-slot-key-v8",
                 &2_800u64.to_be_bytes(),
                 &42u16.to_be_bytes(),
             ],

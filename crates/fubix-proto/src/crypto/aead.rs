@@ -3,7 +3,7 @@
 //! # Construction
 //!
 //! ```text
-//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v6" || aad, 64)
+//! okm            = HKDF-Expand-SHA256(key, "fubix/aead-v8" || aad, 64)
 //! k_enc, k_com   = okm[0..32], okm[32..64]
 //! nonce          = random(24)
 //! sealed         = version(3) || k_com || nonce
@@ -32,6 +32,8 @@ use chacha20poly1305::{
 };
 use subtle::ConstantTimeEq;
 
+use crate::labels;
+
 use super::kdf;
 use super::random::{self, RandomError};
 use super::secret::{Secret, SymmetricKey};
@@ -50,8 +52,6 @@ pub const TAG_LEN: usize = 16;
 /// Total ciphertext expansion over the plaintext length.
 pub const OVERHEAD: usize = VERSION_LEN + COMMITMENT_LEN + NONCE_LEN + TAG_LEN;
 
-const DERIVATION_LABEL: &[u8] = b"fubix/aead-v6";
-
 /// Authenticated decryption failed.
 ///
 /// The variant is deliberately opaque: distinguishing "wrong key" from "tampered
@@ -61,7 +61,7 @@ const DERIVATION_LABEL: &[u8] = b"fubix/aead-v6";
 pub struct AeadError;
 
 fn subkeys(key: &SymmetricKey, aad: &[u8]) -> (SymmetricKey, [u8; COMMITMENT_LEN]) {
-    let okm = kdf::derive::<64>(key, &[DERIVATION_LABEL, aad]);
+    let okm = kdf::derive::<64>(key, &[labels::AEAD, aad]);
     let bytes = okm.expose();
     let mut enc = [0u8; 32];
     let mut com = [0u8; COMMITMENT_LEN];

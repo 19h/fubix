@@ -33,11 +33,12 @@
 
 use fubix_proto::codec::{self, Decode, Encode, Reader, Writer};
 use fubix_proto::crypto::Digest;
-use fubix_proto::ids::{Locator, ROOT_GRANT_ID, RequestNonce};
+use fubix_proto::ids::{GrantId, InvitationId, Locator, ROOT_GRANT_ID, RequestNonce};
 use fubix_proto::objects::catalog::EPOCH_SECS;
 use fubix_proto::objects::grant::MAX_DELEGATION_DEPTH;
 use fubix_proto::objects::{
-    Discriminator, Grant, GrantAuthorityPolicy, GrantRecord, HeadCiphertexts, HeadTransition,
+    AttributionMode, AuthorizedOperation, ChildSemantic, Discriminator, Grant,
+    GrantAuthorityPolicy, GrantRecord, HeadAuthorization, HeadCiphertexts, HeadTransition,
     MAX_HISTORY_OBJECTS, ObjectKind, SealedObject, TargetScope, TransitionKind,
 };
 use fubix_proto::rights::Rights;
@@ -55,16 +56,42 @@ use crate::error::{Result, StoreError};
 use crate::record::{Burial, NonceClaim, NonceRecord, ObjectRecord, Outcome, Tombstone};
 
 /// Trusted result of linearizing a child create against its live Head anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildPersistence {
+    Pending = 1,
+    Persisted = 2,
+    Retired = 3,
+    QuarantinedPending = 4,
+    QuarantinedPersisted = 5,
+}
+
+impl ChildPersistence {
+    const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Pending),
+            2 => Some(Self::Persisted),
+            3 => Some(Self::Retired),
+            4 => Some(Self::QuarantinedPending),
+            5 => Some(Self::QuarantinedPersisted),
+            _ => None,
+        }
+    }
+}
+
+/// Trusted result of linearizing a child create against its live Head anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChildPermit {
     pub(crate) anchor: Locator,
     pub(crate) head_manifest: Digest,
     pub(crate) head_generation: u64,
+    pub(crate) selection_lineage: u64,
     pub(crate) grant_id: fubix_proto::ids::GrantId,
     pub(crate) required_right: Rights,
     pub(crate) child_kind: ObjectKind,
     pub(crate) child_locator: Locator,
     pub(crate) child_body_hash: Digest,
+    pub(crate) child_semantic: Option<ChildSemantic>,
+    pub(crate) child_semantic_digest: Option<Digest>,
     pub(crate) grant_commitment: Digest,
     pub(crate) observed_heads: Vec<Digest>,
     pub(crate) observed_visibility: Option<Digest>,
@@ -75,21 +102,32 @@ pub(crate) struct ChildPermit {
     pub(crate) effective_expiry: Timestamp,
     pub(crate) absolute_max_expiry: Timestamp,
     pub(crate) permit_expiry: Timestamp,
-    pub(crate) persisted: bool,
+    state: ChildPersistence,
     pub(crate) consumed: bool,
     pub(crate) transition: Option<HeadTransition>,
+    pub(crate) authorization: Option<HeadAuthorization>,
     pub(crate) grant_envelope: Option<Grant>,
+    pub(crate) payload_len: u64,
+    pub(crate) history_reserved: bool,
 }
 
 impl ChildPermit {
     fn matches(&self, command: &CreateCommand, commitment: Digest) -> bool {
         let context = &command.request.context;
-        self.anchor == command.control_anchor.unwrap_or(command.locator)
+        !matches!(
+            self.state,
+            ChildPersistence::Retired
+                | ChildPersistence::QuarantinedPending
+                | ChildPersistence::QuarantinedPersisted
+        ) && self.anchor == command.control_anchor.unwrap_or(command.locator)
             && self.head_manifest == context.expected_manifest.unwrap_or_default()
             && self.head_generation == context.expected_generation
             && self.grant_id == context.grant_id
             && (Some(self.required_right) == child_right(command.kind)
-                || command.kind == ObjectKind::HeadTransition)
+                || matches!(
+                    command.kind,
+                    ObjectKind::HeadTransition | ObjectKind::HeadAuthorization
+                ))
             && self.child_kind == command.kind
             && self.child_locator == command.locator
             && self.child_body_hash == body_hash(&command.payload)
@@ -101,7 +139,7 @@ impl ChildPermit {
 
 impl Encode for ChildPermit {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(22);
+        let mut map = writer.map(28);
         self.anchor.encode(map.key(1));
         self.head_manifest.encode(map.key(2));
         map.key(3).uint(self.head_generation);
@@ -128,7 +166,7 @@ impl Encode for ChildPermit {
             None => map.key(17).null(),
             Some(tip) => tip.encode(map.key(17)),
         }
-        map.key(18).bool(self.persisted);
+        map.key(18).uint(self.state as u64);
         map.key(19).bool(self.consumed);
         match self.observed_transition {
             None => map.key(20).null(),
@@ -142,6 +180,21 @@ impl Encode for ChildPermit {
             None => map.key(22).null(),
             Some(grant) => grant.encode(map.key(22)),
         }
+        match &self.child_semantic {
+            None => map.key(23).null(),
+            Some(semantic) => semantic.encode(map.key(23)),
+        }
+        match self.child_semantic_digest {
+            None => map.key(24).null(),
+            Some(digest) => digest.encode(map.key(24)),
+        }
+        map.key(25).uint(self.payload_len);
+        map.key(26).bool(self.history_reserved);
+        map.key(27).uint(self.selection_lineage);
+        match &self.authorization {
+            None => map.key(28).null(),
+            Some(authorization) => authorization.encode(map.key(28)),
+        }
         map.finish();
     }
 }
@@ -153,6 +206,7 @@ impl Decode for ChildPermit {
             anchor: Locator::decode(map.key(1)?)?,
             head_manifest: Digest::decode(map.key(2)?)?,
             head_generation: map.key(3)?.uint()?,
+            selection_lineage: 0,
             grant_id: fubix_proto::ids::GrantId::decode(map.key(4)?)?,
             required_right: Rights::decode(map.key(5)?)?,
             child_kind: ObjectKind::decode(map.key(6)?)?,
@@ -167,11 +221,16 @@ impl Decode for ChildPermit {
             grant_commitment: Digest::default(),
             observed_heads: Vec::new(),
             observed_visibility: None,
-            persisted: false,
+            state: ChildPersistence::Pending,
             consumed: false,
             observed_transition: None,
             transition: None,
+            authorization: None,
             grant_envelope: None,
+            child_semantic: None,
+            child_semantic_digest: None,
+            payload_len: 0,
+            history_reserved: false,
         };
         value.grant_commitment = Digest::decode(map.key(15)?)?;
         value.observed_heads = map
@@ -179,13 +238,127 @@ impl Decode for ChildPermit {
             .array(fubix_proto::objects::head::MAX_HEADS)?
             .collect(Digest::decode)?;
         value.observed_visibility = map.key(17)?.option(Digest::decode)?;
-        value.persisted = map.key(18)?.bool()?;
+        value.state = ChildPersistence::from_code(map.key(18)?.uint()?).ok_or(
+            codec::CodecError::Invalid("invalid child persistence state"),
+        )?;
         value.consumed = map.key(19)?.bool()?;
         value.observed_transition = map
             .key(20)?
             .option(fubix_proto::objects::TransitionRef::decode)?;
         value.transition = map.key(21)?.option(HeadTransition::decode)?;
         value.grant_envelope = map.key(22)?.option(Grant::decode)?;
+        value.child_semantic = map.key(23)?.option(ChildSemantic::decode)?;
+        value.child_semantic_digest = map.key(24)?.option(Digest::decode)?;
+        value.payload_len = map.key(25)?.uint()?;
+        value.history_reserved = map.key(26)?.bool()?;
+        value.selection_lineage = map.key(27)?.uint()?;
+        value.authorization = map.key(28)?.option(HeadAuthorization::decode)?;
+        map.end()?;
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GrantUsage {
+    live_objects: u32,
+    live_bytes: u64,
+    pending_objects: u32,
+    pending_bytes: u64,
+}
+
+impl Encode for GrantUsage {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(4);
+        map.key(1).uint(u64::from(self.live_objects));
+        map.key(2).uint(self.live_bytes);
+        map.key(3).uint(u64::from(self.pending_objects));
+        map.key(4).uint(self.pending_bytes);
+        map.finish();
+    }
+}
+
+impl Decode for GrantUsage {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let value = Self {
+            live_objects: map.key(1)?.u32()?,
+            live_bytes: map.key(2)?.uint()?,
+            pending_objects: map.key(3)?.u32()?,
+            pending_bytes: map.key(4)?.uint()?,
+        };
+        map.end()?;
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildIndexRecord {
+    grant_id: GrantId,
+    kind: ObjectKind,
+    payload_len: u64,
+    permit_nonce: RequestNonce,
+    permit_expiry: Timestamp,
+    state: ChildPersistence,
+    selection_lineage: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvitationClaim {
+    pub(crate) anchor: Locator,
+    pub(crate) grant: Digest,
+    pub(crate) expires_at: Timestamp,
+}
+
+impl Encode for InvitationClaim {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(3);
+        self.anchor.encode(map.key(1));
+        self.grant.encode(map.key(2));
+        self.expires_at.encode(map.key(3));
+        map.finish();
+    }
+}
+
+impl Decode for InvitationClaim {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let value = Self {
+            anchor: Locator::decode(map.key(1)?)?,
+            grant: Digest::decode(map.key(2)?)?,
+            expires_at: Timestamp::decode(map.key(3)?)?,
+        };
+        map.end()?;
+        Ok(value)
+    }
+}
+
+impl Encode for ChildIndexRecord {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(7);
+        self.grant_id.encode(map.key(1));
+        self.kind.encode(map.key(2));
+        map.key(3).uint(self.payload_len);
+        self.permit_nonce.encode(map.key(4));
+        self.permit_expiry.encode(map.key(5));
+        map.key(6).uint(self.state as u64);
+        map.key(7).uint(self.selection_lineage);
+        map.finish();
+    }
+}
+
+impl Decode for ChildIndexRecord {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let value = Self {
+            grant_id: GrantId::decode(map.key(1)?)?,
+            kind: ObjectKind::decode(map.key(2)?)?,
+            payload_len: map.key(3)?.uint()?,
+            permit_nonce: RequestNonce::decode(map.key(4)?)?,
+            permit_expiry: Timestamp::decode(map.key(5)?)?,
+            state: ChildPersistence::from_code(map.key(6)?.uint()?)
+                .ok_or(codec::CodecError::Invalid("invalid child inventory state"))?,
+            selection_lineage: map.key(7)?.uint()?,
+        };
         map.end()?;
         Ok(value)
     }
@@ -204,27 +377,48 @@ pub(crate) const TOMB_EXPIRY: TableDefinition<'static, &[u8; 40], ()> =
     TableDefinition::new("tomb_expiry");
 /// Exact phase outcomes, keyed by `namespace || locator || request_nonce`.
 pub(crate) const NONCE: TableDefinition<'static, &[u8; 49], &[u8]> =
-    TableDefinition::new("nonce_v6");
+    TableDefinition::new("nonce_v8");
 /// Outcome expiry index: `u64be(expiry) || namespace || locator || nonce`.
 pub(crate) const NONCE_EXPIRY: TableDefinition<'static, &[u8; 57], ()> =
-    TableDefinition::new("nonce_expiry_v6");
+    TableDefinition::new("nonce_expiry_v8");
 /// Shard-local ownership of a nonce by one complete external command.
 pub(crate) const NONCE_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
-    TableDefinition::new("nonce_claim_v6");
+    TableDefinition::new("nonce_claim_v8");
 /// Nonce-claim expiry index: `u64be(expiry) || nonce`.
 pub(crate) const NONCE_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
-    TableDefinition::new("nonce_claim_expiry_v6");
+    TableDefinition::new("nonce_claim_expiry_v8");
 /// Durable child authorization permits, keyed by `anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT: TableDefinition<'static, &[u8; 48], &[u8]> =
-    TableDefinition::new("child_permit_v6");
+    TableDefinition::new("child_permit_v8");
 /// Permit expiry index: `u64be(expiry) || anchor || request_nonce`.
 pub(crate) const CHILD_PERMIT_EXPIRY: TableDefinition<'static, &[u8; 56], ()> =
-    TableDefinition::new("child_permit_expiry_v6");
+    TableDefinition::new("child_permit_expiry_v8");
 /// Permit lookup by exact `anchor || immutable child locator`.
 pub(crate) const CHILD_PERMIT_LOCATOR: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
-    TableDefinition::new("child_permit_locator_v6");
-/// Hard storage-schema marker. A populated v4 shard is never reinterpreted.
-pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v6");
+    TableDefinition::new("child_permit_locator_v8");
+/// At most one live transition permit may name a given semantic child.
+pub(crate) const TRANSITION_RESERVATION: TableDefinition<'static, &[u8; 64], &[u8; 16]> =
+    TableDefinition::new("transition_reservation_v8");
+/// Authoritative inventory of every pending or live immutable Drop child.
+pub(crate) const CHILD_INDEX: TableDefinition<'static, &[u8; 64], &[u8]> =
+    TableDefinition::new("child_index_v8");
+/// Anchor-specific locator fences for expired or deleted child authorizations.
+pub(crate) const CHILD_FENCE: TableDefinition<'static, &[u8; 64], u64> =
+    TableDefinition::new("child_fence_v8");
+/// Fence expiry index: `u64be(expiry) || anchor || child`.
+pub(crate) const CHILD_FENCE_EXPIRY: TableDefinition<'static, &[u8; 72], ()> =
+    TableDefinition::new("child_fence_expiry_v8");
+/// Bounded object and byte usage keyed by `anchor || GrantId`.
+pub(crate) const GRANT_USAGE: TableDefinition<'static, &[u8; 48], &[u8]> =
+    TableDefinition::new("grant_usage_v8");
+/// Globally sharded one-use Invitation claims, keyed by InvitationId.
+pub(crate) const INVITATION_CLAIM: TableDefinition<'static, &[u8; 16], &[u8]> =
+    TableDefinition::new("invitation_claim_v8");
+/// Claim expiry index: `u64be(expiry) || InvitationId`.
+pub(crate) const INVITATION_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()> =
+    TableDefinition::new("invitation_claim_expiry_v8");
+/// Hard storage-schema marker. A populated pre-v8 shard is never reinterpreted.
+pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v8");
 /// Durable signed purge chunks, keyed by anchor, operation id, and batch index.
 pub(crate) const PURGE_BATCH: TableDefinition<'static, &[u8; 52], &[u8]> =
     TableDefinition::new("purge_batch");
@@ -235,6 +429,23 @@ pub(crate) const PURGE_BATCH_EXPIRY: TableDefinition<'static, &[u8; 60], ()> =
 /// How long a recorded request outcome is retained for idempotent replay.
 pub const NONCE_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Maximum time between a linearized child authorization and its persistence.
+pub(crate) const CHILD_PERMIT_TTL: Duration = Duration::from_secs(10 * 60);
+/// Maximum immutable children (including pending reservations) per Drop.
+pub(crate) const MAX_DROP_CHILD_OBJECTS: u32 = 4_096;
+/// Maximum immutable ciphertext bytes per Drop.
+pub(crate) const MAX_DROP_CHILD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum immutable children attributable to one Grant.
+pub(crate) const MAX_GRANT_CHILD_OBJECTS: u32 = 512;
+/// Maximum immutable ciphertext bytes attributable to one Grant.
+pub(crate) const MAX_GRANT_CHILD_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum outstanding create reservations held by one Grant.
+pub(crate) const MAX_GRANT_PENDING_OBJECTS: u32 = 8;
+/// Capacity unavailable to delegated writers so a controller can repair/delete.
+pub(crate) const CONTROLLER_OBJECT_RESERVE: u32 = 64;
+/// Byte capacity unavailable to delegated writers.
+pub(crate) const CONTROLLER_BYTE_RESERVE: u64 = 8 * 1024 * 1024;
+/// History capacity unavailable to delegated writers.
+pub(crate) const CONTROLLER_HISTORY_RESERVE: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PurgeBatchRecord {
@@ -247,13 +458,14 @@ struct PurgeBatchRecord {
     targets: Vec<Locator>,
     request_commitment: Digest,
     authorized_at: Timestamp,
+    absolute_max_expiry: Timestamp,
     completed: bool,
     expires_at: Timestamp,
 }
 
 impl Encode for PurgeBatchRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(11);
+        let mut map = writer.map(12);
         map.key(1).uint(match self.operation {
             Operation::Purge => 1,
             Operation::Delete => 2,
@@ -273,6 +485,7 @@ impl Encode for PurgeBatchRecord {
         self.authorized_at.encode(map.key(9));
         map.key(10).bool(self.completed);
         self.expires_at.encode(map.key(11));
+        self.absolute_max_expiry.encode(map.key(12));
         map.finish();
     }
 }
@@ -292,12 +505,13 @@ impl Decode for PurgeBatchRecord {
         let finalize = map.key(6)?.bool()?;
         let targets = map
             .key(7)?
-            .array(fubix_proto::wire::MAX_PURGE_TARGETS)?
+            .array(MAX_DROP_CHILD_OBJECTS as usize)?
             .collect(Locator::decode)?;
         let request_commitment = Digest::decode(map.key(8)?)?;
         let authorized_at = Timestamp::decode(map.key(9)?)?;
         let completed = map.key(10)?.bool()?;
         let expires_at = Timestamp::decode(map.key(11)?)?;
+        let absolute_max_expiry = Timestamp::decode(map.key(12)?)?;
         map.end()?;
         Ok(Self {
             operation,
@@ -309,6 +523,7 @@ impl Decode for PurgeBatchRecord {
             targets,
             request_commitment,
             authorized_at,
+            absolute_max_expiry,
             completed,
             expires_at,
         })
@@ -329,6 +544,7 @@ pub(crate) struct PurgeExecution {
     pub(crate) targets: Vec<Locator>,
     pub(crate) request_commitment: Digest,
     pub(crate) authorized_at: Timestamp,
+    pub(crate) absolute_max_expiry: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +566,7 @@ impl PurgeBatchRecord {
             targets: self.targets.clone(),
             request_commitment: self.request_commitment,
             authorized_at: self.authorized_at,
+            absolute_max_expiry: self.absolute_max_expiry,
         }
     }
 
@@ -392,6 +609,473 @@ fn child_permit_locator_key(anchor: Locator, child: Locator) -> [u8; 64] {
     key[..32].copy_from_slice(anchor.as_bytes());
     key[32..].copy_from_slice(child.as_bytes());
     key
+}
+
+fn child_fence_expiry_key(expiry: Timestamp, fence_key: [u8; 64]) -> [u8; 72] {
+    let mut key = [0u8; 72];
+    key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
+    key[8..].copy_from_slice(&fence_key);
+    key
+}
+
+fn is_child_fenced(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+    now: Timestamp,
+) -> Result<bool> {
+    Ok(txn
+        .open_table(CHILD_FENCE)?
+        .get(&child_permit_locator_key(anchor, child))?
+        .is_some_and(|expiry| now.as_secs() < expiry.value()))
+}
+
+fn fence_child_authorization(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+    absolute_max_expiry: Timestamp,
+) -> Result<()> {
+    let key = child_permit_locator_key(anchor, child);
+    let mut table = txn.open_table(CHILD_FENCE)?;
+    if let Some(existing) = table.get(&key)? {
+        let existing = Timestamp::from_secs(existing.value());
+        if existing >= absolute_max_expiry {
+            return Ok(());
+        }
+        txn.open_table(CHILD_FENCE_EXPIRY)?
+            .remove(&child_fence_expiry_key(existing, key))?;
+    }
+    table.insert(&key, absolute_max_expiry.as_secs())?;
+    drop(table);
+    txn.open_table(CHILD_FENCE_EXPIRY)?
+        .insert(&child_fence_expiry_key(absolute_max_expiry, key), ())?;
+    Ok(())
+}
+
+fn indexed_children(
+    txn: &WriteTransaction,
+    anchor: Locator,
+) -> Result<Vec<(Locator, ChildIndexRecord)>> {
+    let mut first = [0u8; 64];
+    first[..32].copy_from_slice(anchor.as_bytes());
+    let mut last = [0xff; 64];
+    last[..32].copy_from_slice(anchor.as_bytes());
+    let table = txn.open_table(CHILD_INDEX)?;
+    let entries = table
+        .range::<&[u8; 64]>(&first..=&last)?
+        .map(|entry| {
+            let (key, value) = entry?;
+            let locator = Locator::from_slice(&key.value()[32..]).ok_or(StoreError::Corrupt {
+                context: "child inventory locator",
+            })?;
+            let record = decode(value.value(), "child inventory entry")?;
+            Ok((locator, record))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if entries.len() > MAX_DROP_CHILD_OBJECTS as usize {
+        return Err(StoreError::Corrupt {
+            context: "child inventory bound",
+        });
+    }
+    Ok(entries)
+}
+
+fn remove_child_accounting(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+    indexed: ChildIndexRecord,
+) -> Result<()> {
+    let permit_key = child_permit_key(anchor, indexed.permit_nonce);
+    let permit = txn
+        .open_table(CHILD_PERMIT)?
+        .get(&permit_key)?
+        .map(|stored| decode::<ChildPermit>(stored.value(), "child permit"))
+        .transpose()?;
+    if let Some(permit) = permit.as_ref() {
+        if permit.anchor != anchor
+            || permit.child_locator != child
+            || permit.grant_id != indexed.grant_id
+            || permit.permit_expiry != indexed.permit_expiry
+        {
+            return Err(StoreError::Corrupt {
+                context: "child permit inventory binding",
+            });
+        }
+        release_transition_reservation(txn, indexed.permit_nonce, permit)?;
+    }
+    txn.open_table(CHILD_PERMIT)?.remove(&permit_key)?;
+    txn.open_table(CHILD_PERMIT_EXPIRY)?
+        .remove(&child_permit_expiry_key(indexed.permit_expiry, permit_key))?;
+    txn.open_table(CHILD_PERMIT_LOCATOR)?
+        .remove(&child_permit_locator_key(anchor, child))?;
+    // If the removed object is itself a semantic child, invalidate any
+    // certificate reservation that named it before the certificate can commit.
+    txn.open_table(TRANSITION_RESERVATION)?
+        .remove(&child_permit_locator_key(anchor, child))?;
+
+    let Some(mut anchor_record) = load(txn, anchor)? else {
+        txn.open_table(CHILD_INDEX)?
+            .remove(&child_permit_locator_key(anchor, child))?;
+        return Ok(());
+    };
+    let mut usage = load_grant_usage(txn, anchor, indexed.grant_id)?;
+    if indexed.state == ChildPersistence::Retired {
+        // Collection already released the pending counters before asking the
+        // facade to durably fence the possible cross-shard write.
+    } else if matches!(
+        indexed.state,
+        ChildPersistence::Persisted | ChildPersistence::QuarantinedPersisted
+    ) {
+        anchor_record.child_objects = anchor_record.child_objects.saturating_sub(1);
+        anchor_record.child_bytes = anchor_record
+            .child_bytes
+            .saturating_sub(indexed.payload_len);
+        usage.live_objects = usage.live_objects.saturating_sub(1);
+        usage.live_bytes = usage.live_bytes.saturating_sub(indexed.payload_len);
+    } else {
+        anchor_record.pending_child_objects = anchor_record.pending_child_objects.saturating_sub(1);
+        anchor_record.pending_child_bytes = anchor_record
+            .pending_child_bytes
+            .saturating_sub(indexed.payload_len);
+        usage.pending_objects = usage.pending_objects.saturating_sub(1);
+        usage.pending_bytes = usage.pending_bytes.saturating_sub(indexed.payload_len);
+        if matches!(indexed.kind, ObjectKind::Revision | ObjectKind::Visibility) {
+            anchor_record.pending_history_objects =
+                anchor_record.pending_history_objects.saturating_sub(1);
+        }
+    }
+    txn.open_table(META)?
+        .insert(anchor.as_bytes(), anchor_record.to_canonical().as_slice())?;
+    store_grant_usage(txn, anchor, indexed.grant_id, usage)?;
+    txn.open_table(CHILD_INDEX)?
+        .remove(&child_permit_locator_key(anchor, child))?;
+    Ok(())
+}
+
+fn cancel_pending_child(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    child: Locator,
+    indexed: ChildIndexRecord,
+) -> Result<()> {
+    if indexed.state == ChildPersistence::Persisted {
+        return Ok(());
+    }
+    remove_child_accounting(txn, anchor, child, indexed)
+}
+
+fn reserve_transition(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    semantic_child: Locator,
+    transition_nonce: RequestNonce,
+) -> Result<bool> {
+    let key = child_permit_locator_key(anchor, semantic_child);
+    let mut table = txn.open_table(TRANSITION_RESERVATION)?;
+    if let Some(existing) = table.get(&key)? {
+        return Ok(existing.value() == transition_nonce.as_bytes());
+    }
+    table.insert(&key, transition_nonce.as_bytes())?;
+    Ok(true)
+}
+
+fn transition_reservation_matches(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    semantic_child: Locator,
+    transition_nonce: RequestNonce,
+) -> Result<bool> {
+    Ok(txn
+        .open_table(TRANSITION_RESERVATION)?
+        .get(&child_permit_locator_key(anchor, semantic_child))?
+        .is_some_and(|stored| stored.value() == transition_nonce.as_bytes()))
+}
+
+fn release_transition_reservation(
+    txn: &WriteTransaction,
+    transition_nonce: RequestNonce,
+    permit: &ChildPermit,
+) -> Result<()> {
+    let Some(certificate) = permit.transition.as_ref() else {
+        return Ok(());
+    };
+    let key = child_permit_locator_key(permit.anchor, certificate.child_locator);
+    let matches = txn
+        .open_table(TRANSITION_RESERVATION)?
+        .get(&key)?
+        .is_some_and(|stored| stored.value() == transition_nonce.as_bytes());
+    if matches {
+        txn.open_table(TRANSITION_RESERVATION)?.remove(&key)?;
+    }
+    Ok(())
+}
+
+/// Establishes the repair/rotation cut as one transaction with the Head CAS.
+/// Every unconsumed permit from an older selection lineage becomes permanently
+/// unusable, and every reservation it held is released. Persisted ciphertext is
+/// retained for explicit purge or a future controller-only historical import,
+/// but ordinary publication can no longer name it.
+fn quarantine_prior_lineage_permits(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    current_lineage: u64,
+) -> Result<()> {
+    for (child, mut indexed) in indexed_children(txn, anchor)? {
+        if indexed.selection_lineage >= current_lineage {
+            continue;
+        }
+        let permit_key = child_permit_key(anchor, indexed.permit_nonce);
+        let mut permit: ChildPermit = {
+            let table = txn.open_table(CHILD_PERMIT)?;
+            let Some(stored) = table.get(&permit_key)? else {
+                return Err(StoreError::Corrupt {
+                    context: "lineage child has no permit",
+                });
+            };
+            decode(stored.value(), "child permit")?
+        };
+        if permit.selection_lineage != indexed.selection_lineage
+            || permit.child_locator != child
+            || permit.anchor != anchor
+        {
+            return Err(StoreError::Corrupt {
+                context: "lineage permit inventory binding",
+            });
+        }
+        if permit.consumed
+            || matches!(
+                permit.state,
+                ChildPersistence::QuarantinedPending | ChildPersistence::QuarantinedPersisted
+            )
+        {
+            continue;
+        }
+        release_transition_reservation(txn, indexed.permit_nonce, &permit)?;
+        txn.open_table(TRANSITION_RESERVATION)?
+            .remove(&child_permit_locator_key(anchor, child))?;
+        let quarantined_state = if permit.state == ChildPersistence::Pending {
+            release_pending_child(txn, &permit)?;
+            permit.history_reserved = false;
+            ChildPersistence::QuarantinedPending
+        } else {
+            ChildPersistence::QuarantinedPersisted
+        };
+        permit.consumed = true;
+        permit.state = quarantined_state;
+        indexed.state = quarantined_state;
+        txn.open_table(CHILD_PERMIT)?
+            .insert(&permit_key, permit.to_canonical().as_slice())?;
+        txn.open_table(CHILD_INDEX)?.insert(
+            &child_permit_locator_key(anchor, child),
+            indexed.to_canonical().as_slice(),
+        )?;
+    }
+    Ok(())
+}
+
+fn grant_usage_key(anchor: Locator, grant_id: GrantId) -> [u8; 48] {
+    let mut key = [0u8; 48];
+    key[..32].copy_from_slice(anchor.as_bytes());
+    key[32..].copy_from_slice(grant_id.as_bytes());
+    key
+}
+
+fn invitation_claim_expiry_key(expiry: Timestamp, invitation: InvitationId) -> [u8; 24] {
+    let mut key = [0u8; 24];
+    key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
+    key[8..].copy_from_slice(invitation.as_bytes());
+    key
+}
+
+/// Atomically claims a globally sharded Invitation. Exact retries are accepted;
+/// a different Drop or Grant can never reuse the identifier during its lifetime.
+pub(crate) fn claim_invitation(
+    txn: &WriteTransaction,
+    invitation: InvitationId,
+    claim: InvitationClaim,
+) -> Result<bool> {
+    let mut table = txn.open_table(INVITATION_CLAIM)?;
+    if let Some(stored) = table.get(invitation.as_bytes())? {
+        let existing: InvitationClaim = decode(stored.value(), "Invitation claim")?;
+        return Ok(existing == claim);
+    }
+    table.insert(invitation.as_bytes(), claim.to_canonical().as_slice())?;
+    drop(table);
+    txn.open_table(INVITATION_CLAIM_EXPIRY)?.insert(
+        &invitation_claim_expiry_key(claim.expires_at, invitation),
+        (),
+    )?;
+    Ok(true)
+}
+
+/// Releases an unpersisted authorization when a cross-shard prerequisite (such
+/// as the global Invitation claim) fails.
+pub(crate) fn cancel_child_authorization(
+    txn: &WriteTransaction,
+    permit: &ChildPermit,
+) -> Result<bool> {
+    let Some(indexed) = txn
+        .open_table(CHILD_INDEX)?
+        .get(&child_permit_locator_key(
+            permit.anchor,
+            permit.child_locator,
+        ))?
+        .map(|stored| decode::<ChildIndexRecord>(stored.value(), "child inventory entry"))
+        .transpose()?
+    else {
+        return Ok(true);
+    };
+    if indexed.state == ChildPersistence::Retired {
+        // Expiry collection already released the counters and owns the durable
+        // fence-before-retire follow-up.
+        return Ok(true);
+    }
+    let key = child_permit_key(permit.anchor, indexed.permit_nonce);
+    let matches = txn
+        .open_table(CHILD_PERMIT)?
+        .get(&key)?
+        .map(|stored| decode::<ChildPermit>(stored.value(), "child permit"))
+        .transpose()?
+        .is_some_and(|stored| stored == *permit && stored.state == ChildPersistence::Pending);
+    if indexed.state != ChildPersistence::Pending || !matches {
+        return Ok(false);
+    }
+    cancel_pending_child(txn, permit.anchor, permit.child_locator, indexed)?;
+    Ok(true)
+}
+
+fn load_grant_usage(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    grant_id: GrantId,
+) -> Result<GrantUsage> {
+    txn.open_table(GRANT_USAGE)?
+        .get(&grant_usage_key(anchor, grant_id))?
+        .map(|stored| decode(stored.value(), "Grant resource usage"))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn store_grant_usage(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    grant_id: GrantId,
+    usage: GrantUsage,
+) -> Result<()> {
+    let key = grant_usage_key(anchor, grant_id);
+    let mut table = txn.open_table(GRANT_USAGE)?;
+    if usage == GrantUsage::default() {
+        table.remove(&key)?;
+    } else {
+        table.insert(&key, usage.to_canonical().as_slice())?;
+    }
+    Ok(())
+}
+
+fn quota_allows(
+    record: &ObjectRecord,
+    usage: GrantUsage,
+    payload_len: u64,
+    history: bool,
+    controller: bool,
+) -> bool {
+    let drop_object_limit = if controller {
+        MAX_DROP_CHILD_OBJECTS
+    } else {
+        MAX_DROP_CHILD_OBJECTS.saturating_sub(CONTROLLER_OBJECT_RESERVE)
+    };
+    let drop_byte_limit = if controller {
+        MAX_DROP_CHILD_BYTES
+    } else {
+        MAX_DROP_CHILD_BYTES.saturating_sub(CONTROLLER_BYTE_RESERVE)
+    };
+    let history_limit = if controller {
+        MAX_HISTORY_OBJECTS
+    } else {
+        MAX_HISTORY_OBJECTS.saturating_sub(CONTROLLER_HISTORY_RESERVE)
+    };
+    record
+        .child_objects
+        .saturating_add(record.pending_child_objects)
+        < drop_object_limit
+        && record
+            .child_bytes
+            .saturating_add(record.pending_child_bytes)
+            .saturating_add(payload_len)
+            <= drop_byte_limit
+        && usage.live_objects.saturating_add(usage.pending_objects) < MAX_GRANT_CHILD_OBJECTS
+        && usage
+            .live_bytes
+            .saturating_add(usage.pending_bytes)
+            .saturating_add(payload_len)
+            <= MAX_GRANT_CHILD_BYTES
+        && usage.pending_objects < MAX_GRANT_PENDING_OBJECTS
+        && (!history
+            || record
+                .history_objects
+                .saturating_add(record.pending_history_objects)
+                < history_limit)
+}
+
+fn reserve_child(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    nonce: RequestNonce,
+    permit: &ChildPermit,
+) -> Result<bool> {
+    let key = child_permit_locator_key(anchor, permit.child_locator);
+    if txn.open_table(CHILD_INDEX)?.get(&key)?.is_some() {
+        return Ok(false);
+    }
+    let Some(mut record) = load(txn, anchor)? else {
+        return Ok(false);
+    };
+    let mut usage = load_grant_usage(txn, anchor, permit.grant_id)?;
+    record.pending_child_objects = record.pending_child_objects.saturating_add(1);
+    record.pending_child_bytes = record
+        .pending_child_bytes
+        .saturating_add(permit.payload_len);
+    if permit.history_reserved {
+        record.pending_history_objects = record.pending_history_objects.saturating_add(1);
+    }
+    usage.pending_objects = usage.pending_objects.saturating_add(1);
+    usage.pending_bytes = usage.pending_bytes.saturating_add(permit.payload_len);
+    txn.open_table(META)?
+        .insert(anchor.as_bytes(), record.to_canonical().as_slice())?;
+    store_grant_usage(txn, anchor, permit.grant_id, usage)?;
+    let child = ChildIndexRecord {
+        grant_id: permit.grant_id,
+        kind: permit.child_kind,
+        payload_len: permit.payload_len,
+        permit_nonce: nonce,
+        permit_expiry: permit.permit_expiry,
+        state: ChildPersistence::Pending,
+        selection_lineage: permit.selection_lineage,
+    };
+    txn.open_table(CHILD_INDEX)?
+        .insert(&key, child.to_canonical().as_slice())?;
+    Ok(true)
+}
+
+fn release_pending_child(txn: &WriteTransaction, permit: &ChildPermit) -> Result<()> {
+    let Some(mut record) = load(txn, permit.anchor)? else {
+        return Ok(());
+    };
+    let mut usage = load_grant_usage(txn, permit.anchor, permit.grant_id)?;
+    record.pending_child_objects = record.pending_child_objects.saturating_sub(1);
+    record.pending_child_bytes = record
+        .pending_child_bytes
+        .saturating_sub(permit.payload_len);
+    if permit.history_reserved {
+        record.pending_history_objects = record.pending_history_objects.saturating_sub(1);
+    }
+    usage.pending_objects = usage.pending_objects.saturating_sub(1);
+    usage.pending_bytes = usage.pending_bytes.saturating_sub(permit.payload_len);
+    txn.open_table(META)?
+        .insert(permit.anchor.as_bytes(), record.to_canonical().as_slice())?;
+    store_grant_usage(txn, permit.anchor, permit.grant_id, usage)
 }
 
 /// Builds an expiry-index key. Big-endian time first, so the index is ordered by
@@ -567,7 +1251,10 @@ fn load_sealed(txn: &WriteTransaction, locator: Locator) -> Result<Option<Sealed
     decode(stored.value(), "sealed object").map(Some)
 }
 
-fn authorities_well_formed(authorities: &[ServerAuthority]) -> bool {
+fn authorities_well_formed(
+    authorities: &[ServerAuthority],
+    attribution: Option<AttributionMode>,
+) -> bool {
     let Some(root) = authorities
         .iter()
         .find(|authority| authority.grant_id == ROOT_GRANT_ID)
@@ -577,18 +1264,25 @@ fn authorities_well_formed(authorities: &[ServerAuthority]) -> bool {
     if root.grant_hash != fubix_proto::crypto::Digest::default()
         || root.envelope.is_some()
         || root.parent_grant_hash.is_some()
-        || root.delegate_persona.is_none()
         || root.depth != MAX_DELEGATION_DEPTH
+        || authorities.len() > fubix_proto::objects::grant::MAX_GRANTS
+        || attribution.is_some()
+            && (root.rights != Rights::CONTROLLER
+                || root.valid_from != Timestamp::EPOCH
+                || root.revoked)
         || authorities
             .windows(2)
             .any(|pair| pair[0].grant_id >= pair[1].grant_id)
         || authorities.iter().any(|authority| {
             authority.valid_from >= authority.valid_until
                 || authority.depth > MAX_DELEGATION_DEPTH
+                || match attribution {
+                    Some(AttributionMode::Audit) | None => authority.delegate_persona.is_none(),
+                    Some(_) => authority.delegate_persona.is_some(),
+                }
                 || (authority.grant_id != ROOT_GRANT_ID
                     && (authority.grant_hash == fubix_proto::crypto::Digest::default()
                         || authority.envelope.is_none()
-                        || authority.delegate_persona.is_none()
                         || authority.parent_grant_hash
                             == Some(fubix_proto::crypto::Digest::default())))
         })
@@ -638,9 +1332,10 @@ fn delegated_authorities(
     old: &[ServerAuthority],
     new: &[ServerAuthority],
     delegator: &ServerAuthority,
+    attribution: AttributionMode,
 ) -> bool {
     if new.len() != old.len().saturating_add(1)
-        || !authorities_well_formed(new)
+        || !authorities_well_formed(new, Some(attribution))
         || !old.iter().all(|authority| new.contains(authority))
     {
         return false;
@@ -696,6 +1391,7 @@ fn revoked_authorities(
     old: &[ServerAuthority],
     new: &[ServerAuthority],
     revoker: &ServerAuthority,
+    attribution: AttributionMode,
 ) -> bool {
     if old.len() != new.len() {
         return false;
@@ -726,7 +1422,7 @@ fn revoked_authorities(
         }
     }
     changed.is_some_and(|target| {
-        authorities_well_formed(new)
+        authorities_well_formed(new, Some(attribution))
             && target.grant_id != revoker.grant_id
             && is_descendant_of(old, target, revoker)
     })
@@ -774,6 +1470,8 @@ fn transition_allowed(
         Operation::HeadRotate => fubix_proto::objects::HeadChange::EpochCutover,
         Operation::HeadDelegate | Operation::HeadRevoke => fubix_proto::objects::HeadChange::Grants,
         Operation::HeadWitness => fubix_proto::objects::HeadChange::Witness,
+        Operation::HeadRepair => fubix_proto::objects::HeadChange::Repair,
+        Operation::HeadHistoricalImport => fubix_proto::objects::HeadChange::HistoricalImport,
         _ => return false,
     };
     let witness_anchor_valid = if expected_change == fubix_proto::objects::HeadChange::Witness {
@@ -787,6 +1485,8 @@ fn transition_allowed(
             | Operation::HeadMerge
             | Operation::HeadVisibility
             | Operation::HeadRotate
+            | Operation::HeadRepair
+            | Operation::HeadHistoricalImport
     );
     let certificate_valid = if semantic_operation {
         certificate.is_some_and(|certificate| {
@@ -800,6 +1500,10 @@ fn transition_allowed(
                 Operation::HeadMerge => certificate.kind == TransitionKind::Merge,
                 Operation::HeadVisibility => certificate.kind == TransitionKind::Visibility,
                 Operation::HeadRotate => certificate.kind == TransitionKind::Rotate,
+                Operation::HeadRepair => certificate.kind == TransitionKind::Repair,
+                Operation::HeadHistoricalImport => {
+                    certificate.kind == TransitionKind::HistoricalImport
+                }
                 _ => false,
             };
             kind_matches
@@ -814,7 +1518,7 @@ fn transition_allowed(
                 && certificate.next_visibility == after.visibility_tip
                 && certificate.previous == old_manifest.transition
                 && certificate.grant_id == signer.grant_id
-                && certificate.key_epoch == new_manifest.key_epoch
+                && certificate.selection_lineage == new_manifest.selection_lineage
                 && new_manifest
                     .transition
                     .is_some_and(|reference| reference.commitment == certificate.commitment())
@@ -865,6 +1569,14 @@ fn transition_allowed(
     let epoch_header_same = old.header.key_epoch == new.header.key_epoch;
     let epoch_cell_same = before.epoch == after.epoch;
     let epoch_same = epoch_header_same && epoch_cell_same;
+    let lineage_same = old_manifest.selection_lineage == new_manifest.selection_lineage;
+    let lineage_advanced =
+        new_manifest.selection_lineage == old_manifest.selection_lineage.saturating_add(1);
+    let policy_same = new_manifest.policy_epoch == old_manifest.policy_epoch;
+    let policy_advanced = new_manifest.policy_epoch == old_manifest.policy_epoch.saturating_add(1);
+    let revocation_same = new_manifest.revocation_epoch == old_manifest.revocation_epoch;
+    let revocation_advanced =
+        new_manifest.revocation_epoch == old_manifest.revocation_epoch.saturating_add(1);
     let requested_expiry_same = requested_expiry == record.expiry;
     let expiry_cell_same = before.expiry == after.expiry;
     let expiry_same = requested_expiry_same && expiry_cell_same;
@@ -875,6 +1587,9 @@ fn transition_allowed(
                 && grants_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && expiry_same
                 && authorities.is_none()
         }
@@ -886,6 +1601,9 @@ fn transition_allowed(
                 && grants_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && expiry_same
                 && authorities.is_none()
         }
@@ -895,6 +1613,9 @@ fn transition_allowed(
                 && grants_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && expiry_same
                 && authorities.is_none()
         }
@@ -904,6 +1625,9 @@ fn transition_allowed(
                 && grants_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && !requested_expiry_same
                 && !expiry_cell_same
                 && authorities.is_none()
@@ -917,6 +1641,39 @@ fn transition_allowed(
                 && !epoch_header_same
                 && !epoch_cell_same
                 && new.header.key_epoch == old.header.key_epoch.saturating_add(1)
+                && lineage_advanced
+                && policy_same
+                && revocation_same
+                && expiry_same
+                && authorities.is_none()
+        }
+        Operation::HeadRepair => {
+            !selection_same
+                && after.selected_heads.len() == 1
+                && !visibility_same
+                && after.visibility_tip.is_none()
+                && grants_same
+                && witness_same
+                && epoch_header_same
+                && !epoch_cell_same
+                && lineage_advanced
+                && policy_same
+                && revocation_same
+                && expiry_same
+                && authorities.is_none()
+        }
+        Operation::HeadHistoricalImport => {
+            !selection_same
+                && after.selected_heads.len() == 1
+                && !visibility_same
+                && after.visibility_tip.is_none()
+                && grants_same
+                && witness_same
+                && epoch_header_same
+                && !epoch_cell_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && expiry_same
                 && authorities.is_none()
         }
@@ -925,20 +1682,33 @@ fn transition_allowed(
                 && visibility_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_advanced
+                && revocation_same
                 && expiry_same
                 && !grants_same
-                && authorities
-                    .is_some_and(|next| delegated_authorities(&record.authorities, next, signer))
+                && authorities.is_some_and(|next| {
+                    delegated_authorities(
+                        &record.authorities,
+                        next,
+                        signer,
+                        new_manifest.attribution,
+                    )
+                })
         }
         Operation::HeadRevoke => {
             selection_same
                 && visibility_same
                 && witness_same
                 && epoch_same
+                && lineage_same
+                && policy_advanced
+                && revocation_advanced
                 && expiry_same
                 && !grants_same
-                && authorities
-                    .is_some_and(|next| revoked_authorities(&record.authorities, next, signer))
+                && authorities.is_some_and(|next| {
+                    revoked_authorities(&record.authorities, next, signer, new_manifest.attribution)
+                })
         }
         Operation::HeadWitness => {
             selection_same
@@ -946,6 +1716,9 @@ fn transition_allowed(
                 && grants_same
                 && !witness_same
                 && epoch_same
+                && lineage_same
+                && policy_same
+                && revocation_same
                 && expiry_same
                 && authorities.is_none()
         }
@@ -1106,7 +1879,13 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
         && context.authority_set_hash == authority_set_hash(Some(&command.authorities))
         && context.control_anchor == command.control_anchor
         && context.expected_manifest.is_none()
-        && authorities_well_formed(&command.authorities)
+        && authorities_well_formed(
+            &command.authorities,
+            sealed
+                .as_ref()
+                .and_then(|sealed| sealed.header.head_manifest)
+                .map(|manifest| manifest.attribution),
+        )
         && (command.kind != ObjectKind::Head
             || (command.authorities.len() == 1
                 && command.authorities[0].grant_id == ROOT_GRANT_ID))
@@ -1155,6 +1934,10 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
             || manifest.absolute_max_expiry != lifetime.absolute_max_expiry()
             || manifest.authority_commitment
                 != fubix_proto::wire::canonical_authority_set_hash(&command.authorities)
+            || command
+                .authorities
+                .first()
+                .is_none_or(|root| root.valid_until > lifetime.absolute_max_expiry())
         {
             return remember(txn, &idempotency, now, Outcome::Unavailable);
         }
@@ -1180,6 +1963,12 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
         payload_len,
         control_anchor: command.control_anchor,
         history_objects: 0,
+        pending_history_objects: 0,
+        child_objects: 0,
+        child_bytes: 0,
+        pending_child_objects: 0,
+        pending_child_bytes: 0,
+        deleting: false,
     };
     write_object(txn, command.locator, &record, Some(&command.payload), None)?;
 
@@ -1202,6 +1991,93 @@ fn child_right(kind: ObjectKind) -> Option<Rights> {
         ObjectKind::GrantEnvelope => Some(Rights::DELEGATE.normalize()),
         // Parsed certificates select their right from the authenticated type.
         _ => None,
+    }
+}
+
+const fn authorized_operation(operation: Operation) -> Option<AuthorizedOperation> {
+    match operation {
+        Operation::HeadEdit => Some(AuthorizedOperation::Edit),
+        Operation::HeadMerge => Some(AuthorizedOperation::Merge),
+        Operation::HeadVisibility => Some(AuthorizedOperation::Visibility),
+        Operation::HeadExpiry => Some(AuthorizedOperation::Expiry),
+        Operation::HeadRotate => Some(AuthorizedOperation::Rotate),
+        Operation::HeadDelegate => Some(AuthorizedOperation::Delegate),
+        Operation::HeadRevoke => Some(AuthorizedOperation::Revoke),
+        Operation::HeadWitness => Some(AuthorizedOperation::Witness),
+        Operation::HeadRepair => Some(AuthorizedOperation::Repair),
+        Operation::HeadHistoricalImport => Some(AuthorizedOperation::HistoricalImport),
+        _ => None,
+    }
+}
+
+fn child_semantics_match_transition(child: &ChildPermit, transition: &HeadTransition) -> bool {
+    let Some(semantic) = child.child_semantic.as_ref() else {
+        return false;
+    };
+    semantic_matches_observation(
+        semantic,
+        &child.observed_heads,
+        child.observed_visibility,
+        transition.kind,
+    ) && match semantic {
+        ChildSemantic::Revision { parents, .. } => {
+            parents == &transition.child_parents
+                && transition.child_kind == ObjectKind::Revision
+                && transition.visibility_parent.is_none()
+                && transition.visibility_target.is_none()
+        }
+        ChildSemantic::Visibility { target, parent, .. } => {
+            transition.child_kind == ObjectKind::Visibility
+                && transition.child_parents.is_empty()
+                && transition.visibility_parent == *parent
+                && transition.visibility_target == Some(*target)
+        }
+    }
+}
+
+fn child_epoch_lineage_match(
+    child: &ChildPermit,
+    transition: &HeadTransition,
+    current_epoch: u32,
+    current_lineage: u64,
+) -> bool {
+    let Some(semantic) = child.child_semantic.as_ref() else {
+        return false;
+    };
+    let (expected_epoch, expected_lineage) = match transition.kind {
+        TransitionKind::Rotate => (
+            current_epoch.saturating_add(1),
+            current_lineage.saturating_add(1),
+        ),
+        TransitionKind::Repair => (current_epoch, current_lineage.saturating_add(1)),
+        _ => (current_epoch, current_lineage),
+    };
+    semantic.key_epoch() == expected_epoch
+        && semantic.selection_lineage() == expected_lineage
+        && child.selection_lineage == expected_lineage
+        && transition.selection_lineage == expected_lineage
+}
+
+fn semantic_matches_observation(
+    semantic: &ChildSemantic,
+    observed_heads: &[Digest],
+    observed_visibility: Option<Digest>,
+    transition_kind: TransitionKind,
+) -> bool {
+    match semantic {
+        ChildSemantic::Revision { parents, .. } => {
+            if matches!(
+                transition_kind,
+                TransitionKind::Repair | TransitionKind::HistoricalImport
+            ) {
+                // Repair is the one explicit controller-only operation that
+                // snapshots over, rather than descends from, the observed tips.
+                parents.is_empty()
+            } else {
+                parents == observed_heads
+            }
+        }
+        ChildSemantic::Visibility { parent, .. } => *parent == observed_visibility,
     }
 }
 
@@ -1267,15 +2143,61 @@ pub(crate) fn confirm_child(
     anchor: Locator,
     child: Locator,
     body: Digest,
+    now: Timestamp,
 ) -> Result<bool> {
     let Some((nonce, mut permit)) = load_child_permit_by_locator(txn, anchor, child)? else {
         return Ok(false);
     };
-    if permit.child_body_hash != body || permit.consumed {
+    if permit.child_body_hash != body
+        || permit.consumed
+        || matches!(
+            permit.state,
+            ChildPersistence::Retired
+                | ChildPersistence::QuarantinedPending
+                | ChildPersistence::QuarantinedPersisted
+        )
+        || now.is_at_or_after(permit.permit_expiry)
+    {
         return Ok(false);
     }
-    if !permit.persisted {
-        permit.persisted = true;
+    if permit.state != ChildPersistence::Persisted {
+        let index_key = child_permit_locator_key(anchor, child);
+        let mut child_index: ChildIndexRecord = {
+            let index_table = txn.open_table(CHILD_INDEX)?;
+            let Some(stored_index) = index_table.get(&index_key)? else {
+                return Ok(false);
+            };
+            decode(stored_index.value(), "child inventory entry")?
+        };
+        if child_index.grant_id != permit.grant_id
+            || child_index.kind != permit.child_kind
+            || child_index.payload_len != permit.payload_len
+            || child_index.permit_nonce != nonce
+            || child_index.state != ChildPersistence::Pending
+        {
+            return Ok(false);
+        }
+        let Some(mut record) = load(txn, anchor)? else {
+            return Ok(false);
+        };
+        let mut usage = load_grant_usage(txn, anchor, permit.grant_id)?;
+        record.pending_child_objects = record.pending_child_objects.saturating_sub(1);
+        record.pending_child_bytes = record
+            .pending_child_bytes
+            .saturating_sub(permit.payload_len);
+        record.child_objects = record.child_objects.saturating_add(1);
+        record.child_bytes = record.child_bytes.saturating_add(permit.payload_len);
+        usage.pending_objects = usage.pending_objects.saturating_sub(1);
+        usage.pending_bytes = usage.pending_bytes.saturating_sub(permit.payload_len);
+        usage.live_objects = usage.live_objects.saturating_add(1);
+        usage.live_bytes = usage.live_bytes.saturating_add(permit.payload_len);
+        txn.open_table(META)?
+            .insert(anchor.as_bytes(), record.to_canonical().as_slice())?;
+        store_grant_usage(txn, anchor, permit.grant_id, usage)?;
+        child_index.state = ChildPersistence::Persisted;
+        txn.open_table(CHILD_INDEX)?
+            .insert(&index_key, child_index.to_canonical().as_slice())?;
+        permit.state = ChildPersistence::Persisted;
         txn.open_table(CHILD_PERMIT)?.insert(
             &child_permit_key(anchor, nonce),
             permit.to_canonical().as_slice(),
@@ -1332,30 +2254,42 @@ pub(crate) fn authorize_child(
         .filter(|sealed| sealed.header.kind == command.kind);
     let child_header = sealed_child
         .as_ref()
-        .and_then(|sealed| sealed.header.child_context);
+        .and_then(|sealed| sealed.header.child_context.as_ref());
     let transition = sealed_child
         .as_ref()
         .filter(|_| command.kind == ObjectKind::HeadTransition)
         .and_then(|sealed| HeadTransition::from_canonical(&sealed.ciphertext).ok());
+    let head_authorization = sealed_child
+        .as_ref()
+        .filter(|_| command.kind == ObjectKind::HeadAuthorization)
+        .and_then(|sealed| HeadAuthorization::from_canonical(&sealed.ciphertext).ok());
     let grant_envelope = sealed_child
         .as_ref()
         .filter(|_| command.kind == ObjectKind::GrantEnvelope)
         .and_then(|sealed| Grant::from_canonical(&sealed.ciphertext).ok());
-    let required = transition.as_ref().map_or_else(
-        || child_right(command.kind),
-        |certificate| {
-            Some(
-                match certificate.kind {
-                    TransitionKind::GenesisRevision
-                    | TransitionKind::Edit
-                    | TransitionKind::BranchAdd => Rights::EDIT,
-                    TransitionKind::Merge => Rights::MERGE,
-                    TransitionKind::Rotate => Rights::ROTATE,
-                    TransitionKind::Visibility => Rights::HIDE,
-                }
-                .normalize(),
+    let required = head_authorization.as_ref().map_or_else(
+        || {
+            transition.as_ref().map_or_else(
+                || child_right(command.kind),
+                |certificate| {
+                    Some(
+                        match certificate.kind {
+                            TransitionKind::GenesisRevision
+                            | TransitionKind::Edit
+                            | TransitionKind::BranchAdd => Rights::EDIT,
+                            TransitionKind::Merge => Rights::MERGE,
+                            TransitionKind::Rotate => Rights::ROTATE,
+                            TransitionKind::Visibility => Rights::HIDE,
+                            TransitionKind::Repair | TransitionKind::HistoricalImport => {
+                                Rights::CONTROLLER
+                            }
+                        }
+                        .normalize(),
+                    )
+                },
             )
         },
+        |authorization| Some(authorization.intent.required_right),
     );
     let structurally_valid = required.is_some()
         && context.operation == Operation::Create
@@ -1368,6 +2302,9 @@ pub(crate) fn authorize_child(
         && !command.kind.is_mutable()
         && child_header.is_some();
     let permit = if structurally_valid {
+        let usage = load_grant_usage(txn, anchor, context.grant_id)?;
+        let payload_len = u64::try_from(command.payload.len())
+            .map_err(|_| StoreError::Config("payload length exceeds u64"))?;
         let anchor_record = load(txn, anchor)?;
         let anchor_sealed = load_sealed(txn, anchor)?;
         anchor_record
@@ -1376,9 +2313,9 @@ pub(crate) fn authorize_child(
                 let manifest = sealed.header.head_manifest?;
                 let cells = HeadCiphertexts::from_canonical(&sealed.ciphertext).ok()?;
                 let child = child_header?;
-                let history_budget =
-                    !matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility)
-                        || record.history_objects < MAX_HISTORY_OBJECTS;
+                let child_semantic_digest = sealed_child.as_ref().and_then(|sealed| {
+                    child.semantic_digest(sealed.header.version, sealed.header.kind)
+                });
                 let signing_authority = authorize(
                     &record.authorities,
                     &command.request,
@@ -1411,7 +2348,7 @@ pub(crate) fn authorize_child(
                                 == Discriminator::from_id(grant.offer.grant_id.to_bytes())
                     }) && grant.offer.parent_grant_hash == expected_parent
                         && grant.offer.content_key_epoch == manifest.key_epoch
-                        && grant.grantor_persona == signer.delegate_persona
+                        && grant.offer.grantor_api_public_key == signer.public_key
                         && grant
                             .verify_for_authority(
                                 parent,
@@ -1430,7 +2367,46 @@ pub(crate) fn authorize_child(
                 let authorizer_commitment = signing_authority.map(|authority| {
                     GrantRecord::from_server_authority(authority).attribution_commitment()
                 });
+                let history_reserved =
+                    matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility);
+                let resource_budget = signing_authority.is_some_and(|authority| {
+                    quota_allows(
+                        &record,
+                        usage,
+                        payload_len,
+                        history_reserved,
+                        authority.rights.contains(Rights::CONTROLLER),
+                    )
+                });
+                let semantic_epoch_lineage_valid = child.semantic.as_ref().is_none_or(|semantic| {
+                    let current = semantic.key_epoch() == manifest.key_epoch
+                        && semantic.selection_lineage() == manifest.selection_lineage;
+                    let future_controller = signing_authority.is_some_and(|authority| {
+                        authority.rights.contains(Rights::CONTROLLER)
+                            && semantic.selection_lineage()
+                                == manifest.selection_lineage.saturating_add(1)
+                            && (semantic.key_epoch() == manifest.key_epoch
+                                || semantic.key_epoch() == manifest.key_epoch.saturating_add(1))
+                    });
+                    sealed_child
+                        .as_ref()
+                        .is_some_and(|sealed| sealed.header.key_epoch == semantic.key_epoch())
+                        && (current || future_controller)
+                });
+                let authorization_valid = head_authorization.as_ref().is_none_or(|authorization| {
+                    let Some(reference) = authorization.successor.authorization else {
+                        return false;
+                    };
+                    reference.locator == command.locator
+                        && authorization.verify(reference)
+                        && authorization.predecessor == manifest
+                        && authorization.predecessor_authorities == record.authorities
+                        && authorization.intent.authorizer == context.grant_id
+                        && authorization.intent.authorized_at <= command.now
+                        && authorization.intent.predecessor_lineage == manifest.selection_lineage
+                });
                 let live = record.kind == ObjectKind::Head
+                    && !record.deleting
                     && !record.is_expired(command.now)
                     && record.lifetime().is_some()
                     && context.expected_generation == record.generation
@@ -1446,7 +2422,9 @@ pub(crate) fn authorize_child(
                     && child.head_generation == record.generation
                     && child.grant_id == context.grant_id
                     && authorizer_commitment == Some(child.grant_commitment)
-                    && history_budget
+                    && semantic_epoch_lineage_valid
+                    && authorization_valid
+                    && resource_budget
                     && signing_authority.is_some()
                     && (command.kind != ObjectKind::GrantEnvelope || grant_envelope.is_some())
                     && grant_valid;
@@ -1454,11 +2432,17 @@ pub(crate) fn authorize_child(
                     anchor,
                     head_manifest: manifest.commitment(),
                     head_generation: record.generation,
+                    selection_lineage: child
+                        .semantic
+                        .as_ref()
+                        .map_or(manifest.selection_lineage, ChildSemantic::selection_lineage),
                     grant_id: context.grant_id,
                     required_right: required.unwrap_or(Rights::NONE),
                     child_kind: command.kind,
                     child_locator: command.locator,
                     child_body_hash: body_hash(&command.payload),
+                    child_semantic: child.semantic.clone(),
+                    child_semantic_digest,
                     grant_commitment: child.grant_commitment,
                     observed_heads: cells.selected_heads,
                     observed_visibility: cells.visibility_tip,
@@ -1468,11 +2452,17 @@ pub(crate) fn authorize_child(
                     created_at: record.created_at,
                     effective_expiry: record.expiry,
                     absolute_max_expiry: record.absolute_max_expiry,
-                    permit_expiry: record.expiry,
-                    persisted: false,
+                    permit_expiry: command
+                        .now
+                        .saturating_add(CHILD_PERMIT_TTL)
+                        .min(record.expiry),
+                    state: ChildPersistence::Pending,
                     consumed: false,
                     transition: transition.clone(),
+                    authorization: head_authorization.clone(),
                     grant_envelope: grant_envelope.clone(),
+                    payload_len,
+                    history_reserved,
                 })
             })
     } else {
@@ -1480,31 +2470,64 @@ pub(crate) fn authorize_child(
     };
     let mut permit = permit;
     if let (Some(certificate), Some(candidate)) = (&transition, permit.as_ref()) {
+        let current_manifest =
+            load_sealed(txn, anchor)?.and_then(|sealed| sealed.header.head_manifest);
         let referenced = load_child_permit_by_locator(txn, anchor, certificate.child_locator)?;
-        let valid = referenced.as_ref().is_some_and(|(_, child)| {
-            child.persisted
-                && !child.consumed
-                && child.child_kind == certificate.child_kind
-                && child.child_body_hash == certificate.child_ciphertext
-                && child.head_manifest == certificate.child_parent_manifest
-                && child.head_generation == certificate.child_parent_generation
-                && child.grant_id == certificate.grant_id
-                && child.grant_commitment == certificate.grant_commitment
-                && ((child.child_kind == ObjectKind::Revision
-                    && child.observed_heads == certificate.child_parents)
-                    || (child.child_kind == ObjectKind::Visibility
-                        && child.observed_visibility == certificate.visibility_parent))
-                && candidate.head_manifest == certificate.predecessor_manifest
-                && candidate.head_generation == certificate.predecessor_generation
-                && candidate.observed_heads == certificate.prior_heads
-                && candidate.observed_visibility == certificate.prior_visibility
-                && candidate.observed_transition == certificate.previous
-                && candidate.grant_id == certificate.grant_id
-                && candidate.grant_commitment == certificate.grant_commitment
-        });
+        let reservation_free = txn
+            .open_table(TRANSITION_RESERVATION)?
+            .get(&child_permit_locator_key(anchor, certificate.child_locator))?
+            .is_none();
+        let valid = reservation_free
+            && referenced.as_ref().is_some_and(|(_, child)| {
+                child.state == ChildPersistence::Persisted
+                    && !child.consumed
+                    && command.now < child.permit_expiry
+                    && child.child_kind == certificate.child_kind
+                    && child.child_body_hash == certificate.child_ciphertext
+                    && child.child_semantic_digest == Some(certificate.child_digest)
+                    && child.head_manifest == certificate.child_parent_manifest
+                    && child.head_generation == certificate.child_parent_generation
+                    && child.grant_id == certificate.grant_id
+                    && child.grant_commitment == certificate.grant_commitment
+                    && child_semantics_match_transition(child, certificate)
+                    && current_manifest.is_some_and(|manifest| {
+                        child_epoch_lineage_match(
+                            child,
+                            certificate,
+                            manifest.key_epoch,
+                            manifest.selection_lineage,
+                        )
+                    })
+                    && candidate.head_manifest == certificate.predecessor_manifest
+                    && candidate.head_generation == certificate.predecessor_generation
+                    && candidate.observed_heads == certificate.prior_heads
+                    && candidate.observed_visibility == certificate.prior_visibility
+                    && candidate.observed_transition == certificate.previous
+                    && current_manifest.is_some_and(|manifest| {
+                        candidate.selection_lineage == manifest.selection_lineage
+                    })
+                    && candidate.grant_id == certificate.grant_id
+                    && candidate.grant_commitment == certificate.grant_commitment
+            });
         if !valid {
             permit = None;
         }
+    }
+    if let (Some(certificate), Some(_)) = (&transition, permit.as_ref())
+        && !reserve_transition(
+            txn,
+            anchor,
+            certificate.child_locator,
+            context.request_nonce,
+        )?
+    {
+        permit = None;
+    }
+    if let Some(candidate) = permit.as_ref()
+        && !reserve_child(txn, anchor, context.request_nonce, candidate)?
+    {
+        release_transition_reservation(txn, context.request_nonce, candidate)?;
+        permit = None;
     }
     let outcome = permit
         .as_ref()
@@ -1514,17 +2537,6 @@ pub(crate) fn authorize_child(
             absolute_max_expiry: permit.absolute_max_expiry,
         });
     if let Some(permit) = &permit {
-        if matches!(
-            permit.child_kind,
-            ObjectKind::Revision | ObjectKind::Visibility
-        ) {
-            let Some(mut anchor_record) = load(txn, anchor)? else {
-                return Ok(None);
-            };
-            anchor_record.history_objects = anchor_record.history_objects.saturating_add(1);
-            txn.open_table(META)?
-                .insert(anchor.as_bytes(), anchor_record.to_canonical().as_slice())?;
-        }
         store_child_permit(txn, context.request_nonce, permit)?;
     }
     remember(txn, &idempotency, command.now, outcome)?;
@@ -1545,10 +2557,20 @@ pub(crate) fn create_authorized_child(
         Replay::Miss => {}
     }
     if is_tombstoned(txn, command.locator, command.now)?
+        || is_child_fenced(
+            txn,
+            command.control_anchor.unwrap_or(command.locator),
+            command.locator,
+            command.now,
+        )?
         || load(txn, command.locator)?.is_some()
         || command.control_anchor.is_none()
         || !command.authorities.is_empty()
-        || (child_right(command.kind).is_none() && command.kind != ObjectKind::HeadTransition)
+        || (child_right(command.kind).is_none()
+            && !matches!(
+                command.kind,
+                ObjectKind::HeadTransition | ObjectKind::HeadAuthorization
+            ))
         || context.body_hash != body_hash(&command.payload)
         || context.control_anchor != command.control_anchor
         || context.requested_expiry > permit.effective_expiry
@@ -1586,6 +2608,12 @@ pub(crate) fn create_authorized_child(
         payload_len,
         control_anchor: command.control_anchor,
         history_objects: 0,
+        pending_history_objects: 0,
+        child_objects: 0,
+        child_bytes: 0,
+        pending_child_objects: 0,
+        pending_child_bytes: 0,
+        deleting: false,
     };
     if record.lifetime().is_none() {
         return remember(txn, &idempotency, command.now, Outcome::Unavailable);
@@ -1622,6 +2650,9 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         return remember(txn, &idempotency, now, Outcome::Unavailable);
     };
     if record.is_expired(now) {
+        return remember(txn, &idempotency, now, Outcome::Unavailable);
+    }
+    if record.deleting {
         return remember(txn, &idempotency, now, Outcome::Unavailable);
     }
     let Some(lifetime) = record.lifetime() else {
@@ -1687,6 +2718,48 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     if context.expected_manifest != expected_manifest {
         return reject(txn, RejectionCode::Conflict);
     }
+    let mut authorization_permit = if record.kind == ObjectKind::Head {
+        let Some(expected_operation) = authorized_operation(context.operation) else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some(authorization_ref) = next_sealed
+            .header
+            .head_manifest
+            .and_then(|manifest| manifest.authorization)
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let Some((authorization_nonce, authorization_permit)) =
+            load_child_permit_by_locator(txn, command.locator, authorization_ref.locator)?
+        else {
+            return reject(txn, RejectionCode::NotApplicable);
+        };
+        let authorization_valid = authorization_permit.state == ChildPersistence::Persisted
+            && !authorization_permit.consumed
+            && now < authorization_permit.permit_expiry
+            && authorization_permit.child_kind == ObjectKind::HeadAuthorization
+            && authorization_permit.child_locator == authorization_ref.locator
+            && authorization_permit.selection_lineage
+                == current_sealed
+                    .header
+                    .head_manifest
+                    .map_or(u64::MAX, |manifest| manifest.selection_lineage)
+            && authorization_permit
+                .authorization
+                .as_ref()
+                .is_some_and(|authorization| {
+                    authorization.intent.operation == expected_operation
+                        && Some(authorization.predecessor) == current_sealed.header.head_manifest
+                        && Some(authorization.successor) == next_sealed.header.head_manifest
+                        && authorization.verify(authorization_ref)
+                });
+        if !authorization_valid {
+            return reject(txn, RejectionCode::NotApplicable);
+        }
+        Some((authorization_nonce, authorization_permit))
+    } else {
+        None
+    };
     let semantic = record.kind == ObjectKind::Head
         && matches!(
             context.operation,
@@ -1694,6 +2767,8 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
                 | Operation::HeadMerge
                 | Operation::HeadVisibility
                 | Operation::HeadRotate
+                | Operation::HeadRepair
+                | Operation::HeadHistoricalImport
         );
     let mut transition_permit = if semantic {
         let Some(reference) = next_sealed
@@ -1708,8 +2783,13 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         else {
             return reject(txn, RejectionCode::NotApplicable);
         };
-        let valid = permit.persisted
+        let valid = permit.state == ChildPersistence::Persisted
             && !permit.consumed
+            && now < permit.permit_expiry
+            && current_sealed
+                .header
+                .head_manifest
+                .is_some_and(|manifest| permit.selection_lineage == manifest.selection_lineage)
             && permit.child_kind == ObjectKind::HeadTransition
             && permit.child_locator == reference.locator
             && permit
@@ -1750,8 +2830,9 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         if let Some(record) = &mut expected {
             record.revoked = added.revoked;
         }
-        let valid = permit.persisted
+        let valid = permit.state == ChildPersistence::Persisted
             && !permit.consumed
+            && now < permit.permit_expiry
             && permit.child_kind == ObjectKind::GrantEnvelope
             && permit.child_locator == envelope
             && permit.head_manifest == expected_manifest.unwrap_or_default()
@@ -1774,18 +2855,27 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         else {
             return reject(txn, RejectionCode::NotApplicable);
         };
-        let valid = permit.persisted
+        let valid = permit.state == ChildPersistence::Persisted
             && !permit.consumed
+            && now < permit.permit_expiry
             && permit.child_kind == certificate.child_kind
             && permit.child_body_hash == certificate.child_ciphertext
+            && permit.child_semantic_digest == Some(certificate.child_digest)
             && permit.head_manifest == certificate.child_parent_manifest
             && permit.head_generation == certificate.child_parent_generation
             && permit.grant_id == certificate.grant_id
             && permit.grant_commitment == certificate.grant_commitment
-            && ((permit.child_kind == ObjectKind::Revision
-                && permit.observed_heads == certificate.child_parents)
-                || (permit.child_kind == ObjectKind::Visibility
-                    && permit.observed_visibility == certificate.visibility_parent));
+            && child_semantics_match_transition(&permit, certificate);
+        let current_manifest = current_sealed.header.head_manifest;
+        let valid = valid
+            && current_manifest.is_some_and(|manifest| {
+                child_epoch_lineage_match(
+                    &permit,
+                    certificate,
+                    manifest.key_epoch,
+                    manifest.selection_lineage,
+                )
+            });
         if !valid {
             return reject(txn, RejectionCode::NotApplicable);
         }
@@ -1793,6 +2883,17 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     } else {
         None
     };
+    if let (Some((transition_nonce, _)), Some(certificate)) =
+        (&transition_permit, &transition_certificate)
+        && !transition_reservation_matches(
+            txn,
+            command.locator,
+            certificate.child_locator,
+            *transition_nonce,
+        )?
+    {
+        return reject(txn, RejectionCode::NotApplicable);
+    }
     if !transition_allowed(
         context.operation,
         &record,
@@ -1809,6 +2910,7 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         return reject(txn, RejectionCode::Expiry);
     };
     if let Some((nonce, permit)) = &mut transition_permit {
+        release_transition_reservation(txn, *nonce, permit)?;
         permit.consumed = true;
         txn.open_table(CHILD_PERMIT)?.insert(
             &child_permit_key(command.locator, *nonce),
@@ -1816,6 +2918,15 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         )?;
     }
     if let Some((nonce, permit)) = &mut semantic_child_permit {
+        if permit.history_reserved {
+            record.pending_history_objects = record.pending_history_objects.saturating_sub(1);
+            record.history_objects = if context.operation == Operation::HeadRepair {
+                1
+            } else {
+                record.history_objects.saturating_add(1)
+            };
+            permit.history_reserved = false;
+        }
         permit.consumed = true;
         txn.open_table(CHILD_PERMIT)?.insert(
             &child_permit_key(command.locator, *nonce),
@@ -1823,6 +2934,13 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         )?;
     }
     if let Some((nonce, permit)) = &mut grant_permit {
+        permit.consumed = true;
+        txn.open_table(CHILD_PERMIT)?.insert(
+            &child_permit_key(command.locator, *nonce),
+            permit.to_canonical().as_slice(),
+        )?;
+    }
+    if let Some((nonce, permit)) = &mut authorization_permit {
         permit.consumed = true;
         txn.open_table(CHILD_PERMIT)?.insert(
             &child_permit_key(command.locator, *nonce),
@@ -1846,6 +2964,19 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
         Some(&command.payload),
         Some(previous_expiry),
     )?;
+    if matches!(
+        context.operation,
+        Operation::HeadRepair | Operation::HeadRotate
+    ) {
+        let lineage = next_sealed
+            .header
+            .head_manifest
+            .ok_or(StoreError::Corrupt {
+                context: "accepted Head has no manifest",
+            })?
+            .selection_lineage;
+        quarantine_prior_lineage_permits(txn, command.locator, lineage)?;
+    }
 
     remember(
         txn,
@@ -1917,6 +3048,12 @@ pub(crate) fn authorize_purge(
     } else {
         !command.targets.is_empty() && command.batch_index < command.manifest.batch_count
     };
+    let delete_shape = context.operation != Operation::Delete
+        || (command.finalize
+            && command.targets.is_empty()
+            && command.batch_index == 0
+            && command.manifest.total_targets == 0
+            && command.manifest.batch_count == 0);
     if !matches!(context.operation, Operation::Purge | Operation::Delete)
         || context.locator != command.locator
         || context.body_hash != expected_body
@@ -1930,6 +3067,7 @@ pub(crate) fn authorize_purge(
         || !ordered
         || command.targets.contains(&command.locator)
         || !chunk_shape
+        || !delete_shape
     {
         let outcome = remember(txn, &idempotency, now, Outcome::Unavailable)?;
         return Ok(AuthorizedPurge {
@@ -1942,6 +3080,7 @@ pub(crate) fn authorize_purge(
     let outcome = if let Some(record) = load(txn, command.locator)?
         && record.kind == ObjectKind::Head
         && !record.is_expired(now)
+        && (!record.deleting || context.operation == Operation::Delete)
         && context.expected_generation == record.generation
         && load_sealed(txn, command.locator)?.is_some_and(|sealed| {
             sealed
@@ -1952,17 +3091,63 @@ pub(crate) fn authorize_purge(
         })
         && authorize(&record.authorities, &command.request, required, now).is_some()
     {
-        let authorization = if command.finalize {
+        let mut authorization = if context.operation == Operation::Delete {
+            register_purge_record(
+                txn,
+                command,
+                idempotency.request_commitment,
+                record.absolute_max_expiry,
+                true,
+            )?
+        } else if command.finalize {
             if purge_manifest_complete(txn, command)? {
-                register_purge_record(txn, command, idempotency.request_commitment, true)?
+                register_purge_record(
+                    txn,
+                    command,
+                    idempotency.request_commitment,
+                    record.absolute_max_expiry,
+                    true,
+                )?
             } else {
                 None
             }
         } else {
-            register_purge_record(txn, command, idempotency.request_commitment, false)?
+            register_purge_record(
+                txn,
+                command,
+                idempotency.request_commitment,
+                record.absolute_max_expiry,
+                false,
+            )?
         };
-        if let Some(authorization) = authorization {
-            execution = Some(authorization.execution(command.locator));
+        if let Some(mut authorized) = authorization.take() {
+            if context.operation == Operation::Delete {
+                let inventory = indexed_children(txn, command.locator)?;
+                authorized.targets = inventory.iter().map(|(child, _)| *child).collect();
+                for (child, indexed) in inventory.iter().copied() {
+                    if indexed.state != ChildPersistence::Persisted {
+                        cancel_pending_child(txn, command.locator, child, indexed)?;
+                    }
+                }
+                let key = purge_batch_key(
+                    command.locator,
+                    command.manifest.operation_id,
+                    command.batch_index,
+                );
+                txn.open_table(PURGE_BATCH)?
+                    .insert(&key, authorized.to_canonical().as_slice())?;
+                let Some(mut current) = load(txn, command.locator)? else {
+                    return Err(StoreError::Corrupt {
+                        context: "delete anchor disappeared during authorization",
+                    });
+                };
+                current.deleting = true;
+                txn.open_table(META)?.insert(
+                    command.locator.as_bytes(),
+                    current.to_canonical().as_slice(),
+                )?;
+            }
+            execution = Some(authorized.execution(command.locator));
             Outcome::Accepted {
                 generation: record.generation,
                 expiry: record.expiry,
@@ -1999,6 +3184,7 @@ fn register_purge_record(
     txn: &WriteTransaction,
     command: &PurgeCommand,
     request_commitment: Digest,
+    absolute_max_expiry: Timestamp,
     completed: bool,
 ) -> Result<Option<PurgeBatchRecord>> {
     let key = purge_batch_key(
@@ -2019,6 +3205,7 @@ fn register_purge_record(
         targets: command.targets.clone(),
         request_commitment,
         authorized_at: command.now,
+        absolute_max_expiry,
         completed,
         expires_at: command.now.saturating_add(NONCE_RETENTION),
     };
@@ -2032,7 +3219,8 @@ fn register_purge_record(
             && existing.batch_index == expected.batch_index
             && existing.finalize == expected.finalize
             && existing.targets == expected.targets
-            && existing.request_commitment == expected.request_commitment;
+            && existing.request_commitment == expected.request_commitment
+            && existing.absolute_max_expiry == expected.absolute_max_expiry;
         return Ok(same.then_some(existing));
     }
     table.insert(&key, expected.to_canonical().as_slice())?;
@@ -2121,25 +3309,173 @@ pub(crate) fn purge_targets(
     targets: &[Locator],
     now: Timestamp,
     cause: Burial,
+    absolute_max_expiry: Timestamp,
 ) -> Result<bool> {
     let mut accounted = true;
+    let fence_absent = matches!(cause, Burial::Deleted | Burial::Expired);
     for locator in targets {
+        if fence_absent {
+            if now.is_at_or_after(absolute_max_expiry) {
+                accounted = false;
+                continue;
+            }
+            // Unlike a locator tombstone, this fence can coexist with an
+            // object owned by another anchor. That makes a malicious
+            // cross-Drop locator collision collectible without deleting the
+            // foreign object or allowing this authorization to persist later.
+            fence_child_authorization(txn, anchor, *locator, absolute_max_expiry)?;
+        }
         if let Some(record) = load(txn, *locator)? {
             if record.control_anchor != Some(anchor) {
+                accounted &= fence_absent;
+                continue;
+            }
+            if fence_absent && record.absolute_max_expiry != absolute_max_expiry {
                 accounted = false;
                 continue;
             }
             bury(txn, *locator, &record, now, cause)?;
             continue;
         }
-        let table = txn.open_table(TOMB)?;
-        let already_accounted = table.get(locator.as_bytes())?.is_some_and(|stored| {
-            decode::<Tombstone>(stored.value(), "tombstone")
-                .is_ok_and(|tombstone| tombstone.control_anchor == Some(anchor))
-        });
-        accounted &= already_accounted;
+        let already_accounted =
+            txn.open_table(TOMB)?
+                .get(locator.as_bytes())?
+                .is_some_and(|stored| {
+                    decode::<Tombstone>(stored.value(), "tombstone").is_ok_and(|tombstone| {
+                        tombstone.control_anchor == Some(anchor)
+                            && (!fence_absent
+                                || tombstone.absolute_max_expiry == absolute_max_expiry)
+                    })
+                });
+        if already_accounted {
+            continue;
+        }
+        if !fence_absent {
+            accounted = false;
+            continue;
+        }
+        let occupied_by_another_anchor = txn.open_table(TOMB)?.get(locator.as_bytes())?.is_some();
+        if occupied_by_another_anchor {
+            // The anchor-specific fence installed above is sufficient. Keep
+            // the other Drop's locator tombstone intact.
+            continue;
+        }
+        if now.is_at_or_after(absolute_max_expiry) {
+            accounted = false;
+            continue;
+        }
+
+        // Delete and expired-permit collection inventory pending children
+        // before cancelling them. Fencing an absent locator makes the
+        // cross-shard race safe in both orders: an earlier create is buried,
+        // and a later create is rejected.
+        let tombstone = Tombstone {
+            absolute_max_expiry,
+            buried_at: now.coarse(),
+            cause,
+            control_anchor: Some(anchor),
+        };
+        txn.open_table(TOMB)?
+            .insert(locator.as_bytes(), tombstone.to_canonical().as_slice())?;
+        txn.open_table(TOMB_EXPIRY)?
+            .insert(&expiry_key(absolute_max_expiry, *locator), ())?;
     }
     Ok(accounted)
+}
+
+/// Removes successfully purged children from the authoritative Head-shard
+/// inventory and releases their per-Drop/per-Grant resource usage.
+pub(crate) fn account_purged_children(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    targets: &[Locator],
+) -> Result<bool> {
+    for child in targets {
+        let key = child_permit_locator_key(anchor, *child);
+        let indexed = txn
+            .open_table(CHILD_INDEX)?
+            .get(&key)?
+            .map(|stored| decode::<ChildIndexRecord>(stored.value(), "child inventory entry"))
+            .transpose()?;
+        if let Some(indexed) = indexed {
+            remove_child_accounting(txn, anchor, *child, indexed)?;
+        }
+    }
+    Ok(true)
+}
+
+fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()> {
+    let mut first_permit = [0u8; 48];
+    first_permit[..32].copy_from_slice(anchor.as_bytes());
+    let mut last_permit = [0xff; 48];
+    last_permit[..32].copy_from_slice(anchor.as_bytes());
+    let permits = {
+        let table = txn.open_table(CHILD_PERMIT)?;
+        table
+            .range::<&[u8; 48]>(&first_permit..=&last_permit)?
+            .map(|entry| {
+                let (key, value) = entry?;
+                Ok((
+                    *key.value(),
+                    decode::<ChildPermit>(value.value(), "child permit")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    for (key, permit) in permits {
+        let nonce =
+            RequestNonce::from_bytes(key[32..].try_into().map_err(|_| StoreError::Corrupt {
+                context: "child permit nonce",
+            })?);
+        release_transition_reservation(txn, nonce, &permit)?;
+        txn.open_table(CHILD_PERMIT)?.remove(&key)?;
+        txn.open_table(CHILD_PERMIT_EXPIRY)?
+            .remove(&child_permit_expiry_key(permit.permit_expiry, key))?;
+        txn.open_table(CHILD_PERMIT_LOCATOR)?
+            .remove(&child_permit_locator_key(anchor, permit.child_locator))?;
+    }
+
+    let mut first_transition = [0u8; 64];
+    first_transition[..32].copy_from_slice(anchor.as_bytes());
+    let mut last_transition = [0xff; 64];
+    last_transition[..32].copy_from_slice(anchor.as_bytes());
+    let transition_keys = {
+        let table = txn.open_table(TRANSITION_RESERVATION)?;
+        table
+            .range::<&[u8; 64]>(&first_transition..=&last_transition)?
+            .map(|entry| entry.map(|(key, _)| *key.value()))
+            .collect::<core::result::Result<Vec<_>, _>>()?
+    };
+    for key in transition_keys {
+        txn.open_table(TRANSITION_RESERVATION)?.remove(&key)?;
+    }
+
+    let inventory_keys = {
+        let table = txn.open_table(CHILD_INDEX)?;
+        table
+            .range::<&[u8; 64]>(&first_transition..=&last_transition)?
+            .map(|entry| entry.map(|(key, _)| *key.value()))
+            .collect::<core::result::Result<Vec<_>, _>>()?
+    };
+    for key in inventory_keys {
+        txn.open_table(CHILD_INDEX)?.remove(&key)?;
+    }
+
+    let mut first_usage = [0u8; 48];
+    first_usage[..32].copy_from_slice(anchor.as_bytes());
+    let mut last_usage = [0xff; 48];
+    last_usage[..32].copy_from_slice(anchor.as_bytes());
+    let usage_keys = {
+        let table = txn.open_table(GRANT_USAGE)?;
+        table
+            .range::<&[u8; 48]>(&first_usage..=&last_usage)?
+            .map(|entry| entry.map(|(key, _)| *key.value()))
+            .collect::<core::result::Result<Vec<_>, _>>()?
+    };
+    for key in usage_keys {
+        txn.open_table(GRANT_USAGE)?.remove(&key)?;
+    }
+    Ok(())
 }
 
 /// Removes a Delete operation's Head only if it is still the generation that
@@ -2169,6 +3505,12 @@ pub(crate) fn finalize_delete(txn: &WriteTransaction, execution: &PurgeExecution
     };
     if record.kind != ObjectKind::Head
         || record.generation != execution.expected_generation
+        || !record.deleting
+        || record.child_objects != 0
+        || record.pending_child_objects != 0
+        || record.child_bytes != 0
+        || record.pending_child_bytes != 0
+        || !indexed_children(txn, execution.anchor)?.is_empty()
         || !load_sealed(txn, execution.anchor)?.is_some_and(|sealed| {
             sealed
                 .header
@@ -2179,6 +3521,7 @@ pub(crate) fn finalize_delete(txn: &WriteTransaction, execution: &PurgeExecution
     {
         return Ok(false);
     }
+    clear_anchor_auxiliary(txn, execution.anchor)?;
     bury(
         txn,
         execution.anchor,
@@ -2189,8 +3532,17 @@ pub(crate) fn finalize_delete(txn: &WriteTransaction, execution: &PurgeExecution
     Ok(true)
 }
 
+/// Durable follow-up needed before an expired unconfirmed child reservation can
+/// leave the authoritative Head inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpiredChildFence {
+    pub(crate) anchor: Locator,
+    pub(crate) child: Locator,
+    pub(crate) absolute_max_expiry: Timestamp,
+}
+
 /// What one collection pass did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CollectReport {
     /// Objects that reached their expiry and were buried.
     pub objects_expired: usize,
@@ -2202,10 +3554,14 @@ pub struct CollectReport {
     pub nonce_claims_reclaimed: usize,
     /// Expired child-authorization permits that were reclaimed.
     pub child_permits_reclaimed: usize,
+    /// Expired one-use Invitation claims that were reclaimed.
+    pub invitation_claims_reclaimed: usize,
     /// Abandoned purge-manifest batches that were reclaimed.
     pub purge_batches_reclaimed: usize,
     /// Whether the budget was exhausted, meaning more work remains.
     pub more_work: bool,
+    /// Internal cross-shard fences. The facade drains these before returning.
+    pub(crate) expired_child_fences: Vec<ExpiredChildFence>,
 }
 
 impl CollectReport {
@@ -2216,10 +3572,12 @@ impl CollectReport {
             && self.nonces_reclaimed == 0
             && self.nonce_claims_reclaimed == 0
             && self.child_permits_reclaimed == 0
+            && self.invitation_claims_reclaimed == 0
             && self.purge_batches_reclaimed == 0
+            && self.expired_child_fences.is_empty()
     }
 
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, mut other: Self) {
         self.objects_expired = self.objects_expired.saturating_add(other.objects_expired);
         self.tombstones_released = self
             .tombstones_released
@@ -2231,9 +3589,14 @@ impl CollectReport {
         self.child_permits_reclaimed = self
             .child_permits_reclaimed
             .saturating_add(other.child_permits_reclaimed);
+        self.invitation_claims_reclaimed = self
+            .invitation_claims_reclaimed
+            .saturating_add(other.invitation_claims_reclaimed);
         self.purge_batches_reclaimed = self
             .purge_batches_reclaimed
             .saturating_add(other.purge_batches_reclaimed);
+        self.expired_child_fences
+            .append(&mut other.expired_child_fences);
         self.more_work |= other.more_work;
     }
 }
@@ -2269,6 +3632,9 @@ pub(crate) fn collect(
     for key in due {
         let locator = locator_from_index_key(&key)?;
         if let Some(record) = load(txn, locator)? {
+            if record.kind == ObjectKind::Head {
+                clear_anchor_auxiliary(txn, locator)?;
+            }
             bury(txn, locator, &record, now, Burial::Expired)?;
             report.objects_expired = report.objects_expired.saturating_add(1);
         } else {
@@ -2294,6 +3660,39 @@ pub(crate) fn collect(
         txn.open_table(TOMB)?.remove(locator.as_bytes())?;
         txn.open_table(TOMB_EXPIRY)?.remove(&key)?;
         report.tombstones_released = report.tombstones_released.saturating_add(1);
+    }
+
+    // Anchor-specific child fences whose immutable lifetime boundary lapsed.
+    let mut child_fence_horizon = [0u8; 72];
+    child_fence_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    let lapsed_child_fences: Vec<[u8; 72]> = {
+        let index = txn.open_table(CHILD_FENCE_EXPIRY)?;
+        index
+            .range::<&[u8; 72]>(..&child_fence_horizon)?
+            .take(budget)
+            .map(|entry| entry.map(|(key, _)| *key.value()))
+            .collect::<core::result::Result<_, _>>()?
+    };
+    report.more_work |= lapsed_child_fences.len() == budget;
+    for key in lapsed_child_fences {
+        let fence_key = <[u8; 64]>::try_from(key.get(8..).ok_or(StoreError::Corrupt {
+            context: "child fence expiry key",
+        })?)
+        .map_err(|_| StoreError::Corrupt {
+            context: "child fence expiry key",
+        })?;
+        let expiry = u64::from_be_bytes(key[..8].try_into().map_err(|_| StoreError::Corrupt {
+            context: "child fence expiry",
+        })?);
+        let should_remove = txn
+            .open_table(CHILD_FENCE)?
+            .get(&fence_key)?
+            .is_some_and(|stored| stored.value() == expiry);
+        if should_remove {
+            txn.open_table(CHILD_FENCE)?.remove(&fence_key)?;
+            report.tombstones_released = report.tombstones_released.saturating_add(1);
+        }
+        txn.open_table(CHILD_FENCE_EXPIRY)?.remove(&key)?;
     }
 
     // Recorded outcomes past their replay window.
@@ -2375,6 +3774,44 @@ pub(crate) fn collect(
         txn.open_table(NONCE_CLAIM_EXPIRY)?.remove(&key)?;
     }
 
+    // One-use Invitation claims remain until the original Drop lifetime has
+    // ended, preventing reuse across Drops throughout capability validity.
+    let mut invitation_horizon = [0u8; 24];
+    invitation_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    let expired_invitations: Vec<[u8; 24]> = {
+        let index = txn.open_table(INVITATION_CLAIM_EXPIRY)?;
+        index
+            .range::<&[u8; 24]>(..&invitation_horizon)?
+            .take(budget)
+            .map(|entry| entry.map(|(key, _)| *key.value()))
+            .collect::<core::result::Result<_, _>>()?
+    };
+    report.more_work |= expired_invitations.len() == budget;
+    for key in expired_invitations {
+        let invitation = InvitationId::from_slice(&key[8..]).ok_or(StoreError::Corrupt {
+            context: "Invitation claim expiry key",
+        })?;
+        let expiry =
+            Timestamp::from_secs(u64::from_be_bytes(key[..8].try_into().map_err(|_| {
+                StoreError::Corrupt {
+                    context: "Invitation claim expiry",
+                }
+            })?));
+        let should_remove = txn
+            .open_table(INVITATION_CLAIM)?
+            .get(invitation.as_bytes())?
+            .map(|stored| decode::<InvitationClaim>(stored.value(), "Invitation claim"))
+            .transpose()?
+            .is_some_and(|claim| claim.expires_at == expiry && now.is_at_or_after(expiry));
+        if should_remove {
+            txn.open_table(INVITATION_CLAIM)?
+                .remove(invitation.as_bytes())?;
+            report.invitation_claims_reclaimed =
+                report.invitation_claims_reclaimed.saturating_add(1);
+        }
+        txn.open_table(INVITATION_CLAIM_EXPIRY)?.remove(&key)?;
+    }
+
     // Authorization permits must not remain usable beyond their tightly bounded
     // persistence window.
     let mut permit_horizon = [0u8; 56];
@@ -2407,7 +3844,64 @@ pub(crate) fn collect(
             .map(|stored| decode::<ChildPermit>(stored.value(), "child permit"))
             .transpose()?
             .filter(|permit| permit.permit_expiry == expiry && now.is_at_or_after(expiry));
-        if let Some(permit) = stale_permit {
+        if let Some(mut permit) = stale_permit {
+            release_transition_reservation(
+                txn,
+                RequestNonce::from_bytes(permit_key[32..].try_into().map_err(|_| {
+                    StoreError::Corrupt {
+                        context: "child permit nonce",
+                    }
+                })?),
+                &permit,
+            )?;
+            if permit.state != ChildPersistence::Persisted {
+                let index_key = child_permit_locator_key(permit.anchor, permit.child_locator);
+                let mut indexed = txn
+                    .open_table(CHILD_INDEX)?
+                    .get(&index_key)?
+                    .map(|stored| {
+                        decode::<ChildIndexRecord>(stored.value(), "child inventory entry")
+                    })
+                    .transpose()?
+                    .ok_or(StoreError::Corrupt {
+                        context: "expired child permit inventory",
+                    })?;
+                if indexed.permit_nonce.as_bytes() != &permit_key[32..]
+                    || indexed.state != permit.state
+                {
+                    return Err(StoreError::Corrupt {
+                        context: "expired child permit inventory binding",
+                    });
+                }
+                if permit.state != ChildPersistence::Retired {
+                    release_pending_child(txn, &permit)?;
+                    permit.state = ChildPersistence::Retired;
+                    indexed.state = ChildPersistence::Retired;
+                    txn.open_table(CHILD_PERMIT)?
+                        .insert(&permit_key, permit.to_canonical().as_slice())?;
+                    txn.open_table(CHILD_INDEX)?
+                        .insert(&index_key, indexed.to_canonical().as_slice())?;
+                }
+                report.expired_child_fences.push(ExpiredChildFence {
+                    anchor: permit.anchor,
+                    child: permit.child_locator,
+                    absolute_max_expiry: permit.absolute_max_expiry,
+                });
+                // The expiry entry and retired inventory are the durable
+                // cross-shard outbox. The facade removes them only after the
+                // target locator has been fenced or buried.
+                continue;
+            }
+            if permit.history_reserved
+                && let Some(mut anchor_record) = load(txn, permit.anchor)?
+            {
+                anchor_record.pending_history_objects =
+                    anchor_record.pending_history_objects.saturating_sub(1);
+                txn.open_table(META)?.insert(
+                    permit.anchor.as_bytes(),
+                    anchor_record.to_canonical().as_slice(),
+                )?;
+            }
             txn.open_table(CHILD_PERMIT)?.remove(&permit_key)?;
             txn.open_table(CHILD_PERMIT_LOCATOR)?
                 .remove(&child_permit_locator_key(
@@ -2574,28 +4068,36 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     txn.open_table(CHILD_PERMIT)?;
     txn.open_table(CHILD_PERMIT_EXPIRY)?;
     txn.open_table(CHILD_PERMIT_LOCATOR)?;
+    txn.open_table(TRANSITION_RESERVATION)?;
+    txn.open_table(CHILD_INDEX)?;
+    txn.open_table(CHILD_FENCE)?;
+    txn.open_table(CHILD_FENCE_EXPIRY)?;
+    txn.open_table(GRANT_USAGE)?;
+    txn.open_table(INVITATION_CLAIM)?;
+    txn.open_table(INVITATION_CLAIM_EXPIRY)?;
     txn.open_table(PURGE_BATCH)?;
     txn.open_table(PURGE_BATCH_EXPIRY)?;
     let populated = txn.open_table(META)?.len()? > 0
         || txn.open_table(DATA)?.len()? > 0
         || txn.open_table(TOMB)?.len()? > 0
+        || txn.open_table(CHILD_FENCE)?.len()? > 0
         || txn.open_table(PURGE_BATCH)?.len()? > 0;
     let mut schema = txn.open_table(SCHEMA)?;
     let stored_schema = schema.get(&0)?.map(|version| version.value());
     match stored_schema {
-        Some(6) => {}
+        Some(8) => {}
         Some(_) => {
             return Err(StoreError::Config(
-                "store schema is not protocol v6; migrate or use a new directory",
+                "store schema is not protocol v8; migrate or use a new directory",
             ));
         }
         None if populated => {
             return Err(StoreError::Config(
-                "unmarked pre-v6 store contains data; migrate or use a new directory",
+                "unmarked pre-v8 store contains data; migrate or use a new directory",
             ));
         }
         None => {
-            schema.insert(&0, &6)?;
+            schema.insert(&0, &8)?;
         }
     }
     Ok(())
@@ -2625,12 +4127,537 @@ pub(crate) fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fubix_proto::ids::DropScope;
+    use fubix_proto::objects::TransitionRef;
+    use fubix_proto::suite::Version;
     use redb::Database;
 
+    fn quota_record() -> ObjectRecord {
+        let created_at = Timestamp::from_secs(1_700_000_000);
+        ObjectRecord {
+            kind: ObjectKind::Head,
+            generation: 1,
+            created_at,
+            updated_at: created_at,
+            expiry: created_at.saturating_add(Duration::from_days(1)),
+            absolute_max_expiry: created_at.saturating_add(MAX_LIFETIME),
+            authorities: Vec::new(),
+            payload_len: 0,
+            control_anchor: None,
+            history_objects: 0,
+            pending_history_objects: 0,
+            child_objects: 0,
+            child_bytes: 0,
+            pending_child_objects: 0,
+            pending_child_bytes: 0,
+            deleting: false,
+        }
+    }
+
     #[test]
-    fn populated_unmarked_stores_are_not_reinterpreted_as_v6() {
+    fn delegated_quota_exhaustion_preserves_controller_repair_capacity() {
+        let mut record = quota_record();
+        record.child_objects = MAX_DROP_CHILD_OBJECTS - CONTROLLER_OBJECT_RESERVE;
+        assert!(!quota_allows(
+            &record,
+            GrantUsage::default(),
+            1,
+            false,
+            false
+        ));
+        assert!(quota_allows(&record, GrantUsage::default(), 1, false, true));
+
+        record = quota_record();
+        record.history_objects = MAX_HISTORY_OBJECTS - CONTROLLER_HISTORY_RESERVE;
+        assert!(!quota_allows(
+            &record,
+            GrantUsage::default(),
+            1,
+            true,
+            false
+        ));
+        assert!(quota_allows(&record, GrantUsage::default(), 1, true, true));
+    }
+
+    #[test]
+    fn one_grant_cannot_hold_unbounded_pending_permits() {
+        let record = quota_record();
+        let usage = GrantUsage {
+            pending_objects: MAX_GRANT_PENDING_OBJECTS,
+            ..GrantUsage::default()
+        };
+        assert!(!quota_allows(&record, usage, 1, false, false));
+        assert!(!quota_allows(&record, usage, 1, false, true));
+    }
+
+    #[test]
+    fn one_semantic_child_has_only_one_active_transition_reservation() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::create(directory.path().join("pre-v6.redb")).unwrap();
+        let database =
+            Database::create(directory.path().join("transition-reservation.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x31; 32]);
+        let child = Locator::from_bytes([0x32; 32]);
+        let first = RequestNonce::from_bytes([0x33; 16]);
+        let second = RequestNonce::from_bytes([0x34; 16]);
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        assert!(reserve_transition(&txn, anchor, child, first).unwrap());
+        assert!(reserve_transition(&txn, anchor, child, first).unwrap());
+        assert!(!reserve_transition(&txn, anchor, child, second).unwrap());
+        assert!(transition_reservation_matches(&txn, anchor, child, first).unwrap());
+    }
+
+    #[test]
+    fn semantic_child_must_match_the_head_observed_by_its_permit() {
+        let observed = vec![Digest::from_bytes([0x35; 32])];
+        let nonexistent = vec![Digest::from_bytes([0x36; 32])];
+        let revision_id = fubix_proto::ids::RevisionId::from_bytes([0x37; 16]);
+        let honest = ChildSemantic::revision(revision_id, &observed, 0, 0).unwrap();
+        let forged = ChildSemantic::revision(revision_id, &nonexistent, 0, 0).unwrap();
+
+        assert!(semantic_matches_observation(
+            &honest,
+            &observed,
+            None,
+            TransitionKind::BranchAdd,
+        ));
+        assert!(!semantic_matches_observation(
+            &forged,
+            &observed,
+            None,
+            TransitionKind::BranchAdd,
+        ));
+
+        let repair = ChildSemantic::revision(revision_id, &[], 0, 1).unwrap();
+        assert!(semantic_matches_observation(
+            &repair,
+            &observed,
+            None,
+            TransitionKind::Repair,
+        ));
+        assert!(!semantic_matches_observation(
+            &repair,
+            &observed,
+            None,
+            TransitionKind::Edit,
+        ));
+
+        let visibility_tip = Some(Digest::from_bytes([0x38; 32]));
+        let visibility = ChildSemantic::visibility(
+            fubix_proto::ids::EventId::from_bytes([0x39; 16]),
+            observed[0],
+            visibility_tip,
+            0,
+            0,
+        );
+        assert!(semantic_matches_observation(
+            &visibility,
+            &observed,
+            visibility_tip,
+            TransitionKind::Visibility,
+        ));
+        assert!(!semantic_matches_observation(
+            &visibility,
+            &observed,
+            None,
+            TransitionKind::Visibility,
+        ));
+    }
+
+    /// Binary regression for the v8 epoch-substitution model. The transition
+    /// has no independent epoch field to relabel, and selection requires exact
+    /// equality among the current Head and the permit's authoritative semantic
+    /// envelope.
+    #[test]
+    fn honest_store_rejects_a_stale_child_after_epoch_rotation() {
+        let anchor = Locator::from_bytes([0x71; 32]);
+        let child = Locator::from_bytes([0x72; 32]);
+        let grant = GrantId::from_bytes([0x73; 16]);
+        let semantic = ChildSemantic::revision(
+            fubix_proto::ids::RevisionId::from_bytes([0x74; 16]),
+            &[Digest::from_bytes([0x75; 32])],
+            0,
+            0,
+        )
+        .unwrap();
+        let permit = ChildPermit {
+            anchor,
+            head_manifest: Digest::from_bytes([0x76; 32]),
+            head_generation: 4,
+            selection_lineage: 0,
+            grant_id: grant,
+            required_right: Rights::EDIT,
+            child_kind: ObjectKind::Revision,
+            child_locator: child,
+            child_body_hash: Digest::from_bytes([0x77; 32]),
+            child_semantic: Some(semantic.clone()),
+            child_semantic_digest: Some(Digest::from_bytes([0x78; 32])),
+            grant_commitment: Digest::from_bytes([0x79; 32]),
+            observed_heads: vec![Digest::from_bytes([0x75; 32])],
+            observed_visibility: None,
+            observed_transition: Some(TransitionRef {
+                locator: Locator::from_bytes([0x7a; 32]),
+                commitment: Digest::from_bytes([0x7b; 32]),
+            }),
+            requested_expiry: Timestamp::from_secs(1_800_000_000),
+            request_commitment: Digest::from_bytes([0x7c; 32]),
+            created_at: Timestamp::from_secs(1_700_000_000),
+            effective_expiry: Timestamp::from_secs(1_800_000_000),
+            absolute_max_expiry: Timestamp::from_secs(1_900_000_000),
+            permit_expiry: Timestamp::from_secs(1_700_000_600),
+            state: ChildPersistence::Persisted,
+            consumed: false,
+            transition: None,
+            authorization: None,
+            grant_envelope: None,
+            payload_len: 128,
+            history_reserved: true,
+        };
+        let transition = HeadTransition {
+            version: Version::CURRENT,
+            scope: DropScope::from_bytes([0x7d; 16]),
+            kind: TransitionKind::Edit,
+            predecessor_manifest: permit.head_manifest,
+            predecessor_generation: permit.head_generation,
+            prior_heads: permit.observed_heads.clone(),
+            next_heads: vec![Digest::from_bytes([0x7e; 32])],
+            prior_visibility: None,
+            next_visibility: None,
+            child_kind: ObjectKind::Revision,
+            child_locator: child,
+            child_digest: Digest::from_bytes([0x7e; 32]),
+            child_ciphertext: permit.child_body_hash,
+            child_parents: permit.observed_heads.clone(),
+            visibility_parent: None,
+            visibility_target: None,
+            child_parent_manifest: permit.head_manifest,
+            child_parent_generation: permit.head_generation,
+            previous: permit.observed_transition,
+            grant_id: grant,
+            grant_commitment: permit.grant_commitment,
+            nonce: RequestNonce::from_bytes([0x7f; 16]),
+            selection_lineage: 1,
+            repair_evidence: None,
+        };
+        assert!(!child_epoch_lineage_match(&permit, &transition, 1, 1));
+
+        let mut current = permit;
+        current.child_semantic = Some(
+            ChildSemantic::revision(
+                fubix_proto::ids::RevisionId::from_bytes([0x74; 16]),
+                &[Digest::from_bytes([0x75; 32])],
+                1,
+                1,
+            )
+            .unwrap(),
+        );
+        current.selection_lineage = 1;
+        assert!(child_epoch_lineage_match(&current, &transition, 1, 1));
+    }
+
+    /// Binary regression for the v8 repair-lineage model: the repair cut and
+    /// invalidation of a persisted permit plus its reservation happen in one
+    /// transaction, after which neither confirm nor selection can revive it.
+    #[test]
+    fn repair_atomically_quarantines_every_prior_lineage_permit() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("repair-lineage.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x81; 32]);
+        let child = Locator::from_bytes([0x82; 32]);
+        let grant = GrantId::from_bytes([0x83; 16]);
+        let nonce = RequestNonce::from_bytes([0x84; 16]);
+        let now = Timestamp::from_secs(1_700_000_000);
+        let record = quota_record();
+        let body = Digest::from_bytes([0x85; 32]);
+        let permit = ChildPermit {
+            anchor,
+            head_manifest: Digest::from_bytes([0x86; 32]),
+            head_generation: 5,
+            selection_lineage: 0,
+            grant_id: grant,
+            required_right: Rights::APPEND,
+            child_kind: ObjectKind::Revision,
+            child_locator: child,
+            child_body_hash: body,
+            child_semantic: Some(
+                ChildSemantic::revision(
+                    fubix_proto::ids::RevisionId::from_bytes([0x87; 16]),
+                    &[],
+                    0,
+                    0,
+                )
+                .unwrap(),
+            ),
+            child_semantic_digest: Some(Digest::from_bytes([0x88; 32])),
+            grant_commitment: Digest::from_bytes([0x89; 32]),
+            observed_heads: Vec::new(),
+            observed_visibility: None,
+            observed_transition: None,
+            requested_expiry: record.expiry,
+            request_commitment: Digest::from_bytes([0x8a; 32]),
+            created_at: record.created_at,
+            effective_expiry: record.expiry,
+            absolute_max_expiry: record.absolute_max_expiry,
+            permit_expiry: now.saturating_add(CHILD_PERMIT_TTL),
+            state: ChildPersistence::Pending,
+            consumed: false,
+            transition: None,
+            authorization: None,
+            grant_envelope: None,
+            payload_len: 64,
+            history_reserved: true,
+        };
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), record.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), &[1u8][..])
+            .unwrap();
+        assert!(reserve_child(&txn, anchor, nonce, &permit).unwrap());
+        store_child_permit(&txn, nonce, &permit).unwrap();
+        assert!(confirm_child(&txn, anchor, child, body, now).unwrap());
+        assert!(reserve_transition(&txn, anchor, child, nonce).unwrap());
+
+        quarantine_prior_lineage_permits(&txn, anchor, 1).unwrap();
+
+        let (_, quarantined) = load_child_permit_by_locator(&txn, anchor, child)
+            .unwrap()
+            .unwrap();
+        assert!(quarantined.consumed);
+        assert_eq!(quarantined.state, ChildPersistence::QuarantinedPersisted);
+        assert!(!transition_reservation_matches(&txn, anchor, child, nonce).unwrap());
+        assert!(!confirm_child(&txn, anchor, child, body, now).unwrap());
+        let indexed = indexed_children(&txn, anchor).unwrap();
+        assert_eq!(indexed[0].1.state, ChildPersistence::QuarantinedPersisted);
+    }
+
+    #[test]
+    fn deletion_fences_an_inflight_child_locator() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("delete-fence.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x41; 32]);
+        let child = Locator::from_bytes([0x42; 32]);
+        let now = Timestamp::from_secs(1_700_000_000);
+        let boundary = now.saturating_add(MAX_LIFETIME);
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        assert!(purge_targets(&txn, anchor, &[child], now, Burial::Deleted, boundary,).unwrap());
+        assert!(is_tombstoned(&txn, child, now).unwrap());
+        assert!(purge_targets(&txn, anchor, &[child], now, Burial::Deleted, boundary,).unwrap());
+
+        let unrelated = Locator::from_bytes([0x43; 32]);
+        assert!(
+            !purge_targets(&txn, anchor, &[unrelated], now, Burial::Purged, boundary,).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_expired_locator_collision_fences_only_the_authorizing_anchor() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("foreign-child-fence.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x61; 32]);
+        let foreign_anchor = Locator::from_bytes([0x62; 32]);
+        let child = Locator::from_bytes([0x63; 32]);
+        let now = Timestamp::from_secs(1_700_000_000);
+        let boundary = now.saturating_add(Duration::from_days(2));
+        let mut foreign = quota_record();
+        foreign.kind = ObjectKind::Attachment;
+        foreign.control_anchor = Some(foreign_anchor);
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        write_object(&txn, child, &foreign, Some(&[0x64]), None).unwrap();
+
+        assert!(purge_targets(&txn, anchor, &[child], now, Burial::Expired, boundary).unwrap());
+        assert_eq!(load(&txn, child).unwrap(), Some(foreign));
+        assert!(is_child_fenced(&txn, anchor, child, now).unwrap());
+        assert!(!is_child_fenced(&txn, foreign_anchor, child, now).unwrap());
+
+        collect(&txn, boundary.saturating_add(Duration::from_secs(1)), 16).unwrap();
+        assert!(
+            txn.open_table(CHILD_FENCE)
+                .unwrap()
+                .get(&child_permit_locator_key(anchor, child))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn expired_unconfirmed_child_is_fenced_before_inventory_retirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("expired-child-fence.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x45; 32]);
+        let child = Locator::from_bytes([0x46; 32]);
+        let nonce = RequestNonce::from_bytes([0x47; 16]);
+        let grant = GrantId::from_bytes([0x48; 16]);
+        let record = quota_record();
+        let permit_expiry = record.created_at.saturating_add(CHILD_PERMIT_TTL);
+        let permit = ChildPermit {
+            anchor,
+            head_manifest: Digest::from_bytes([0x49; 32]),
+            head_generation: 1,
+            selection_lineage: 0,
+            grant_id: grant,
+            required_right: Rights::APPEND,
+            child_kind: ObjectKind::Attachment,
+            child_locator: child,
+            child_body_hash: Digest::from_bytes([0x4a; 32]),
+            child_semantic: None,
+            child_semantic_digest: None,
+            grant_commitment: Digest::from_bytes([0x4b; 32]),
+            observed_heads: Vec::new(),
+            observed_visibility: None,
+            observed_transition: None,
+            requested_expiry: record.expiry,
+            request_commitment: Digest::from_bytes([0x4c; 32]),
+            created_at: record.created_at,
+            effective_expiry: record.expiry,
+            absolute_max_expiry: record.absolute_max_expiry,
+            permit_expiry,
+            state: ChildPersistence::Pending,
+            consumed: false,
+            transition: None,
+            authorization: None,
+            grant_envelope: None,
+            payload_len: 7,
+            history_reserved: false,
+        };
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), record.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), &[1u8][..])
+            .unwrap();
+        txn.open_table(EXPIRY)
+            .unwrap()
+            .insert(&expiry_key(record.expiry, anchor), ())
+            .unwrap();
+        assert!(reserve_child(&txn, anchor, nonce, &permit).unwrap());
+        store_child_permit(&txn, nonce, &permit).unwrap();
+
+        let after_expiry = permit_expiry.saturating_add(Duration::from_secs(1));
+        let report = collect(&txn, after_expiry, 16).unwrap();
+        assert_eq!(report.child_permits_reclaimed, 0);
+        assert_eq!(
+            report.expired_child_fences,
+            vec![ExpiredChildFence {
+                anchor,
+                child,
+                absolute_max_expiry: record.absolute_max_expiry,
+            }]
+        );
+        let (_, retired) = load_child_permit_by_locator(&txn, anchor, child)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retired.state, ChildPersistence::Retired);
+        let indexed = indexed_children(&txn, anchor).unwrap();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].1.state, ChildPersistence::Retired);
+        let accounted = load(&txn, anchor).unwrap().unwrap();
+        assert_eq!(accounted.pending_child_objects, 0);
+        assert_eq!(accounted.pending_child_bytes, 0);
+
+        assert!(
+            purge_targets(
+                &txn,
+                anchor,
+                &[child],
+                after_expiry,
+                Burial::Expired,
+                record.absolute_max_expiry,
+            )
+            .unwrap()
+        );
+        assert!(account_purged_children(&txn, anchor, &[child]).unwrap());
+        assert!(
+            load_child_permit_by_locator(&txn, anchor, child)
+                .unwrap()
+                .is_none()
+        );
+        assert!(indexed_children(&txn, anchor).unwrap().is_empty());
+        assert!(is_tombstoned(&txn, child, after_expiry).unwrap());
+    }
+
+    #[test]
+    fn head_expiry_clears_its_authoritative_child_inventory() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("expiry-inventory.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x51; 32]);
+        let child = Locator::from_bytes([0x52; 32]);
+        let grant = GrantId::from_bytes([0x53; 16]);
+        let record = quota_record();
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), record.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), &[1u8][..])
+            .unwrap();
+        txn.open_table(EXPIRY)
+            .unwrap()
+            .insert(&expiry_key(record.expiry, anchor), ())
+            .unwrap();
+        txn.open_table(CHILD_INDEX)
+            .unwrap()
+            .insert(
+                &child_permit_locator_key(anchor, child),
+                ChildIndexRecord {
+                    grant_id: grant,
+                    kind: ObjectKind::Attachment,
+                    payload_len: 1,
+                    permit_nonce: RequestNonce::from_bytes([0x54; 16]),
+                    permit_expiry: record.expiry,
+                    state: ChildPersistence::Persisted,
+                    selection_lineage: 0,
+                }
+                .to_canonical()
+                .as_slice(),
+            )
+            .unwrap();
+        store_grant_usage(
+            &txn,
+            anchor,
+            grant,
+            GrantUsage {
+                live_objects: 1,
+                live_bytes: 1,
+                ..GrantUsage::default()
+            },
+        )
+        .unwrap();
+
+        let report = collect(
+            &txn,
+            record.expiry.saturating_add(Duration::from_secs(1)),
+            16,
+        )
+        .unwrap();
+        assert_eq!(report.objects_expired, 1);
+        assert_eq!(txn.open_table(CHILD_INDEX).unwrap().len().unwrap(), 0);
+        assert_eq!(txn.open_table(GRANT_USAGE).unwrap().len().unwrap(), 0);
+    }
+
+    #[test]
+    fn populated_unmarked_stores_are_not_reinterpreted_as_v8() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("pre-v8.redb")).unwrap();
         let locator = Locator::from_bytes([0x91; 32]);
 
         let txn = database.begin_write().unwrap();
@@ -2642,22 +4669,22 @@ mod tests {
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v6"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("pre-v8"))
         );
     }
 
     #[test]
-    fn a_non_v6_schema_marker_is_rejected() {
+    fn a_non_v8_schema_marker_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::create(directory.path().join("wrong-schema.redb")).unwrap();
 
         let txn = database.begin_write().unwrap();
-        txn.open_table(SCHEMA).unwrap().insert(&0, &4).unwrap();
+        txn.open_table(SCHEMA).unwrap().insert(&0, &7).unwrap();
         txn.commit().unwrap();
 
         let txn = database.begin_write().unwrap();
         assert!(
-            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v6"))
+            matches!(initialize(&txn), Err(StoreError::Config(message)) if message.contains("not protocol v8"))
         );
     }
 
@@ -2680,6 +4707,12 @@ mod tests {
             payload_len: 64,
             control_anchor: None,
             history_objects: 0,
+            pending_history_objects: 0,
+            child_objects: 0,
+            child_bytes: 0,
+            pending_child_objects: 0,
+            pending_child_bytes: 0,
+            deleting: false,
         };
 
         let txn = database.begin_write().unwrap();

@@ -408,17 +408,7 @@ impl Engine {
 
         json.key("revisions").array();
         for view in &snapshot.history {
-            json.object()
-                .field("hash", &view.hash.to_hex())
-                .field("sigil", &view.sigil.label())
-                .field("alias", &view.sigil.alias())
-                .field("fingerprint", &view.sigil.fingerprint())
-                .field_number("clientTime", view.client_time().as_secs())
-                .field_bool("attested", view.attested)
-                .field_bool("head", view.is_head)
-                .field_bool("merge", view.is_merge())
-                .field_bool("hidden", view.hidden.is_some())
-                .end_object();
+            render_revision(json, view);
         }
         json.end_array();
 
@@ -533,6 +523,40 @@ impl Engine {
     }
 }
 
+fn render_revision(json: &mut Json, view: &RevisionView) {
+    let audit = view.attribution == fubix_proto::objects::AttributionMode::Audit;
+    json.object().field("hash", &view.hash.to_hex());
+    if audit {
+        json.key("sigil")
+            .object()
+            .field("label", &view.sigil.label())
+            .field("alias", &view.sigil.alias())
+            .field("fingerprint", &view.sigil.fingerprint())
+            .key("grid")
+            .array();
+        for row in view.sigil.identicon() {
+            json.array();
+            for cell in row {
+                json.boolean(cell);
+            }
+            json.end_array();
+        }
+        json.end_array();
+        let [red, green, blue] = view.sigil.colour();
+        json.field("colour", &format!("#{red:02x}{green:02x}{blue:02x}"))
+            .end_object();
+    } else {
+        json.key("sigil").null();
+    }
+    json.field("attribution", &view.attribution.to_string())
+        .field_number("clientTime", view.client_time().as_secs())
+        .field_bool("attested", view.attested)
+        .field_bool("head", view.is_head)
+        .field_bool("merge", view.is_merge())
+        .field_bool("hidden", view.hidden.is_some())
+        .end_object();
+}
+
 fn snapshot(drop: &Drop<'_>) -> Result<DropSnapshot, ClientError> {
     Ok(DropSnapshot {
         capability: drop.capability().clone(),
@@ -587,4 +611,66 @@ pub fn render_error(error: &ClientError) -> String {
         .field_bool("retryable", error.is_retryable())
         .end_object();
     json.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fubix_proto::crypto::{Digest, SigningKey, SymmetricKey};
+    use fubix_proto::ids::{DropScope, ROOT_GRANT_ID, RevisionId};
+    use fubix_proto::objects::{AttributionMode, PayloadKind, Revision, RevisionBody};
+    use fubix_proto::suite::Version;
+
+    fn revision_view(attribution: AttributionMode) -> RevisionView {
+        let persona = SigningKey::from_seed(&SymmetricKey::new([0x41; 32]));
+        let body = RevisionBody {
+            version: Version::CURRENT,
+            revision_id: RevisionId::from_bytes([0x42; 16]),
+            parents: Vec::new(),
+            key_epoch: 0,
+            selection_lineage: 0,
+            grant_id: ROOT_GRANT_ID,
+            scope: DropScope::from_bytes([0x43; 16]),
+            grant_commitment: Digest::from_bytes([0x44; 32]),
+            parent_manifest: Digest::from_bytes([0x45; 32]),
+            parent_generation: 1,
+            persona: persona.verifying_key(),
+            alias_version: 1,
+            client_time: Timestamp::from_secs(1),
+            payload_kind: PayloadKind::Snapshot,
+            payload: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let revision = if attribution == AttributionMode::Audit {
+            Revision::sign(body, &persona)
+        } else {
+            Revision::unattributed(body)
+        };
+        RevisionView {
+            hash: revision.hash(),
+            sigil: Sigil::from_persona(revision.body.persona),
+            revision,
+            attribution,
+            attested: true,
+            hidden: None,
+            is_head: true,
+        }
+    }
+
+    #[test]
+    fn history_uses_each_audit_revision_sigil_and_none_in_unattributed_mode() {
+        let audit = revision_view(AttributionMode::Audit);
+        let mut json = Json::new();
+        render_revision(&mut json, &audit);
+        let rendered = json.finish();
+        assert!(rendered.contains(&format!(r#""label":"{}""#, audit.sigil.label())));
+        assert!(rendered.contains(r#""grid":["#));
+
+        let unattributed = revision_view(AttributionMode::Unattributed);
+        let mut json = Json::new();
+        render_revision(&mut json, &unattributed);
+        let rendered = json.finish();
+        assert!(rendered.contains(r#""sigil":null"#));
+        assert!(!rendered.contains("fingerprint"));
+    }
 }

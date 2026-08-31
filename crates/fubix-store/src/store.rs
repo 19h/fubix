@@ -1,17 +1,20 @@
 //! The store facade: sharding, the async read path, and background collection.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fubix_proto::codec::Decode as _;
+use fubix_proto::crypto::hash;
 use fubix_proto::ids::Locator;
 use fubix_proto::objects::SealedObject;
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::StoredObject;
 
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
-use crate::engine::{CollectReport, ConsistencyReport};
+use crate::engine::{CollectReport, ConsistencyReport, InvitationClaim};
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, ObjectRecord, Outcome};
 use crate::shard::{Counters, Shard, ShardConfig};
@@ -261,30 +264,85 @@ impl Store {
     }
 
     /// Creates a new object.
-    pub async fn create(&self, command: CreateCommand) -> Result<Outcome> {
-        if let Some(anchor) = command.control_anchor {
-            let Some(permit) = self.shard(anchor).authorize_child(command.clone()).await? else {
-                return Ok(Outcome::Unavailable);
-            };
-            let child = command.locator;
-            let body = permit.child_body_hash;
-            let outcome = self
-                .shard(command.shard_key())
-                .create_authorized_child(command, permit)
-                .await?;
-            if outcome.is_accepted()
-                && !self
-                    .shard(anchor)
-                    .confirm_child(anchor, child, body)
-                    .await?
-            {
-                return Err(StoreError::Corrupt {
-                    context: "persisted child permit confirmation",
-                });
+    pub fn create(
+        &self,
+        command: CreateCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<Outcome>> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(anchor) = command.control_anchor {
+                let Some(permit) = self.shard(anchor).authorize_child(command.clone()).await?
+                else {
+                    return Ok(Outcome::Unavailable);
+                };
+                if let Some(grant) = permit.grant_envelope.as_ref() {
+                    let invitation = grant.offer.invitation.invitation_id;
+                    let claim_locator = Locator::from_bytes(
+                        hash::tagged(
+                            fubix_proto::labels::INVITATION_CLAIM,
+                            &[invitation.as_bytes()],
+                        )
+                        .to_bytes(),
+                    );
+                    let claimed = self
+                        .shard(claim_locator)
+                        .claim_invitation(
+                            invitation,
+                            InvitationClaim {
+                                anchor,
+                                grant: grant.hash(),
+                                expires_at: permit
+                                    .absolute_max_expiry
+                                    .max(grant.offer.invitation.expiry),
+                            },
+                        )
+                        .await?;
+                    if !claimed {
+                        if !self
+                            .shard(anchor)
+                            .cancel_child_authorization(permit)
+                            .await?
+                        {
+                            return Err(StoreError::Corrupt {
+                                context: "failed Invitation claim reservation cleanup",
+                            });
+                        }
+                        return Ok(Outcome::Unavailable);
+                    }
+                }
+                let child = command.locator;
+                let body = permit.child_body_hash;
+                let now = command.now;
+                let cleanup_permit = permit.clone();
+                let outcome = self
+                    .shard(command.shard_key())
+                    .create_authorized_child(command, permit)
+                    .await?;
+                let confirmed = if outcome.is_accepted() {
+                    self.shard(anchor)
+                        .confirm_child(anchor, child, body, now)
+                        .await?
+                } else {
+                    false
+                };
+                if outcome.is_accepted() && !confirmed {
+                    return Err(StoreError::Corrupt {
+                        context: "persisted child permit confirmation",
+                    });
+                }
+                if !outcome.is_accepted()
+                    && !self
+                        .shard(anchor)
+                        .cancel_child_authorization(cleanup_permit)
+                        .await?
+                {
+                    return Err(StoreError::Corrupt {
+                        context: "failed child reservation cleanup after target refusal",
+                    });
+                }
+                return Ok(outcome);
             }
-            return Ok(outcome);
-        }
-        self.shard(command.shard_key()).create(command).await
+            self.shard(command.shard_key()).create(command).await
+        })
     }
 
     /// Applies a compare-and-swap update.
@@ -332,13 +390,27 @@ impl Store {
                 return Err(StoreError::Config("target shard is unavailable"));
             };
             if !shard
-                .purge_targets(execution.anchor, targets, execution.authorized_at, cause)
+                .purge_targets(
+                    execution.anchor,
+                    targets,
+                    execution.authorized_at,
+                    cause,
+                    execution.absolute_max_expiry,
+                )
                 .await?
             {
                 return Err(StoreError::Engine(
                     "purge manifest contains a target not bound to its control anchor".into(),
                 ));
             }
+        }
+        if !primary
+            .account_purged_children(execution.anchor, execution.targets.clone())
+            .await?
+        {
+            return Err(StoreError::Engine(
+                "purged children could not be removed from the authoritative inventory".into(),
+            ));
         }
 
         if !execution.finalize && !primary.complete_purge_batch(execution.clone()).await? {
@@ -367,7 +439,35 @@ impl Store {
     pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
         let mut report = CollectReport::default();
         for shard in &self.shards {
-            report.merge(shard.collect(now, budget_per_shard).await?);
+            let mut partial = shard.collect(now, budget_per_shard).await?;
+            for fence in core::mem::take(&mut partial.expired_child_fences) {
+                if !self
+                    .shard(fence.child)
+                    .purge_targets(
+                        fence.anchor,
+                        vec![fence.child],
+                        now,
+                        Burial::Expired,
+                        fence.absolute_max_expiry,
+                    )
+                    .await?
+                {
+                    return Err(StoreError::Engine(
+                        "expired child reservation could not fence its target locator".into(),
+                    ));
+                }
+                if !self
+                    .shard(fence.anchor)
+                    .account_purged_children(fence.anchor, vec![fence.child])
+                    .await?
+                {
+                    return Err(StoreError::Engine(
+                        "expired child reservation could not retire its inventory".into(),
+                    ));
+                }
+                partial.child_permits_reclaimed = partial.child_permits_reclaimed.saturating_add(1);
+            }
+            report.merge(partial);
         }
         Ok(report)
     }

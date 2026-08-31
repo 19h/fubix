@@ -12,15 +12,131 @@ use crate::crypto::{Digest, hash};
 use crate::ids::{DropScope, GrantId, Locator, RequestNonce};
 use crate::suite::Version;
 
+use super::Checkpoint;
 use super::ObjectKind;
 use super::head::MAX_HEADS;
 
 /// Maximum number of revision and visibility objects authorized for one Drop.
 ///
 /// Transition certificates are one-for-one with selected history objects, so a
-/// clean client can verify both walks below its resource bound. Reservations are
-/// monotonic at the service, including abandoned child creates.
+/// clean client can verify both walks below its resource bound. Pending
+/// reservations expire, and only a successful semantic Head CAS commits one to
+/// this counter.
 pub const MAX_HISTORY_OBJECTS: u32 = 2_048;
+/// Maximum reconciled local/device checkpoints committed by one repair.
+pub const MAX_REPAIR_CHECKPOINTS: usize = 16;
+
+/// Checkpoint floor and exact quarantine interval committed by a repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairEvidence {
+    /// Highest checkpoint retained by the repairing device.
+    pub local_checkpoint: Option<Checkpoint>,
+    /// Highest checkpoint supplied by each additional trusted device.
+    pub trusted_device_checkpoints: Vec<Checkpoint>,
+    /// Highest independently witnessed checkpoint.
+    pub witnessed_checkpoint: Option<Checkpoint>,
+    /// Exact predecessor served by storage after reconciliation.
+    pub served_predecessor: Digest,
+    /// Generation of that predecessor.
+    pub served_generation: u64,
+    /// First quarantined generation.
+    pub quarantine_start: u64,
+    /// Last quarantined generation.
+    pub quarantine_end: u64,
+    /// Semantic transition tip whose ancestry is quarantined.
+    pub quarantined_transition: TransitionRef,
+}
+
+impl RepairEvidence {
+    /// Whether this is a rollback-checked repair rather than explicitly
+    /// unanchored destructive recovery.
+    pub fn independently_anchored(&self) -> bool {
+        self.local_checkpoint.is_some() && self.witnessed_checkpoint.is_some()
+    }
+
+    /// Validates canonical ordering, the predecessor, and the advertised safety level.
+    pub fn validate(&self, predecessor: Digest, generation: u64) -> bool {
+        let checkpoint_count = usize::from(self.local_checkpoint.is_some())
+            .saturating_add(self.trusted_device_checkpoints.len())
+            .saturating_add(usize::from(self.witnessed_checkpoint.is_some()));
+        let all_below_served = self
+            .local_checkpoint
+            .iter()
+            .chain(self.trusted_device_checkpoints.iter())
+            .chain(self.witnessed_checkpoint.iter())
+            .all(|checkpoint| checkpoint.generation <= generation);
+        let anchored_shape = match (&self.local_checkpoint, &self.witnessed_checkpoint) {
+            (Some(_), Some(witnessed)) => !witnessed.witness_tree_heads.is_empty(),
+            (None, None) => self.trusted_device_checkpoints.is_empty(),
+            _ => false,
+        };
+        self.served_predecessor == predecessor
+            && self.served_generation == generation
+            && self.quarantine_start > 0
+            && self.quarantine_start <= self.quarantine_end
+            && self.quarantine_end == generation
+            && checkpoint_count <= MAX_REPAIR_CHECKPOINTS
+            && self.trusted_device_checkpoints.windows(2).all(|pair| {
+                (pair[0].generation, pair[0].manifest_digest)
+                    < (pair[1].generation, pair[1].manifest_digest)
+            })
+            && all_below_served
+            && anchored_shape
+    }
+}
+
+impl Encode for RepairEvidence {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(8);
+        match &self.local_checkpoint {
+            None => map.key(1).null(),
+            Some(checkpoint) => checkpoint.encode(map.key(1)),
+        }
+        let mut checkpoints = map.key(2).array(self.trusted_device_checkpoints.len());
+        for checkpoint in &self.trusted_device_checkpoints {
+            checkpoint.encode(checkpoints.item());
+        }
+        checkpoints.finish();
+        match &self.witnessed_checkpoint {
+            None => map.key(3).null(),
+            Some(checkpoint) => checkpoint.encode(map.key(3)),
+        }
+        self.served_predecessor.encode(map.key(4));
+        map.key(5).uint(self.served_generation);
+        map.key(6).uint(self.quarantine_start);
+        map.key(7).uint(self.quarantine_end);
+        self.quarantined_transition.encode(map.key(8));
+        map.finish();
+    }
+}
+
+impl Decode for RepairEvidence {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let local_checkpoint = map.key(1)?.option(Checkpoint::decode)?;
+        let trusted_device_checkpoints = map
+            .key(2)?
+            .array(MAX_REPAIR_CHECKPOINTS)?
+            .collect(Checkpoint::decode)?;
+        let witnessed_checkpoint = map.key(3)?.option(Checkpoint::decode)?;
+        let served_predecessor = Digest::decode(map.key(4)?)?;
+        let served_generation = map.key(5)?.uint()?;
+        let quarantine_start = map.key(6)?.uint()?;
+        let quarantine_end = map.key(7)?.uint()?;
+        let quarantined_transition = TransitionRef::decode(map.key(8)?)?;
+        map.end()?;
+        Ok(Self {
+            local_checkpoint,
+            trusted_device_checkpoints,
+            witnessed_checkpoint,
+            served_predecessor,
+            served_generation,
+            quarantine_start,
+            quarantine_end,
+            quarantined_transition,
+        })
+    }
+}
 
 /// A content-addressed link in the immutable transition-certificate chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +188,11 @@ pub enum TransitionKind {
     Rotate = 5,
     /// Advance the visibility chain by its exact next event.
     Visibility = 6,
+    /// Replace the current tips with a controller snapshot and quarantine the
+    /// exact prior transition chain.
+    Repair = 7,
+    /// Explicit controller-only import, re-encrypted into the current lineage.
+    HistoricalImport = 8,
 }
 
 impl TransitionKind {
@@ -88,6 +209,8 @@ impl TransitionKind {
             4 => Some(Self::Merge),
             5 => Some(Self::Rotate),
             6 => Some(Self::Visibility),
+            7 => Some(Self::Repair),
+            8 => Some(Self::HistoricalImport),
             _ => None,
         }
     }
@@ -126,6 +249,9 @@ pub struct HeadTransition {
     pub child_parents: Vec<Digest>,
     /// Exact visibility-event parent; absent for revisions.
     pub visibility_parent: Option<Digest>,
+    /// Exact visibility target from the authoritative public child envelope;
+    /// absent for revisions.
+    pub visibility_target: Option<Digest>,
     /// Head manifest against which the child create permit was issued.
     pub child_parent_manifest: Digest,
     /// Head generation against which the child create permit was issued.
@@ -136,10 +262,13 @@ pub struct HeadTransition {
     pub grant_id: GrantId,
     /// Stable commitment to that Grant.
     pub grant_commitment: Digest,
-    /// Content epoch of the exact child.
-    pub key_epoch: u32,
     /// Unique certificate nonce.
     pub nonce: RequestNonce,
+    /// Selection lineage of the exact child semantic envelope.
+    pub selection_lineage: u64,
+    /// Present exactly for repair; records checkpoint reconciliation and the
+    /// exact quarantined interval.
+    pub repair_evidence: Option<RepairEvidence>,
 }
 
 impl HeadTransition {
@@ -166,14 +295,23 @@ impl HeadTransition {
             || !ordered(&self.next_heads)
             || !ordered(&self.child_parents)
             || (self.kind != TransitionKind::GenesisRevision && self.previous.is_none())
+            || (self.kind == TransitionKind::Repair) != self.repair_evidence.is_some()
+            || self.repair_evidence.as_ref().is_some_and(|evidence| {
+                !evidence.validate(self.predecessor_manifest, self.predecessor_generation)
+                    || Some(evidence.quarantined_transition) != self.previous
+            })
         {
             return Err(TransitionError::Malformed);
         }
         let revision = self.child_kind == ObjectKind::Revision
             && self.visibility_parent.is_none()
+            && self.visibility_target.is_none()
             && self.next_visibility == self.prior_visibility;
         let visibility = self.child_kind == ObjectKind::Visibility
             && self.child_parents.is_empty()
+            && self
+                .visibility_target
+                .is_some_and(|target| target != Digest::default())
             && self.next_heads == self.prior_heads
             && self.next_visibility == Some(self.child_digest)
             && self.visibility_parent == self.prior_visibility;
@@ -218,6 +356,18 @@ impl HeadTransition {
                     && self.child_parent_manifest == self.predecessor_manifest
                     && self.child_parent_generation == self.predecessor_generation
             }
+            TransitionKind::Repair | TransitionKind::HistoricalImport => {
+                self.child_kind == ObjectKind::Revision
+                    && self.visibility_parent.is_none()
+                    && self.visibility_target.is_none()
+                    && !self.prior_heads.is_empty()
+                    && self.child_parents.is_empty()
+                    && self.next_heads == [self.child_digest]
+                    && self.next_visibility.is_none()
+                    && self.child_parent_manifest == self.predecessor_manifest
+                    && self.child_parent_generation == self.predecessor_generation
+                    && self.previous.is_some()
+            }
         };
         if !relation {
             return Err(TransitionError::InvalidRelation);
@@ -236,7 +386,7 @@ impl HeadTransition {
 
 impl Encode for HeadTransition {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(20);
+        let mut map = writer.map(22);
         self.version.encode(map.key(1));
         self.scope.encode(map.key(2));
         map.key(3).uint(self.kind.code());
@@ -261,8 +411,13 @@ impl Encode for HeadTransition {
             map_optional_transition(auth.key(3), self.previous);
             auth.finish();
         }
-        map.key(19).uint(u64::from(self.key_epoch));
-        self.nonce.encode(map.key(20));
+        self.nonce.encode(map.key(19));
+        encode_optional_digest(map.key(20), self.visibility_target);
+        map.key(21).uint(self.selection_lineage);
+        match &self.repair_evidence {
+            None => map.key(22).null(),
+            Some(evidence) => evidence.encode(map.key(22)),
+        }
         map.finish();
     }
 }
@@ -296,8 +451,10 @@ impl Decode for HeadTransition {
             auth.end()?;
             (grant_id, grant_commitment, previous)
         };
-        let key_epoch = map.key(19)?.u32()?;
-        let nonce = RequestNonce::decode(map.key(20)?)?;
+        let nonce = RequestNonce::decode(map.key(19)?)?;
+        let visibility_target = map.key(20)?.option(Digest::decode)?;
+        let selection_lineage = map.key(21)?.uint()?;
+        let repair_evidence = map.key(22)?.option(RepairEvidence::decode)?;
         map.end()?;
         let value = Self {
             version,
@@ -315,13 +472,15 @@ impl Decode for HeadTransition {
             child_ciphertext,
             child_parents,
             visibility_parent,
+            visibility_target,
             child_parent_manifest,
             child_parent_generation,
             previous,
             grant_id,
             grant_commitment,
-            key_epoch,
             nonce,
+            selection_lineage,
+            repair_evidence,
         };
         value
             .validate()
@@ -410,13 +569,24 @@ mod tests {
             child_ciphertext: digest(4),
             child_parents: parents,
             visibility_parent: None,
+            visibility_target: None,
             child_parent_manifest: digest(2),
             child_parent_generation: 7,
             previous: (kind != TransitionKind::GenesisRevision).then(|| reference(5)),
             grant_id: GrantId::from_bytes([6; 16]),
             grant_commitment: digest(7),
-            key_epoch: 0,
             nonce: RequestNonce::from_bytes([8; 16]),
+            selection_lineage: 0,
+            repair_evidence: (kind == TransitionKind::Repair).then(|| RepairEvidence {
+                local_checkpoint: None,
+                trusted_device_checkpoints: Vec::new(),
+                witnessed_checkpoint: None,
+                served_predecessor: digest(2),
+                served_generation: 7,
+                quarantine_start: 1,
+                quarantine_end: 7,
+                quarantined_transition: reference(5),
+            }),
         }
     }
 
@@ -435,7 +605,8 @@ mod tests {
             vec![digest(1), digest(2)],
             vec![digest(1), digest(2)],
         );
-        for transition in [genesis, edit, branch, merge, rotate] {
+        let repair = revision(TransitionKind::Repair, vec![digest(1)], Vec::new());
+        for transition in [genesis, edit, branch, merge, rotate, repair] {
             transition.validate().unwrap();
             assert_eq!(
                 HeadTransition::from_canonical(&transition.to_canonical()).unwrap(),
@@ -448,6 +619,7 @@ mod tests {
         visibility.prior_visibility = Some(digest(10));
         visibility.next_visibility = Some(visibility.child_digest);
         visibility.visibility_parent = visibility.prior_visibility;
+        visibility.visibility_target = Some(digest(11));
         visibility.validate().unwrap();
         assert_eq!(
             HeadTransition::from_canonical(&visibility.to_canonical()).unwrap(),

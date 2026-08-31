@@ -264,6 +264,12 @@ impl Session {
         targets.sort_unstable();
         targets.dedup();
         targets.retain(|target| *target != locator);
+        // Whole-Drop deletion is inventory-driven by the Head shard. Supplying
+        // a client traversal would make an incomplete or corrupted local view
+        // authoritative over what survives deletion.
+        if operation == Operation::Delete {
+            targets.clear();
+        }
         let total_targets = u32::try_from(targets.len())
             .map_err(|_| ClientError::Verification("purge target set is too large".into()))?;
         let batch_count = u32::try_from(targets.len().div_ceil(MAX_PURGE_TARGETS))

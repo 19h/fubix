@@ -82,7 +82,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         }
         self.policy.write_text(json.dumps(policy), encoding="ascii")
 
-    def write_manifest(self, version: str = "0.5.0") -> None:
+    def write_manifest(self, version: str = "0.8.0") -> None:
         assets = []
         for relative in REQUIRED:
             path = self.dist / relative
@@ -101,7 +101,7 @@ class ReleaseVerificationTests(unittest.TestCase):
             "linker": "test-linker",
             "manifest_version": 1,
             "package_version": version,
-            "protocol_version": 6,
+            "protocol_version": 8,
             "rustc": "test-rustc",
             "source_date_epoch": 1_700_000_000,
             "source_revision": "a" * 40,
@@ -177,7 +177,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         signature_a = (self.dist / "release-manifest.one.sig").read_bytes()
 
         (self.dist / "fubix").write_bytes(b"release B\n")
-        self.write_manifest("0.5.1")
+        self.write_manifest("0.8.1")
         self.sign()
         manifest_b = manifest_path.read_bytes()
         signature_b = (self.dist / "release-manifest.two.sig").read_bytes()

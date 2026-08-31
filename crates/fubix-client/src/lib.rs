@@ -55,7 +55,7 @@ pub mod shelf;
 pub mod status;
 pub mod transport;
 
-pub use drop::{Drop, DropOptions, RevisionView};
+pub use drop::{Drop, DropOptions, RepairAnchors, RepairDrop, RevisionView};
 pub use error::{ClientError, Result};
 pub use grants::{Delegate, OfferTerms};
 #[cfg(not(target_family = "wasm"))]

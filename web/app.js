@@ -22,9 +22,9 @@
  */
 
 const WASM_URL = "./fubix_web.wasm";
-const STORAGE_SHELF = "fubix.shelf.v6";
+const STORAGE_SHELF = "fubix.shelf.v8";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
-const FRAGMENT_PREFIX = "v6/";
+const FRAGMENT_PREFIX = "v8/";
 
 /* ------------------------------------------------------------------ engine */
 
@@ -669,7 +669,9 @@ function timeline(drop) {
     const row = el("div", `revision ${revision.head ? "revision-head" : ""}`.trim());
     row.appendChild(sigilNode(revision));
     row.appendChild(el("span", null, revision.hash.slice(0, 10)));
-    row.appendChild(el("span", null, revision.sigil));
+    row.appendChild(
+      el("span", null, revision.sigil ? revision.sigil.label : revision.attribution),
+    );
     row.appendChild(el("span", null, `${ago(revision.clientTime)} ago (claimed)`));
     if (revision.merge) row.appendChild(el("span", "flag", "merge"));
     if (revision.hidden) row.appendChild(el("span", "flag", "hidden"));
@@ -688,10 +690,12 @@ function timeline(drop) {
 
 function sigilNode(revision) {
   const grid = el("div", "sigil");
-  const info = capabilityInfo(state.link);
-  const colour = info && info.sigil ? info.sigil.colour : "#ff3d8b";
-  grid.style.setProperty("--sigil", colour);
-  const rows = info && info.sigil ? info.sigil.grid : [];
+  if (!revision.sigil) {
+    grid.hidden = true;
+    return grid;
+  }
+  grid.style.setProperty("--sigil", revision.sigil.colour);
+  const rows = revision.sigil.grid;
   for (const row of rows) {
     for (const cell of row) {
       const node = el("span", "sigil-cell");

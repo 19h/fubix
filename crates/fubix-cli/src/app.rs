@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{fmt, ops};
 
 use fubix_client::shelf::Shelf;
 use fubix_client::transport::{HttpConfig, HttpTransport, Transport};
@@ -10,6 +11,7 @@ use fubix_proto::capability::Capability;
 use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{PersistenceLevel, PersonaKeys, RecoveryKey, RootKeys};
 use fubix_proto::time::Timestamp;
+use zeroize::Zeroizing;
 
 use crate::error::{CliError, Result};
 use crate::keyfile;
@@ -157,6 +159,7 @@ fn load_recovery_key(options: &Options) -> Result<Option<RecoveryKey>> {
             .map_err(CliError::from);
     }
     if let Ok(text) = std::env::var("FUBIX_RECOVERY_KEY") {
+        let text = Zeroizing::new(text);
         return fubix_proto::recovery::decode(&text)
             .map(Some)
             .map_err(CliError::from);
@@ -169,6 +172,33 @@ fn load_recovery_key(options: &Options) -> Result<Option<RecoveryKey>> {
         return keyfile::read(&path, options.passphrase.as_deref()).map(Some);
     }
     Ok(None)
+}
+
+/// In-process command-line secret storage that is redacted in diagnostics and
+/// zeroized on drop. Arguments can still be visible in the OS process table.
+#[derive(Clone)]
+pub(crate) struct SecretText(Zeroizing<String>);
+
+impl core::str::FromStr for SecretText {
+    type Err = core::convert::Infallible;
+
+    fn from_str(value: &str) -> core::result::Result<Self, Self::Err> {
+        Ok(Self(Zeroizing::new(value.to_owned())))
+    }
+}
+
+impl ops::Deref for SecretText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretText(redacted)")
+    }
 }
 
 /// Global options shared by every command.
@@ -194,7 +224,7 @@ pub(crate) struct Options {
     /// Visible in the process table and in shell history. Prefer the key file or
     /// `FUBIX_RECOVERY_KEY`.
     #[arg(long, global = true, value_name = "KEY")]
-    pub recovery_key: Option<String>,
+    pub recovery_key: Option<SecretText>,
 
     /// Path to the key file.
     #[arg(long, global = true, value_name = "PATH")]
@@ -202,7 +232,7 @@ pub(crate) struct Options {
 
     /// Passphrase for a wrapped key file. Prompted for when omitted.
     #[arg(long, global = true, value_name = "PHRASE")]
-    pub passphrase: Option<String>,
+    pub passphrase: Option<SecretText>,
 
     /// Path to encrypted local state.
     #[arg(long, global = true, value_name = "PATH")]
@@ -256,5 +286,18 @@ pub(crate) fn explain(error: &ClientError) -> String {
                 .to_owned()
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_line_secrets_are_redacted_from_debug_output() {
+        let secret: SecretText = "do-not-print-this".parse().unwrap();
+        let rendered = format!("{secret:?}");
+        assert_eq!(rendered, "SecretText(redacted)");
+        assert!(!rendered.contains("do-not-print-this"));
     }
 }

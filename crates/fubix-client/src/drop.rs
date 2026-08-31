@@ -36,18 +36,22 @@
 //! shortened Drop therefore makes all existing children unavailable atomically.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 
 use fubix_proto::capability::{Capability, ContentAccess};
 use fubix_proto::codec::{Decode, Encode};
 use fubix_proto::crypto::{Digest, SymmetricKey};
 use fubix_proto::ids::{EventId, GrantId, Locator, ROOT_GRANT_ID, RevisionId};
 use fubix_proto::keys::{DropSecrets, LocatorKey, PersonaKeys};
+use fubix_proto::objects::head::MAX_WITNESSES;
 use fubix_proto::objects::{
-    AttributionMode, Audience, Checkpoint, ChildContext, Discriminator, Document, DocumentPatch,
-    EpochCutover, GrantAuthorityPolicy, GrantRecord, HeadChange, HeadState, HeadTransition,
-    MAX_HISTORY_OBJECTS, ObjectHeader, ObjectKind, PayloadKind, PriorHistoryPolicy, Revision,
-    RevisionBody, SealedObject, TransitionKind, TransitionRef, VisibilityBody, VisibilityEvent,
-    VisibilityMark, VisibilityTimeSource,
+    AttributionMode, Audience, AuthorizationIntent, AuthorizedOperation, Checkpoint, ChildContext,
+    Discriminator, Document, DocumentPatch, EpochCutover, GrantAuthorityPolicy, GrantRecord,
+    HeadAuthorization, HeadChange, HeadState, HeadTransition, MAX_HISTORY_OBJECTS, ObjectHeader,
+    ObjectKind, PayloadKind, PriorHistoryPolicy, RepairEvidence, Revision, RevisionBody,
+    SealedObject, TransitionKind, TransitionRef, VisibilityBody, VisibilityEvent, VisibilityMark,
+    VisibilityTimeSource, WitnessCheckpoint,
 };
 use fubix_proto::padding::Profile;
 use fubix_proto::rights::Rights;
@@ -110,6 +114,8 @@ pub struct RevisionView {
     pub revision: Revision,
     /// The author's Sigil, derived locally from the Persona in the revision.
     pub sigil: Sigil,
+    /// Content-attribution policy governing whether the Sigil is authorship.
+    pub attribution: AttributionMode,
     /// Whether the attestation verified in the Drop's attribution mode.
     pub attested: bool,
     /// The audience this revision is hidden from, if any.
@@ -125,11 +131,13 @@ struct ChildEvidence {
     ciphertext: Digest,
     parents: Vec<Digest>,
     visibility_parent: Option<Digest>,
+    visibility_target: Option<Digest>,
     parent_manifest: Digest,
     parent_generation: u64,
     grant_id: GrantId,
     grant_commitment: Digest,
     key_epoch: u32,
+    selection_lineage: u64,
 }
 
 impl RevisionView {
@@ -156,7 +164,61 @@ pub struct Drop<'a> {
     visibility: BTreeMap<Digest, Audience>,
     events: Vec<VisibilityEvent>,
     child_evidence: BTreeMap<Digest, ChildEvidence>,
+    transition_locators: BTreeSet<Locator>,
+    authorization_locators: BTreeSet<Locator>,
+    pending_repair_evidence: Option<RepairEvidence>,
     options: DropOptions,
+}
+
+/// A controller-only recovery handle that has authenticated the Head but has
+/// deliberately not trusted or traversed the current history.
+///
+/// Its restricted interface prevents a caller from accidentally treating
+/// unverified history as an ordinary opened Drop. The only state-changing path
+/// is a quarantining repair, which returns a normal fully usable [`Drop`].
+#[derive(Debug)]
+pub struct RepairDrop<'a> {
+    drop: Drop<'a>,
+    anchors: Option<RepairAnchors>,
+}
+
+/// Authenticated inputs required before a repair may claim rollback safety.
+/// `trusted_devices` contains the highest checkpoint obtained from each other
+/// trusted device; the caller is responsible for authenticating that exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairAnchors {
+    /// Highest checkpoint retained locally by the repairing device.
+    pub local: Checkpoint,
+    /// Highest checkpoint from each additional trusted device.
+    pub trusted_devices: Vec<Checkpoint>,
+    /// Highest checkpoint carrying independently signed witness state.
+    pub witnessed: Checkpoint,
+}
+
+impl<'a> RepairDrop<'a> {
+    /// The authenticated Head whose selected history will be quarantined.
+    pub const fn head(&self) -> &HeadState {
+        &self.drop.head
+    }
+
+    /// Writes a controller-authorized snapshot without following the damaged
+    /// history, then returns a normal Drop rooted at the new verification floor.
+    pub async fn repair(mut self, document: &Document) -> Result<Drop<'a>> {
+        let anchors = self.anchors.as_ref().ok_or_else(|| {
+            ClientError::Verification(
+                "unanchored recovery requires repair_unanchored_destructive".into(),
+            )
+        })?;
+        self.drop.repair_anchored(document, anchors).await?;
+        Ok(self.drop)
+    }
+
+    /// Performs explicitly labelled destructive recovery when no independent
+    /// checkpoint exists. This makes no cryptographic rollback-safety claim.
+    pub async fn repair_unanchored_destructive(mut self, document: &Document) -> Result<Drop<'a>> {
+        self.drop.repair_unanchored_destructive(document).await?;
+        Ok(self.drop)
+    }
 }
 
 impl<'a> Drop<'a> {
@@ -189,10 +251,11 @@ impl<'a> Drop<'a> {
         );
         let locator_key = secrets.root.locator_key();
 
-        let root_grant = GrantRecord::root(
+        let root_grant = GrantRecord::root_for_attribution(
             secrets.authority.public(),
             persona.public(),
             lifetime.absolute_max_expiry(),
+            options.attribution,
         );
         let authorities = vec![authority_from(&root_grant)];
 
@@ -242,6 +305,9 @@ impl<'a> Drop<'a> {
             visibility: BTreeMap::new(),
             events: Vec::new(),
             child_evidence: BTreeMap::new(),
+            transition_locators: BTreeSet::new(),
+            authorization_locators: BTreeSet::new(),
+            pending_repair_evidence: None,
             options,
         };
         let revision_hash = drop
@@ -259,6 +325,87 @@ impl<'a> Drop<'a> {
         persona: PersonaKeys,
     ) -> Result<Self> {
         Self::open_checked(session, capability, persona, None).await
+    }
+
+    /// Authenticates the current Head and authority set without traversing
+    /// history, yielding a restricted controller-only repair handle.
+    ///
+    /// Use this when ordinary [`Drop::open`] fails because a selected revision,
+    /// visibility event, or transition chain is missing or malformed. The
+    /// damaged graph is never decrypted or accepted by this path.
+    pub async fn open_for_repair(
+        session: &'a Session,
+        capability: Capability,
+        persona: PersonaKeys,
+        anchors: RepairAnchors,
+    ) -> Result<RepairDrop<'a>> {
+        let mut handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
+        handle.drop.repair_evidence(&anchors)?;
+        handle.anchors = Some(anchors);
+        Ok(handle)
+    }
+
+    async fn open_for_repair_unchecked(
+        session: &'a Session,
+        capability: Capability,
+        persona: PersonaKeys,
+    ) -> Result<RepairDrop<'a>> {
+        capability.require(Rights::CONTROLLER)?;
+        let (head, head_sealed) = fetch_head(session, &capability).await?;
+        let authority = capability
+            .authority
+            .as_ref()
+            .ok_or(ClientError::Unauthorized)?;
+        if capability.version != head.version
+            || capability.content.epoch_key(head.key_epoch).is_err()
+            || head.grant(authority.grant).is_none_or(|record| {
+                record.api_public_key != authority.seed.public()
+                    || !record.authorises(Rights::CONTROLLER, session.now())
+                    || (head.attribution == AttributionMode::Audit
+                        && record.delegate_persona != Some(persona.public()))
+            })
+        {
+            return Err(ClientError::Unauthorized);
+        }
+        let options = DropOptions {
+            version: head.version,
+            attribution: head.attribution,
+            padding: head.padding,
+            lifetime: head.expiry.saturating_since(session.now()),
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+        };
+        let mut drop = Self {
+            session,
+            capability,
+            persona,
+            head,
+            head_sealed,
+            revisions: BTreeMap::new(),
+            visibility: BTreeMap::new(),
+            events: Vec::new(),
+            child_evidence: BTreeMap::new(),
+            transition_locators: BTreeSet::new(),
+            authorization_locators: BTreeSet::new(),
+            pending_repair_evidence: None,
+            options,
+        };
+        drop.verify_authorization_chain().await?;
+        Ok(RepairDrop {
+            drop,
+            anchors: None,
+        })
+    }
+
+    /// Opens damaged history for an explicitly unanchored destructive recovery.
+    /// The returned handle cannot call the rollback-safe `repair` method.
+    pub async fn open_for_unanchored_destructive_recovery(
+        session: &'a Session,
+        capability: Capability,
+        persona: PersonaKeys,
+    ) -> Result<RepairDrop<'a>> {
+        let mut handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
+        handle.anchors = None;
+        Ok(handle)
     }
 
     /// Opens a Drop only after comparing its Head with a locally pinned
@@ -295,6 +442,9 @@ impl<'a> Drop<'a> {
             visibility: BTreeMap::new(),
             events: Vec::new(),
             child_evidence: BTreeMap::new(),
+            transition_locators: BTreeSet::new(),
+            authorization_locators: BTreeSet::new(),
+            pending_repair_evidence: None,
             options,
         };
         drop.load_history().await?;
@@ -325,6 +475,8 @@ impl<'a> Drop<'a> {
         self.visibility.clear();
         self.events.clear();
         self.child_evidence.clear();
+        self.transition_locators.clear();
+        self.authorization_locators.clear();
         self.load_history().await
     }
 
@@ -417,6 +569,7 @@ impl<'a> Drop<'a> {
             .map(|(hash, revision)| RevisionView {
                 hash: *hash,
                 sigil: Sigil::from_persona(revision.body.persona),
+                attribution: self.head.attribution,
                 attested: revision
                     .verify(
                         self.head.attribution,
@@ -601,6 +754,7 @@ impl<'a> Drop<'a> {
                     kind,
                     payload.clone(),
                     self.head.key_epoch,
+                    self.head.selection_lineage,
                 )
                 .await
             {
@@ -626,14 +780,16 @@ impl<'a> Drop<'a> {
         kind: PayloadKind,
         payload: Vec<u8>,
         key_epoch: u32,
+        selection_lineage: u64,
     ) -> Result<Digest> {
         let epoch_key = self.epoch_key(key_epoch)?;
         let grant = self
             .head
             .grant(self.grant_id())
             .ok_or(ClientError::Unauthorized)?;
-        if grant.delegate_persona != Some(self.persona.public())
-            || !grant.rights.contains(Rights::APPEND)
+        if !grant.rights.contains(Rights::APPEND)
+            || (self.head.attribution == AttributionMode::Audit
+                && grant.delegate_persona != Some(self.persona.public()))
         {
             return Err(ClientError::Unauthorized);
         }
@@ -642,6 +798,7 @@ impl<'a> Drop<'a> {
             self.head.version,
             parents,
             key_epoch,
+            selection_lineage,
             self.grant_id(),
             self.capability.scope,
             grant.attribution_commitment(),
@@ -703,19 +860,185 @@ impl<'a> Drop<'a> {
         Ok(hash)
     }
 
+    /// Replaces the selected revision history with a controller-authorized
+    /// snapshot and quarantines the exact prior transition chain.
+    ///
+    /// Repair is deliberately explicit and does not claim that the prior
+    /// ciphertext was valid. Readers stop semantic-chain verification at the
+    /// repair certificate, while the certificate retains the quarantined tip
+    /// for audit and purge accounting.
+    pub async fn repair_anchored(
+        &mut self,
+        document: &Document,
+        anchors: &RepairAnchors,
+    ) -> Result<Digest> {
+        let evidence = self.repair_evidence(anchors)?;
+        self.repair_with_evidence(document, evidence).await
+    }
+
+    /// Performs a controller repair without an independent checkpoint. The
+    /// method name is intentionally explicit: this is destructive recovery and
+    /// does not establish cryptographic rollback safety.
+    pub async fn repair_unanchored_destructive(&mut self, document: &Document) -> Result<Digest> {
+        let predecessor = self.head_manifest()?;
+        let evidence = RepairEvidence {
+            local_checkpoint: None,
+            trusted_device_checkpoints: Vec::new(),
+            witnessed_checkpoint: None,
+            served_predecessor: predecessor,
+            served_generation: self.head.generation,
+            quarantine_start: self
+                .head
+                .cutover
+                .as_ref()
+                .map_or(1, |cutover| cutover.parent_generation.saturating_add(1)),
+            quarantine_end: self.head.generation,
+            quarantined_transition: self.head.transition.ok_or(ClientError::IncompleteHistory)?,
+        };
+        self.repair_with_evidence(document, evidence).await
+    }
+
+    fn repair_evidence(&self, anchors: &RepairAnchors) -> Result<RepairEvidence> {
+        if anchors.witnessed.witness_tree_heads.is_empty() {
+            return Err(ClientError::Verification(
+                "rollback-safe repair requires an independently witnessed checkpoint".into(),
+            ));
+        }
+        let predecessor = self.head_manifest()?;
+        let mut trusted_devices = anchors.trusted_devices.clone();
+        trusted_devices
+            .sort_by_key(|checkpoint| (checkpoint.generation, checkpoint.manifest_digest));
+        if trusted_devices.windows(2).any(|pair| {
+            (pair[0].generation, pair[0].manifest_digest)
+                == (pair[1].generation, pair[1].manifest_digest)
+        }) {
+            return Err(ClientError::Verification(
+                "repair checkpoints contain duplicates".into(),
+            ));
+        }
+        for checkpoint in core::iter::once(&anchors.local)
+            .chain(trusted_devices.iter())
+            .chain(core::iter::once(&anchors.witnessed))
+        {
+            crate::shelf::Shelf::verify_checkpoint(&self.head, predecessor, checkpoint)?;
+        }
+        let evidence = RepairEvidence {
+            local_checkpoint: Some(anchors.local.clone()),
+            trusted_device_checkpoints: trusted_devices,
+            witnessed_checkpoint: Some(anchors.witnessed.clone()),
+            served_predecessor: predecessor,
+            served_generation: self.head.generation,
+            quarantine_start: self
+                .head
+                .cutover
+                .as_ref()
+                .map_or(1, |cutover| cutover.parent_generation.saturating_add(1)),
+            quarantine_end: self.head.generation,
+            quarantined_transition: self.head.transition.ok_or(ClientError::IncompleteHistory)?,
+        };
+        if !evidence.validate(predecessor, self.head.generation) {
+            return Err(ClientError::Verification(
+                "repair checkpoint evidence is not canonical".into(),
+            ));
+        }
+        Ok(evidence)
+    }
+
+    async fn repair_with_evidence(
+        &mut self,
+        document: &Document,
+        evidence: RepairEvidence,
+    ) -> Result<Digest> {
+        self.capability.require(Rights::CONTROLLER)?;
+        if self.head.heads.is_empty() || self.head.transition.is_none() {
+            return Err(ClientError::IncompleteHistory);
+        }
+        let snapshot = self
+            .write_new_revision_once(
+                Vec::new(),
+                PayloadKind::Snapshot,
+                document.to_canonical(),
+                self.head.key_epoch,
+                self.head.selection_lineage.saturating_add(1),
+            )
+            .await?;
+        let cutover = EpochCutover {
+            snapshot,
+            history_floor: snapshot,
+            previous_heads: self.head.heads.clone(),
+            visibility_floor: None,
+            visibility_snapshot: Vec::new(),
+            parent_manifest: self.head_manifest()?,
+            parent_generation: self.head.generation,
+            new_epoch: self.head.key_epoch,
+            prior_history: PriorHistoryPolicy::Quarantined,
+        };
+        let next = self.head.advance(|state| {
+            state.heads = vec![snapshot];
+            state.visibility_tip = None;
+            state.cutover = Some(cutover);
+            state.selection_lineage = state.selection_lineage.saturating_add(1);
+        });
+        self.pending_repair_evidence = Some(evidence);
+        let committed = self.commit(Operation::HeadRepair, next).await;
+        self.pending_repair_evidence = None;
+        committed?;
+        self.revisions.retain(|digest, _| *digest == snapshot);
+        self.child_evidence.retain(|digest, _| *digest == snapshot);
+        self.events.clear();
+        self.visibility.clear();
+        Ok(snapshot)
+    }
+
+    /// Explicitly imports historical plaintext by re-encrypting it as a fresh
+    /// parentless snapshot in the current epoch and selection lineage. This is
+    /// the only supported way to carry quarantined material forward; an old
+    /// ciphertext or permit is never revived.
+    pub async fn historical_import(&mut self, document: &Document) -> Result<Digest> {
+        self.capability.require(Rights::CONTROLLER)?;
+        let snapshot = self
+            .write_new_revision_once(
+                Vec::new(),
+                PayloadKind::Snapshot,
+                document.to_canonical(),
+                self.head.key_epoch,
+                self.head.selection_lineage,
+            )
+            .await?;
+        let cutover = EpochCutover {
+            snapshot,
+            history_floor: snapshot,
+            previous_heads: self.head.heads.clone(),
+            visibility_floor: None,
+            visibility_snapshot: Vec::new(),
+            parent_manifest: self.head_manifest()?,
+            parent_generation: self.head.generation,
+            new_epoch: self.head.key_epoch,
+            prior_history: PriorHistoryPolicy::Quarantined,
+        };
+        let next = self.head.advance(|state| {
+            state.heads = vec![snapshot];
+            state.visibility_tip = None;
+            state.cutover = Some(cutover);
+        });
+        self.commit(Operation::HeadHistoricalImport, next).await?;
+        self.revisions.retain(|digest, _| *digest == snapshot);
+        self.child_evidence.retain(|digest, _| *digest == snapshot);
+        Ok(snapshot)
+    }
+
     /// Hides a revision from ordinary interfaces.
     ///
     /// Cosmetic, and the interface must say so: the ciphertext remains, and
     /// anyone holding the key and a client that ignores the flag still reads it.
     /// [`Drop::purge`] is the operation that removes ciphertext.
     pub async fn hide(&mut self, target: Digest, audience: Audience) -> Result<Digest> {
-        self.append_visibility(target, true, audience).await
+        Box::pin(self.append_visibility(target, true, audience)).await
     }
 
     /// Restores a previously hidden revision.
     pub async fn restore(&mut self, target: Digest) -> Result<Digest> {
-        self.append_visibility(target, false, Audience::Everyone)
-            .await
+        Box::pin(self.append_visibility(target, false, Audience::Everyone)).await
     }
 
     #[expect(
@@ -745,6 +1068,7 @@ impl<'a> Drop<'a> {
             grant_id: self.grant_id(),
             scope: self.capability.scope,
             key_epoch: self.head.key_epoch,
+            selection_lineage: self.head.selection_lineage,
             grant_commitment: self
                 .head
                 .grant(self.grant_id())
@@ -770,7 +1094,7 @@ impl<'a> Drop<'a> {
 
         let locator_key = self.locator_key()?;
         let locator = locator_key.visibility(hash);
-        let sealed = fubix_proto::objects::seal(
+        let sealed = fubix_proto::objects::seal_visibility(
             ObjectHeader::new(
                 self.head.version,
                 ObjectKind::Visibility,
@@ -793,6 +1117,13 @@ impl<'a> Drop<'a> {
                     .grant(self.grant_id())
                     .ok_or(ClientError::Unauthorized)?
                     .attribution_commitment(),
+                semantic: Some(fubix_proto::objects::ChildSemantic::visibility(
+                    event.body.event_id,
+                    event.body.target,
+                    event.body.parent,
+                    event.body.key_epoch,
+                    event.body.selection_lineage,
+                )),
             }),
             locator,
             &epoch_key,
@@ -829,11 +1160,13 @@ impl<'a> Drop<'a> {
                 ciphertext,
                 parents: Vec::new(),
                 visibility_parent: event.body.parent,
+                visibility_target: Some(event.body.target),
                 parent_manifest: event.body.parent_manifest,
                 parent_generation: event.body.parent_generation,
                 grant_id: event.body.grant_id,
                 grant_commitment: event.body.grant_commitment,
                 key_epoch: event.body.key_epoch,
+                selection_lineage: event.body.selection_lineage,
             },
         );
 
@@ -886,6 +1219,7 @@ impl<'a> Drop<'a> {
                     PayloadKind::Snapshot,
                     document.to_canonical(),
                     epoch,
+                    self.head.selection_lineage.saturating_add(1),
                 )
                 .await?;
             let visibility_snapshot = self
@@ -910,6 +1244,7 @@ impl<'a> Drop<'a> {
             let next = self.head.advance(|state| {
                 state.heads = vec![snapshot];
                 state.key_epoch = epoch;
+                state.selection_lineage = state.selection_lineage.saturating_add(1);
                 state.cutover = Some(cutover);
             });
             match self.commit(Operation::HeadRotate, next).await {
@@ -928,6 +1263,59 @@ impl<'a> Drop<'a> {
         let next = self.head.advance(|state| state.expiry = clamped);
         let accepted = self.commit(Operation::HeadExpiry, next).await?;
         Ok(accepted)
+    }
+
+    /// Installs independently signed witness receipts for the exact current
+    /// manifest, verifying inclusion and append-only consistency before the
+    /// receipts become part of the next signed Head.
+    pub async fn record_witnesses(&mut self, mut receipts: Vec<WitnessCheckpoint>) -> Result<()> {
+        self.capability.require(Rights::CONTROLLER)?;
+        if receipts.is_empty() || receipts.len() > MAX_WITNESSES {
+            return Err(ClientError::Verification(
+                "at least one bounded witness receipt is required".into(),
+            ));
+        }
+        receipts.sort_unstable_by_key(|receipt| receipt.tree_head.witness.to_bytes());
+        if receipts.windows(2).any(|pair| {
+            pair[0].tree_head.witness.to_bytes() == pair[1].tree_head.witness.to_bytes()
+        }) {
+            return Err(ClientError::Verification(
+                "duplicate witness operator receipt".into(),
+            ));
+        }
+        if self.head.witnesses.iter().any(|prior| {
+            !receipts
+                .iter()
+                .any(|receipt| receipt.tree_head.witness == prior.tree_head.witness)
+        }) {
+            return Err(ClientError::Verification(
+                "a witness transition may not remove a pinned operator".into(),
+            ));
+        }
+        let manifest = self.head_manifest()?;
+        for receipt in &receipts {
+            let prior = self
+                .head
+                .witnesses
+                .iter()
+                .find(|candidate| candidate.tree_head.witness == receipt.tree_head.witness)
+                .map(|candidate| &candidate.tree_head);
+            if !receipt.verify_for(
+                self.head.generation,
+                manifest,
+                receipt.tree_head.witness,
+                prior,
+            ) {
+                return Err(ClientError::Verification(
+                    "witness receipt does not prove the current manifest consistently".into(),
+                ));
+            }
+        }
+        let next = self.head.advance(|state| {
+            state.witnesses = receipts;
+            state.witness_anchor = Some(manifest);
+        });
+        self.commit(Operation::HeadWitness, next).await.map(|_| ())
     }
 
     /// Builds and signs a Grant offer against this Drop.
@@ -959,6 +1347,7 @@ impl<'a> Drop<'a> {
             self.head.version,
             grant_id,
             self.capability.scope,
+            self.capability.genesis_authority,
             &self.locator_key()?,
             &epoch_keys,
             self.head.attribution,
@@ -966,7 +1355,7 @@ impl<'a> Drop<'a> {
             &terms,
             self.capability.rights,
             self.head.key_epoch,
-            &self.persona,
+            self.authority_seed()?,
             self.session.now(),
         )
     }
@@ -1010,6 +1399,7 @@ impl<'a> Drop<'a> {
             self.head.version,
             grant_id,
             self.capability.scope,
+            self.capability.genesis_authority,
             &self.locator_key()?,
             &epoch_keys,
             self.head.attribution,
@@ -1017,7 +1407,7 @@ impl<'a> Drop<'a> {
             &terms,
             self.capability.rights,
             self.head.key_epoch,
-            &self.persona,
+            self.authority_seed()?,
             self.session.now(),
             parent,
         )
@@ -1037,6 +1427,7 @@ impl<'a> Drop<'a> {
                 "Grant policy does not match the current Drop".into(),
             ));
         }
+        grant.offer.invitation.verify(self.session.now())?;
         grant.verify(None, self.capability.rights, self.session.now())?;
         self.install_verified_grant(grant).await
     }
@@ -1058,6 +1449,7 @@ impl<'a> Drop<'a> {
                 "Grant policy does not match the current Drop".into(),
             ));
         }
+        grant.offer.invitation.verify(self.session.now())?;
         self.head
             .grant(parent.record().grant_id)
             .filter(|record| !record.revoked && record.grant_hash == parent.hash())
@@ -1093,6 +1485,7 @@ impl<'a> Drop<'a> {
                 head_generation: self.head.generation,
                 grant_id: self.grant_id(),
                 grant_commitment: authorizer.attribution_commitment(),
+                semantic: None,
             }),
             locator,
             &locator_key,
@@ -1111,7 +1504,10 @@ impl<'a> Drop<'a> {
             )
             .await?;
         let record = grant.record().with_envelope(locator);
-        let next = self.head.advance(|state| state.grants.push(record));
+        let next = self.head.advance(|state| {
+            state.grants.push(record);
+            state.policy_epoch = state.policy_epoch.saturating_add(1);
+        });
         self.commit(Operation::HeadDelegate, next).await.map(|_| ())
     }
 
@@ -1141,12 +1537,22 @@ impl<'a> Drop<'a> {
             {
                 record.revoked = true;
             }
+            state.policy_epoch = state.policy_epoch.saturating_add(1);
+            state.revocation_epoch = state.revocation_epoch.saturating_add(1);
         });
         self.commit(Operation::HeadRevoke, next).await.map(|_| ())
     }
 
-    /// Every object address this Drop is known to occupy.
+    /// Every immutable child address this client observed for the Drop.
     pub fn reachable_locators(&self) -> Result<Vec<Locator>> {
+        let mut locators = self.history_locators()?;
+        locators.extend(self.head.grants.iter().filter_map(|grant| grant.envelope));
+        locators.sort_unstable();
+        locators.dedup();
+        Ok(locators)
+    }
+
+    fn history_locators(&self) -> Result<Vec<Locator>> {
         let locator_key = self.locator_key()?;
         let mut locators: Vec<Locator> = self
             .revisions
@@ -1158,6 +1564,17 @@ impl<'a> Drop<'a> {
                 .iter()
                 .map(|event| locator_key.visibility(event.hash())),
         );
+        locators.extend(self.transition_locators.iter().copied());
+        locators.extend(self.authorization_locators.iter().copied());
+        locators.extend(self.revisions.values().flat_map(|revision| {
+            revision
+                .body
+                .attachments
+                .iter()
+                .map(|attachment| locator_key.attachment(attachment.digest))
+        }));
+        locators.sort_unstable();
+        locators.dedup();
         Ok(locators)
     }
 
@@ -1198,7 +1615,7 @@ impl<'a> Drop<'a> {
     /// Removes the ciphertext of every revision and event, leaving the Drop.
     pub async fn purge_history(&mut self) -> Result<()> {
         self.capability.require(Rights::PURGE)?;
-        let targets = self.reachable_locators()?;
+        let targets = self.history_locators()?;
         if targets.is_empty() {
             return Ok(());
         }
@@ -1220,19 +1637,18 @@ impl<'a> Drop<'a> {
             .map(|_| ())
     }
 
-    /// Deletes the Drop and every reachable object from active service.
+    /// Deletes the Drop and every server-inventoried child from active service.
     ///
     /// A tombstone keeps the locator unusable until the original 180-day boundary
     /// (§17), so an old capability cannot recreate the Drop under a fresh
     /// lifetime. Nothing here reaches copies a reader already holds.
     pub async fn delete(&mut self) -> Result<()> {
         self.capability.require(Rights::DELETE)?;
-        let targets = self.reachable_locators()?;
         self.session
             .purge(
                 Operation::Delete,
                 self.locator()?,
-                targets,
+                Vec::new(),
                 self.head.generation,
                 self.head_sealed
                     .header
@@ -1247,76 +1663,205 @@ impl<'a> Drop<'a> {
     }
 
     /// Writes a new Head, refreshing on conflict so the caller sees a live error.
-    async fn commit(&mut self, operation: Operation, mut next: HeadState) -> Result<Timestamp> {
-        if matches!(
-            operation,
-            Operation::HeadEdit
-                | Operation::HeadMerge
-                | Operation::HeadVisibility
-                | Operation::HeadRotate
-        ) {
-            next.transition = Some(self.write_transition(operation, &next).await?);
-        }
-        next.validate()
-            .map_err(|error| ClientError::Verification(error.to_string()))?;
-        let locator = self.locator()?;
-        let change = match operation {
-            Operation::HeadEdit | Operation::HeadMerge => HeadChange::Selection,
-            Operation::HeadVisibility => HeadChange::Visibility,
-            Operation::HeadExpiry => HeadChange::Expiry,
-            Operation::HeadRotate => HeadChange::EpochCutover,
-            Operation::HeadDelegate | Operation::HeadRevoke => HeadChange::Grants,
-            Operation::HeadWitness => HeadChange::Witness,
-            _ => {
-                return Err(ClientError::Verification(
-                    "operation is not a Head transition".into(),
-                ));
-            }
-        };
-        let sealed = fubix_proto::objects::reseal_head(
-            locator,
-            &self.locator_key()?,
-            &self.head_sealed,
-            &self.head,
-            &next,
-            change,
-            &self.authority_seed()?.signing_key(),
-            self.grant_id(),
-        )?;
-        let accepted_sealed = sealed.clone();
-
-        // The authority set is sent only when it actually changed. Sending it on
-        // every write would make every ordinary edit require management
-        // authority, since replacing the set is what `DELEGATE` gates — an
-        // editor would be unable to edit.
-        let authorities: Option<Vec<ServerAuthority>> = (next.grant_state_hash()
-            != self.head.grant_state_hash())
-        .then(|| next.grants.iter().map(authority_from).collect());
-        let accepted = self
-            .session
-            .compare_and_swap(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one commit pipeline binds the semantic transition, authorization proof, and Head CAS"
+    )]
+    fn commit(
+        &mut self,
+        operation: Operation,
+        mut next: HeadState,
+    ) -> Pin<Box<dyn Future<Output = Result<Timestamp>> + '_>> {
+        Box::pin(async move {
+            let mut written_transition = None;
+            if matches!(
                 operation,
+                Operation::HeadEdit
+                    | Operation::HeadMerge
+                    | Operation::HeadVisibility
+                    | Operation::HeadRotate
+                    | Operation::HeadRepair
+                    | Operation::HeadHistoricalImport
+            ) {
+                let reference = self.write_transition(operation, &next).await?;
+                next.transition = Some(reference);
+                written_transition = Some(reference.locator);
+            }
+            let locator = self.locator()?;
+            let change = match operation {
+                Operation::HeadEdit | Operation::HeadMerge => HeadChange::Selection,
+                Operation::HeadVisibility => HeadChange::Visibility,
+                Operation::HeadExpiry => HeadChange::Expiry,
+                Operation::HeadRotate => HeadChange::EpochCutover,
+                Operation::HeadDelegate | Operation::HeadRevoke => HeadChange::Grants,
+                Operation::HeadWitness => HeadChange::Witness,
+                Operation::HeadRepair => HeadChange::Repair,
+                Operation::HeadHistoricalImport => HeadChange::HistoricalImport,
+                _ => {
+                    return Err(ClientError::Verification(
+                        "operation is not a Head transition".into(),
+                    ));
+                }
+            };
+            let authorized_operation = match operation {
+                Operation::HeadEdit => AuthorizedOperation::Edit,
+                Operation::HeadMerge => AuthorizedOperation::Merge,
+                Operation::HeadVisibility => AuthorizedOperation::Visibility,
+                Operation::HeadExpiry => AuthorizedOperation::Expiry,
+                Operation::HeadRotate => AuthorizedOperation::Rotate,
+                Operation::HeadDelegate => AuthorizedOperation::Delegate,
+                Operation::HeadRevoke => AuthorizedOperation::Revoke,
+                Operation::HeadWitness => AuthorizedOperation::Witness,
+                Operation::HeadRepair => AuthorizedOperation::Repair,
+                Operation::HeadHistoricalImport => AuthorizedOperation::HistoricalImport,
+                _ => {
+                    return Err(ClientError::Verification(
+                        "operation has no Head authorization proof".into(),
+                    ));
+                }
+            };
+            let predecessor = self
+                .head_sealed
+                .header
+                .head_manifest
+                .ok_or(ClientError::Tampered)?;
+            let signer = self.authority_seed()?.signing_key();
+            let intent = AuthorizationIntent {
+                version: self.head.version,
+                scope: self.capability.scope,
+                operation: authorized_operation,
+                predecessor_manifest: predecessor.commitment(),
+                predecessor_generation: self.head.generation,
+                successor_generation: next.generation,
+                predecessor_policy: self.head.authority_commitment(),
+                successor_policy: next.authority_commitment(),
+                required_right: authorized_operation.required_right().normalize(),
+                authorizer: self.grant_id(),
+                authorizer_key: signer.verifying_key(),
+                authorized_at: self.session.now(),
+                previous: self.head.authorization,
+                semantic_transition: if authorized_operation.is_semantic() {
+                    next.transition
+                } else {
+                    None
+                },
+                predecessor_key_epoch: self.head.key_epoch,
+                successor_key_epoch: next.key_epoch,
+                predecessor_lineage: self.head.selection_lineage,
+                successor_lineage: next.selection_lineage,
+                predecessor_policy_epoch: self.head.policy_epoch,
+                successor_policy_epoch: next.policy_epoch,
+                predecessor_revocation_epoch: self.head.revocation_epoch,
+                successor_revocation_epoch: next.revocation_epoch,
+                nonce: fubix_proto::ids::RequestNonce::random()?,
+            };
+            let locator_key = self.locator_key()?;
+            let authorization_ref =
+                intent.reference(locator_key.authorization(intent.commitment()));
+            next.authorization = Some(authorization_ref);
+            next.validate()
+                .map_err(|error| ClientError::Verification(error.to_string()))?;
+            let sealed = fubix_proto::objects::reseal_head(
                 locator,
-                self.head.generation,
-                self.head_sealed
-                    .header
-                    .head_manifest
-                    .map(|manifest| manifest.commitment()),
-                sealed,
-                authorities,
-                &self.authority_seed()?.signing_key(),
+                &locator_key,
+                &self.head_sealed,
+                &self.head,
+                &next,
+                change,
+                &signer,
                 self.grant_id(),
-                next.expiry,
-            )
-            .await?;
+            )?;
+            let accepted_sealed = sealed.clone();
+            let successor = sealed.header.head_manifest.ok_or(ClientError::Tampered)?;
+            let predecessor_authorities: Vec<_> =
+                self.head.grants.iter().map(authority_from).collect();
+            let authorization = HeadAuthorization::sign(
+                intent,
+                predecessor,
+                successor,
+                predecessor_authorities,
+                &signer,
+            );
+            let grant_commitment = self
+                .head
+                .grant(self.grant_id())
+                .ok_or(ClientError::Unauthorized)?
+                .attribution_commitment();
+            let authorization_sealed = fubix_proto::objects::seal_authorization(
+                ObjectHeader::new(
+                    self.head.version,
+                    ObjectKind::HeadAuthorization,
+                    next.key_epoch,
+                    Discriminator::from_id(intent.nonce.to_bytes()),
+                )
+                .with_child_context(ChildContext {
+                    anchor: locator,
+                    scope: self.capability.scope,
+                    head_manifest: predecessor.commitment(),
+                    head_generation: self.head.generation,
+                    grant_id: self.grant_id(),
+                    grant_commitment,
+                    semantic: None,
+                }),
+                authorization_ref.locator,
+                &locator_key,
+                &authorization,
+            )?;
+            self.session
+                .create(
+                    ObjectKind::HeadAuthorization,
+                    authorization_ref.locator,
+                    authorization_sealed,
+                    Vec::new(),
+                    Some((locator, self.head.generation, predecessor.commitment())),
+                    &signer,
+                    self.grant_id(),
+                    self.head.expiry,
+                )
+                .await?;
 
-        self.head = next;
-        self.head.generation = accepted.generation;
-        self.head.expiry = accepted.expiry;
-        self.head_sealed = accepted_sealed;
-        Ok(accepted.expiry)
+            // The authority set is sent only when it actually changed. Sending it on
+            // every write would make every ordinary edit require management
+            // authority, since replacing the set is what `DELEGATE` gates — an
+            // editor would be unable to edit.
+            let authorities: Option<Vec<ServerAuthority>> = (next.grant_state_hash()
+                != self.head.grant_state_hash())
+            .then(|| next.grants.iter().map(authority_from).collect());
+            let accepted = self
+                .session
+                .compare_and_swap(
+                    operation,
+                    locator,
+                    self.head.generation,
+                    self.head_sealed
+                        .header
+                        .head_manifest
+                        .map(|manifest| manifest.commitment()),
+                    sealed,
+                    authorities,
+                    &signer,
+                    self.grant_id(),
+                    next.expiry,
+                )
+                .await?;
+
+            self.head = next;
+            self.head.generation = accepted.generation;
+            self.head.expiry = accepted.expiry;
+            self.head_sealed = accepted_sealed;
+            if let Some(locator) = written_transition {
+                self.transition_locators.insert(locator);
+            }
+            self.authorization_locators
+                .insert(authorization_ref.locator);
+            Ok(accepted.expiry)
+        })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "transition construction binds the complete public child and Head relation"
+    )]
     async fn write_transition(
         &self,
         operation: Operation,
@@ -1331,7 +1876,10 @@ impl<'a> Drop<'a> {
                 .iter()
                 .find(|digest| self.head.heads.binary_search(digest).is_err())
                 .copied(),
-            Operation::HeadMerge | Operation::HeadRotate => next.heads.first().copied(),
+            Operation::HeadMerge
+            | Operation::HeadRotate
+            | Operation::HeadRepair
+            | Operation::HeadHistoricalImport => next.heads.first().copied(),
             _ => None,
         }
         .ok_or_else(|| ClientError::Verification("Head transition has no exact child".into()))?;
@@ -1349,6 +1897,8 @@ impl<'a> Drop<'a> {
             Operation::HeadMerge => TransitionKind::Merge,
             Operation::HeadRotate => TransitionKind::Rotate,
             Operation::HeadVisibility => TransitionKind::Visibility,
+            Operation::HeadRepair => TransitionKind::Repair,
+            Operation::HeadHistoricalImport => TransitionKind::HistoricalImport,
             _ => {
                 return Err(ClientError::Verification(
                     "operation has no semantic transition certificate".into(),
@@ -1372,13 +1922,19 @@ impl<'a> Drop<'a> {
             child_ciphertext: evidence.ciphertext,
             child_parents: evidence.parents.clone(),
             visibility_parent: evidence.visibility_parent,
+            visibility_target: evidence.visibility_target,
             child_parent_manifest: evidence.parent_manifest,
             child_parent_generation: evidence.parent_generation,
             previous: self.head.transition,
             grant_id: evidence.grant_id,
             grant_commitment: evidence.grant_commitment,
-            key_epoch: evidence.key_epoch,
             nonce: fubix_proto::ids::RequestNonce::random()?,
+            selection_lineage: evidence.selection_lineage,
+            repair_evidence: if kind == TransitionKind::Repair {
+                self.pending_repair_evidence.clone()
+            } else {
+                None
+            },
         };
         transition
             .validate()
@@ -1389,7 +1945,7 @@ impl<'a> Drop<'a> {
             ObjectHeader::new(
                 self.head.version,
                 ObjectKind::HeadTransition,
-                transition.key_epoch,
+                evidence.key_epoch,
                 Discriminator::from_id(transition.nonce.to_bytes()),
             )
             .with_child_context(ChildContext {
@@ -1399,6 +1955,7 @@ impl<'a> Drop<'a> {
                 head_generation: self.head.generation,
                 grant_id: transition.grant_id,
                 grant_commitment: transition.grant_commitment,
+                semantic: None,
             }),
             reference.locator,
             &locator_key,
@@ -1424,6 +1981,7 @@ impl<'a> Drop<'a> {
         reason = "history loading validates coupled revision and visibility cutover invariants"
     )]
     async fn load_history(&mut self) -> Result<()> {
+        self.verify_authorization_chain().await?;
         let locator_key = self.locator_key()?;
         let head_locator = self.locator()?;
         let full_history = matches!(self.capability.content, ContentAccess::Root(_));
@@ -1447,12 +2005,8 @@ impl<'a> Drop<'a> {
                 return Err(ClientError::IncompleteHistory);
             };
             let epoch_key = self.epoch_key(stored.payload.header.key_epoch)?;
-            let revision: Revision = fubix_proto::objects::open(
-                &stored.payload,
-                ObjectKind::Revision,
-                locator,
-                &epoch_key,
-            )?;
+            let revision =
+                fubix_proto::objects::open_revision(&stored.payload, locator, &epoch_key)?;
             // The address was derived from the hash, so a mismatch means the
             // service served something other than what was asked for.
             if revision.hash() != hash {
@@ -1460,14 +2014,19 @@ impl<'a> Drop<'a> {
             }
             if revision.body.version != self.head.version
                 || revision.body.key_epoch != stored.payload.header.key_epoch
-                || stored.payload.header.child_context.is_none_or(|context| {
-                    context.anchor != head_locator
-                        || context.scope != revision.body.scope
-                        || context.head_manifest != revision.body.parent_manifest
-                        || context.head_generation != revision.body.parent_generation
-                        || context.grant_id != revision.body.grant_id
-                        || context.grant_commitment != revision.body.grant_commitment
-                })
+                || stored
+                    .payload
+                    .header
+                    .child_context
+                    .as_ref()
+                    .is_none_or(|context| {
+                        context.anchor != head_locator
+                            || context.scope != revision.body.scope
+                            || context.head_manifest != revision.body.parent_manifest
+                            || context.head_generation != revision.body.parent_generation
+                            || context.grant_id != revision.body.grant_id
+                            || context.grant_commitment != revision.body.grant_commitment
+                    })
             {
                 return Err(ClientError::Tampered);
             }
@@ -1479,15 +2038,23 @@ impl<'a> Drop<'a> {
                     &self.head.grants,
                 )
                 .map_err(|error| ClientError::Verification(error.to_string()))?;
-            if !full_history && revision.body.key_epoch != self.head.key_epoch {
+            if !full_history
+                && (revision.body.key_epoch != self.head.key_epoch
+                    || revision.body.selection_lineage != self.head.selection_lineage)
+            {
                 return Err(ClientError::Tampered);
             }
             let at_floor = Some(hash) == history_floor;
             if at_floor {
                 let floor = cutover.as_ref().ok_or(ClientError::Tampered)?;
+                let parents_match = match floor.prior_history {
+                    PriorHistoryPolicy::RootOnly => revision.body.parents == floor.previous_heads,
+                    PriorHistoryPolicy::Quarantined => revision.body.parents.is_empty(),
+                };
                 if revision.body.payload_kind != PayloadKind::Snapshot
                     || revision.body.key_epoch != floor.new_epoch
-                    || revision.body.parents != floor.previous_heads
+                    || revision.body.selection_lineage != self.head.selection_lineage
+                    || !parents_match
                     || revision.body.parent_manifest != floor.parent_manifest
                     || revision.body.parent_generation != floor.parent_generation
                 {
@@ -1505,11 +2072,13 @@ impl<'a> Drop<'a> {
                     ciphertext: body_hash(&stored.payload.to_canonical()),
                     parents: revision.body.parents.clone(),
                     visibility_parent: None,
+                    visibility_target: None,
                     parent_manifest: revision.body.parent_manifest,
                     parent_generation: revision.body.parent_generation,
                     grant_id: revision.body.grant_id,
                     grant_commitment: revision.body.grant_commitment,
                     key_epoch: revision.body.key_epoch,
+                    selection_lineage: revision.body.selection_lineage,
                 },
             );
             self.revisions.insert(hash, revision.clone());
@@ -1539,26 +2108,29 @@ impl<'a> Drop<'a> {
                 return Err(ClientError::IncompleteHistory);
             };
             let epoch_key = self.epoch_key(stored.payload.header.key_epoch)?;
-            let event: VisibilityEvent = fubix_proto::objects::open(
-                &stored.payload,
-                ObjectKind::Visibility,
-                locator,
-                &epoch_key,
-            )?;
+            let event =
+                fubix_proto::objects::open_visibility(&stored.payload, locator, &epoch_key)?;
             if event.hash() != hash {
                 return Err(ClientError::Tampered);
             }
             if event.body.version != self.head.version
                 || event.body.key_epoch != stored.payload.header.key_epoch
-                || (!full_history && event.body.key_epoch != self.head.key_epoch)
-                || stored.payload.header.child_context.is_none_or(|context| {
-                    context.anchor != head_locator
-                        || context.scope != event.body.scope
-                        || context.head_manifest != event.body.parent_manifest
-                        || context.head_generation != event.body.parent_generation
-                        || context.grant_id != event.body.grant_id
-                        || context.grant_commitment != event.body.grant_commitment
-                })
+                || (!full_history
+                    && (event.body.key_epoch != self.head.key_epoch
+                        || event.body.selection_lineage != self.head.selection_lineage))
+                || stored
+                    .payload
+                    .header
+                    .child_context
+                    .as_ref()
+                    .is_none_or(|context| {
+                        context.anchor != head_locator
+                            || context.scope != event.body.scope
+                            || context.head_manifest != event.body.parent_manifest
+                            || context.head_generation != event.body.parent_generation
+                            || context.grant_id != event.body.grant_id
+                            || context.grant_commitment != event.body.grant_commitment
+                    })
             {
                 return Err(ClientError::Tampered);
             }
@@ -1578,11 +2150,13 @@ impl<'a> Drop<'a> {
                     ciphertext: body_hash(&stored.payload.to_canonical()),
                     parents: Vec::new(),
                     visibility_parent: event.body.parent,
+                    visibility_target: Some(event.body.target),
                     parent_manifest: event.body.parent_manifest,
                     parent_generation: event.body.parent_generation,
                     grant_id: event.body.grant_id,
                     grant_commitment: event.body.grant_commitment,
                     key_epoch: event.body.key_epoch,
+                    selection_lineage: event.body.selection_lineage,
                 },
             );
             if !self.revisions.contains_key(&event.body.target) {
@@ -1661,7 +2235,11 @@ impl<'a> Drop<'a> {
         Ok(())
     }
 
-    async fn verify_transition_chain(&self, full_history: bool) -> Result<()> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "chain verification checks every certificate, child, cutover, and repair boundary"
+    )]
+    async fn verify_transition_chain(&mut self, full_history: bool) -> Result<()> {
         let Some(mut cursor) = self.head.transition else {
             return if self.head.heads.is_empty() && self.head.visibility_tip.is_none() {
                 Ok(())
@@ -1697,6 +2275,7 @@ impl<'a> Drop<'a> {
             if first
                 && (transition.next_heads != self.head.heads
                     || transition.next_visibility != self.head.visibility_tip
+                    || transition.selection_lineage != self.head.selection_lineage
                     || transition.predecessor_generation >= self.head.generation)
             {
                 return Err(ClientError::Tampered);
@@ -1704,7 +2283,11 @@ impl<'a> Drop<'a> {
             if first
                 && matches!(
                     current_manifest.change,
-                    HeadChange::Selection | HeadChange::Visibility | HeadChange::EpochCutover
+                    HeadChange::Selection
+                        | HeadChange::Visibility
+                        | HeadChange::EpochCutover
+                        | HeadChange::Repair
+                        | HeadChange::HistoricalImport
                 )
                 && (current_manifest.previous != Some(transition.predecessor_manifest)
                     || current_manifest.generation
@@ -1714,9 +2297,16 @@ impl<'a> Drop<'a> {
             }
             first = false;
             if chain.last().is_some_and(|newer: &HeadTransition| {
+                let expected_newer_lineage =
+                    if matches!(newer.kind, TransitionKind::Rotate | TransitionKind::Repair) {
+                        transition.selection_lineage.saturating_add(1)
+                    } else {
+                        transition.selection_lineage
+                    };
                 newer.prior_heads != transition.next_heads
                     || newer.prior_visibility != transition.next_visibility
                     || newer.predecessor_generation <= transition.predecessor_generation
+                    || newer.selection_lineage != expected_newer_lineage
             }) {
                 return Err(ClientError::Tampered);
             }
@@ -1729,14 +2319,16 @@ impl<'a> Drop<'a> {
                 || evidence.ciphertext != transition.child_ciphertext
                 || evidence.parents != transition.child_parents
                 || evidence.visibility_parent != transition.visibility_parent
+                || evidence.visibility_target != transition.visibility_target
                 || evidence.parent_manifest != transition.child_parent_manifest
                 || evidence.parent_generation != transition.child_parent_generation
                 || evidence.grant_id != transition.grant_id
                 || evidence.grant_commitment != transition.grant_commitment
-                || evidence.key_epoch != transition.key_epoch
+                || evidence.selection_lineage != transition.selection_lineage
             {
                 return Err(ClientError::Tampered);
             }
+            self.transition_locators.insert(cursor.locator);
             chain.push(transition.clone());
             let scoped_floor = !full_history
                 && transition.kind == TransitionKind::Rotate
@@ -1748,6 +2340,12 @@ impl<'a> Drop<'a> {
             if scoped_floor {
                 break;
             }
+            if matches!(
+                transition.kind,
+                TransitionKind::Repair | TransitionKind::HistoricalImport
+            ) {
+                break;
+            }
             match transition.previous {
                 Some(previous) => cursor = previous,
                 None if transition.kind == TransitionKind::GenesisRevision => break,
@@ -1755,6 +2353,73 @@ impl<'a> Drop<'a> {
             }
         }
         Self::verify_branch_origins(&chain)
+    }
+
+    /// Replays every operation-authorization proof back to the capability-pinned
+    /// genesis authority.
+    /// This is independent of the semantic child walk so a fabricated repair,
+    /// revocation, expiry change, or policy transition cannot hide below a later
+    /// legitimately signed edit.
+    async fn verify_authorization_chain(&mut self) -> Result<()> {
+        let mut successor = self
+            .head_sealed
+            .header
+            .head_manifest
+            .ok_or(ClientError::Tampered)?;
+        if successor.generation == 1 {
+            return if self.pinned_genesis(&successor) {
+                Ok(())
+            } else {
+                Err(ClientError::Tampered)
+            };
+        }
+        let locator_key = self.locator_key()?;
+        let mut seen = BTreeSet::new();
+        let mut latest_authorization_time = self.session.now();
+        loop {
+            let reference = successor.authorization.ok_or(ClientError::Tampered)?;
+            if !seen.insert(reference.commitment) || seen.len() > MAX_TRAVERSAL {
+                return Err(ClientError::Tampered);
+            }
+            let stored = self
+                .session
+                .fetch(reference.locator)
+                .await?
+                .ok_or(ClientError::IncompleteHistory)?;
+            let authorization = fubix_proto::objects::open_authorization(
+                &stored.payload,
+                reference.locator,
+                &locator_key,
+                reference,
+                self.capability.scope,
+            )?;
+            if authorization.successor != successor {
+                return Err(ClientError::Tampered);
+            }
+            if authorization.intent.authorized_at > latest_authorization_time {
+                return Err(ClientError::Tampered);
+            }
+            latest_authorization_time = authorization.intent.authorized_at;
+            self.authorization_locators.insert(reference.locator);
+            successor = authorization.predecessor;
+            if successor.generation == 1 {
+                return if self.pinned_genesis(&successor) {
+                    Ok(())
+                } else {
+                    Err(ClientError::Tampered)
+                };
+            }
+        }
+    }
+
+    /// The capability, rather than the server-selected proof graph, supplies
+    /// the authorization trust root for a clean client.
+    fn pinned_genesis(&self, manifest: &fubix_proto::objects::HeadManifest) -> bool {
+        manifest.change == HeadChange::Genesis
+            && manifest.previous.is_none()
+            && manifest.authorization.is_none()
+            && manifest.authorizer == ROOT_GRANT_ID
+            && manifest.authorizer_key == self.capability.genesis_authority
     }
 
     fn verify_branch_origins(chain: &[HeadTransition]) -> Result<()> {
@@ -1815,6 +2480,7 @@ fn build_revision(
     version: Version,
     parents: Vec<Digest>,
     key_epoch: u32,
+    selection_lineage: u64,
     grant_id: GrantId,
     scope: fubix_proto::ids::DropScope,
     grant_commitment: Digest,
@@ -1832,6 +2498,7 @@ fn build_revision(
         revision_id: RevisionId::random()?,
         parents,
         key_epoch,
+        selection_lineage,
         grant_id,
         scope,
         grant_commitment,
@@ -1873,7 +2540,14 @@ async fn write_revision(
 ) -> Result<ChildEvidence> {
     let hash = revision.hash();
     let locator = locator_key.revision(hash);
-    let sealed = fubix_proto::objects::seal(
+    let semantic = fubix_proto::objects::ChildSemantic::revision(
+        revision.body.revision_id,
+        &revision.body.parents,
+        revision.body.key_epoch,
+        revision.body.selection_lineage,
+    )
+    .map_err(|error| ClientError::Verification(error.to_string()))?;
+    let sealed = fubix_proto::objects::seal_revision(
         ObjectHeader::new(
             revision.body.version,
             ObjectKind::Revision,
@@ -1887,6 +2561,7 @@ async fn write_revision(
             head_generation: revision.body.parent_generation,
             grant_id: revision.body.grant_id,
             grant_commitment: revision.body.grant_commitment,
+            semantic: Some(semantic),
         }),
         locator,
         epoch_key,
@@ -1913,11 +2588,13 @@ async fn write_revision(
         ciphertext,
         parents: revision.body.parents.clone(),
         visibility_parent: None,
+        visibility_target: None,
         parent_manifest: revision.body.parent_manifest,
         parent_generation: revision.body.parent_generation,
         grant_id: revision.body.grant_id,
         grant_commitment: revision.body.grant_commitment,
         key_epoch: revision.body.key_epoch,
+        selection_lineage: revision.body.selection_lineage,
     })
 }
 
@@ -2019,7 +2696,7 @@ async fn fetch_head(
                     now: grant.acceptance.accepted_at,
                 },
             )?;
-            if grant.grantor_persona != parent.delegate_persona {
+            if grant.offer.grantor_api_public_key != parent.public_key {
                 return Err(ClientError::Tampered);
             }
             let mut expected = grant.record().with_envelope(envelope);

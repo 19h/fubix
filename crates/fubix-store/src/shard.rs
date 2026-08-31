@@ -41,7 +41,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
 use crate::engine::{
-    self, AuthorizedPurge, ChildPermit, CollectReport, ConsistencyReport, PurgeExecution,
+    self, AuthorizedPurge, ChildPermit, CollectReport, ConsistencyReport, InvitationClaim,
+    PurgeExecution,
 };
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, Outcome};
@@ -107,6 +108,16 @@ enum Job {
         anchor: fubix_proto::ids::Locator,
         child: fubix_proto::ids::Locator,
         body: fubix_proto::crypto::Digest,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    ClaimInvitation {
+        invitation: fubix_proto::ids::InvitationId,
+        claim: InvitationClaim,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CancelChildAuthorization {
+        permit: Box<ChildPermit>,
         reply: oneshot::Sender<Result<bool>>,
     },
     Cas(Box<CasCommand>, oneshot::Sender<Result<Outcome>>),
@@ -116,6 +127,12 @@ enum Job {
         targets: Vec<fubix_proto::ids::Locator>,
         now: Timestamp,
         cause: Burial,
+        absolute_max_expiry: Timestamp,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    AccountPurgedChildren {
+        anchor: fubix_proto::ids::Locator,
+        targets: Vec<fubix_proto::ids::Locator>,
         reply: oneshot::Sender<Result<bool>>,
     },
     FinalizeDelete {
@@ -286,11 +303,34 @@ impl Shard {
         anchor: fubix_proto::ids::Locator,
         child: fubix_proto::ids::Locator,
         body: fubix_proto::crypto::Digest,
+        now: Timestamp,
     ) -> Result<bool> {
         self.submit(|reply| Job::ConfirmChild {
             anchor,
             child,
             body,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn claim_invitation(
+        &self,
+        invitation: fubix_proto::ids::InvitationId,
+        claim: InvitationClaim,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::ClaimInvitation {
+            invitation,
+            claim,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn cancel_child_authorization(&self, permit: ChildPermit) -> Result<bool> {
+        self.submit(|reply| Job::CancelChildAuthorization {
+            permit: Box::new(permit),
             reply,
         })
         .await
@@ -312,12 +352,27 @@ impl Shard {
         targets: Vec<fubix_proto::ids::Locator>,
         now: Timestamp,
         cause: Burial,
+        absolute_max_expiry: Timestamp,
     ) -> Result<bool> {
         self.submit(|reply| Job::PurgeTargets {
             anchor,
             targets,
             now,
             cause,
+            absolute_max_expiry,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn account_purged_children(
+        &self,
+        anchor: fubix_proto::ids::Locator,
+        targets: Vec<fubix_proto::ids::Locator>,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::AccountPurgedChildren {
+            anchor,
+            targets,
             reply,
         })
         .await
@@ -440,7 +495,10 @@ fn apply_batch(
                 ),
                 Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
                 Job::PurgeTargets { reply, .. }
+                | Job::AccountPurgedChildren { reply, .. }
                 | Job::ConfirmChild { reply, .. }
+                | Job::ClaimInvitation { reply, .. }
+                | Job::CancelChildAuthorization { reply, .. }
                 | Job::FinalizeDelete { reply, .. }
                 | Job::CompletePurgeBatch { reply, .. }
                 | Job::FinishPurge { reply, .. } => Pending::Bool(reply, false),
@@ -468,9 +526,20 @@ fn apply_batch(
                 anchor,
                 child,
                 body,
+                now,
                 reply,
-            } => engine::confirm_child(&txn, anchor, child, body)
+            } => engine::confirm_child(&txn, anchor, child, body, now)
                 .map(|confirmed| Pending::Bool(reply, confirmed)),
+            Job::ClaimInvitation {
+                invitation,
+                claim,
+                reply,
+            } => engine::claim_invitation(&txn, invitation, claim)
+                .map(|claimed| Pending::Bool(reply, claimed)),
+            Job::CancelChildAuthorization { permit, reply } => {
+                engine::cancel_child_authorization(&txn, &permit)
+                    .map(|cancelled| Pending::Bool(reply, cancelled))
+            }
             Job::Cas(command, reply) => engine::compare_and_swap(&txn, &command).map(|outcome| {
                 counters.record(&outcome);
                 Pending::Outcome(reply, outcome)
@@ -486,8 +555,15 @@ fn apply_batch(
                 targets,
                 now,
                 cause,
+                absolute_max_expiry,
                 reply,
-            } => engine::purge_targets(&txn, anchor, &targets, now, cause)
+            } => engine::purge_targets(&txn, anchor, &targets, now, cause, absolute_max_expiry)
+                .map(|accounted| Pending::Bool(reply, accounted)),
+            Job::AccountPurgedChildren {
+                anchor,
+                targets,
+                reply,
+            } => engine::account_purged_children(&txn, anchor, &targets)
                 .map(|accounted| Pending::Bool(reply, accounted)),
             Job::FinalizeDelete { execution, reply } => engine::finalize_delete(&txn, &execution)
                 .map(|deleted| Pending::Bool(reply, deleted)),

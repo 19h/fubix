@@ -9,7 +9,7 @@
 //! The prefix is part of the checksummed input, so a token cannot be relabelled.
 
 use fubix_proto::codec::{Decode, Encode, Reader, Writer};
-use fubix_proto::crypto::{Signature, VerifyingKey, hash};
+use fubix_proto::crypto::{Signature, hash};
 
 use crate::error::{CliError, Result};
 
@@ -21,12 +21,13 @@ pub(crate) const OFFER: &str = "fbxoff1";
 pub(crate) const GRANT: &str = "fbxgrt1";
 
 const CHECKSUM_LEN: usize = 4;
-const DOMAIN: &[u8] = b"fubix/cli-envelope-v6";
-
 /// Renders `value` as a typed, checksummed token.
 pub(crate) fn encode<T: Encode>(prefix: &str, value: &T) -> String {
     let mut body = value.to_canonical();
-    let checksum = hash::tagged(DOMAIN, &[prefix.as_bytes(), &body]);
+    let checksum = hash::tagged(
+        fubix_proto::labels::CLI_ENVELOPE_HASH,
+        &[prefix.as_bytes(), &body],
+    );
     body.extend_from_slice(&checksum.as_bytes()[..CHECKSUM_LEN]);
     format!("{prefix}{}", data_encoding::BASE64URL_NOPAD.encode(&body))
 }
@@ -48,7 +49,10 @@ pub(crate) fn decode<T: Decode>(prefix: &str, text: &str) -> Result<T> {
         .checked_sub(CHECKSUM_LEN)
         .ok_or_else(|| CliError::Usage("that token is truncated".into()))?;
     let (body, checksum) = raw.split_at(split);
-    let expected = hash::tagged(DOMAIN, &[prefix.as_bytes(), body]);
+    let expected = hash::tagged(
+        fubix_proto::labels::CLI_ENVELOPE_HASH,
+        &[prefix.as_bytes(), body],
+    );
     if checksum != &expected.as_bytes()[..CHECKSUM_LEN] {
         return Err(CliError::Usage(
             "that token is truncated or mistyped".into(),
@@ -66,27 +70,24 @@ fn describe(prefix: &str) -> &'static str {
     }
 }
 
-/// A Grant offer together with the grantor's Persona and signature.
+/// A Grant offer together with the grantor's mode-neutral API signature.
 ///
 /// The three travel as one token because a delegate needs all three to verify:
-/// the offer says what is being granted, the Persona says who is granting it, and
-/// the signature ties the two together (§15.2).
+/// The offer carries the grantor API public key and the signature proves control
+/// of that exact scoped authority (§15.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SignedOffer {
     /// The offer.
     pub offer: fubix_proto::objects::GrantOffer,
-    /// The grantor's Persona for this Drop.
-    pub grantor_persona: VerifyingKey,
-    /// The grantor's signature over the canonical offer.
+    /// The grantor API signature over the canonical offer.
     pub signature: Signature,
 }
 
 impl Encode for SignedOffer {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(3);
+        let mut map = writer.map(2);
         self.offer.encode(map.key(1));
-        self.grantor_persona.encode(map.key(2));
-        self.signature.encode(map.key(3));
+        self.signature.encode(map.key(2));
         map.finish();
     }
 }
@@ -95,14 +96,9 @@ impl Decode for SignedOffer {
     fn decode(reader: &mut Reader<'_>) -> fubix_proto::codec::Result<Self> {
         let mut map = reader.map()?;
         let offer = fubix_proto::objects::GrantOffer::decode(map.key(1)?)?;
-        let grantor_persona = VerifyingKey::decode(map.key(2)?)?;
-        let signature = Signature::decode(map.key(3)?)?;
+        let signature = Signature::decode(map.key(2)?)?;
         map.end()?;
-        Ok(Self {
-            offer,
-            grantor_persona,
-            signature,
-        })
+        Ok(Self { offer, signature })
     }
 }
 
@@ -178,6 +174,7 @@ mod tests {
         let secrets = fubix_proto::keys::DropSecrets::generate().unwrap();
         let capabilities = fubix_proto::objects::WrappedCapabilities {
             scope: secrets.scope,
+            genesis_authority: secrets.authority.public(),
             locator_key: secrets.root.locator_key(),
             epochs: std::collections::BTreeMap::from([(0, secrets.root.epoch_key(0))]),
             attribution: fubix_proto::objects::AttributionMode::Audit,
@@ -192,13 +189,14 @@ mod tests {
             Timestamp::from_secs(1_700_003_600),
             0,
             &invitation,
+            key.verifying_key(),
+            Timestamp::from_secs(1_700_000_000),
             None,
             0,
             &capabilities,
         )
         .unwrap();
         let signed = SignedOffer {
-            grantor_persona: key.verifying_key(),
             signature: key.sign(
                 fubix_proto::labels::GRANT_OFFER_SIGNATURE,
                 &offer.to_canonical(),
