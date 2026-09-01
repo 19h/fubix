@@ -1,0 +1,11 @@
+Fubix v6 bounded TLA+ model check
+tool: TLC 1.8.0 (SHA-256 pinned by scripts/verify-tla-model.sh)
+model: formal/FubixV6.tla
+configuration: formal/FubixV6.cfg
+
+Model checking completed. No error has been found.
+176998901 states generated, 698648 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 10.
+Finished in 41 seconds on the final local 32-worker run dated 2026-08-31.
+
+This is local bounded engineering evidence, not an independent verification.

@@ -1,0 +1,8 @@
+semantic binding: contradictory encrypted topology is replaced by the authoritative public envelope
+observed state: non-repair child parents must exactly match the Head observed when its permit was issued
+repair: controller snapshot quarantines prior history and resets the verification floor
+resources: pending permits are bounded, expire, preserve controller capacity, and allow one active transition per child
+cross-shard expiry: an unconfirmed physical child is durably fenced before its inventory record is retired
+grant evidence: Invitation, offer, acceptance, scoped API, non-future timestamps, and live-at-install proofs are mandatory
+invitation use: exact retry accepted; cross-Drop reuse rejected
+deletion: authoritative inventory removed and fenced revisions, visibility, attachments, grants, transitions, and pending permits

@@ -1,0 +1,16 @@
+VULNERABLE VERIFIER ACCEPTED A FRANKENSTATE
+{
+  "content": {
+    "head": "revision-11"
+  },
+  "expiry": {
+    "unix": 2000000000
+  },
+  "policy": {
+    "delegate_A_revoked": false
+  },
+  "visibility": {
+    "revision-1-hidden": false
+  }
+}
+BOUND VERIFIER REJECTED THE SPLICE: manifest/cell mismatch

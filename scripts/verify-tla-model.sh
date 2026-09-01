@@ -3,7 +3,7 @@
 set -euo pipefail
 
 readonly version="1.8.0"
-readonly expected_sha256="eabd140a70f49eb9305a3bd3f3df944eddf87e5a90d329789085f8953a80533a"
+readonly expected_sha256="dbcc75552f21978a4846688b8e23be1a6b6c0b3fcee35d78fec2df167958ec94"
 temporary="$(mktemp -d)"
 trap 'rm -r "$temporary"' EXIT
 jar="$temporary/tla2tools.jar"

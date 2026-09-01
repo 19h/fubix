@@ -15,18 +15,46 @@ evidence of the prior boundary.
 `SuccessfulMutationReported` implies that the exact successor is durably
 retained before the report. Every client writes an encrypted `PendingMutation`
 before CAS containing the scope, operation, exact predecessor, exact expected
-successor generation/manifest/policy, capability and request nonce. An explicit
-protocol rejection removes the intent; an ambiguous, malformed, or missing
-response retains it. CAS acknowledgement atomically advances the local Shelf
-anchor. A recoverable profile then publishes the dirty catalog slots, persists
-the post-publish Shelf, and only then reports success.
+successor generation/manifest/policy, capability, request nonce, and the complete
+canonical signed `CasRequest`. The persisted request is decoded and cross-checked
+against the capability, signature, locator, nonce, predecessor, sealed Head,
+authority vector, requested expiry, and successor before recovery may use it.
+No post-send response removes the intent. The service controls both commit and
+reply and can return a syntactically valid `Conflict` or other rejection after
+committing, so accepted, rejected, unavailable, malformed, hostile, and missing
+responses all leave the journal for authenticated reconciliation. The remote
+Head can also race from predecessor to fork between fetch and replay. After any
+apparently accepted CAS, the client fetches again from its retained predecessor
+and proves the exact successor or a descendant before atomically advancing the
+local Shelf anchor. A recoverable profile
+then publishes the dirty catalog slots, persists the post-publish Shelf, and only
+then reports success. Native and browser journals atomically refuse a second
+pending Head mutation for the same Drop.
 
-On restart, a pending successor is an additional mandatory anchor. The served
-Head must be that exact successor or an authenticated descendant. A predecessor,
-same-generation mismatch, or alternate higher-generation fork fails closed.
+On restart, recovery opens against the retained trusted checkpoint and the
+pending predecessor, never against the unproved successor. Its cases are closed:
+
+- exact predecessor: replay the persisted canonical request byte-for-byte;
+- exact successor: authenticate it, durably anchor it, and finish the intent;
+- authenticated descendant: prove the exact successor in its authorization
+  lineage, preserve the newer checkpoint, and finish the intent;
+- same-generation alternate successor or higher alternate fork: fail closed and
+  preserve the intent;
+- unavailable or malformed state: preserve the intent.
+
+Anchoring is idempotent when the Shelf already contains the exact successor or a
+newer ancestry-proven checkpoint. A locally anchored journal paired with a served
+predecessor is a rollback error and is never replayed.
 The browser uses explicit host-acknowledged durable-write steps before CAS and
-before its operation may return `done`; ordinary end-of-handler localStorage is
-not the mutation boundary.
+before its operation may return `done`. The engine stages mutations without
+changing in-memory state, and the host acknowledges only the `complete` event of
+an IndexedDB read-write transaction (requesting strict durability where
+supported); ordinary end-of-handler storage calls are not the mutation boundary.
+
+The capability stored in the journal authenticates and replays only the already
+signed request. Reconciliation opens, refreshes, and returns the live Drop using
+the capability supplied by the current caller. A Control-authored journal may
+therefore be recovered through a Read link without upgrading the returned handle.
 
 ## Recovery and catalog merge
 
@@ -36,6 +64,11 @@ initially untrusted candidates. Recovery retains every local and recovered
 anchor, opens the corresponding Drop using all of them, replays exact
 authorization ancestry, and only then records the current Head. Equal-generation
 manifest or policy disagreement is a hard fork error.
+
+Untrusted record/import remains equality-only when a Shelf checkpoint already
+exists. Forward advancement uses a separate opaque authenticated observation
+created by the completed Head-authorization replay; callers cannot manufacture
+that evidence from a public `HeadState`.
 
 Descriptors retain a canonical set of validated capabilities; importing a read
 link cannot overwrite control authority. Titles and tags follow explicit local
@@ -142,7 +175,9 @@ History purge is explicitly cryptographic shredding on this service: normal
 opens become unreadable. A separate controller-only deletion open authenticates
 the current Head, service ACL, authorization ancestry, and every retained
 checkpoint without traversing semantic history, so a purged Drop can still be
-removed cleanly.
+removed cleanly. Purge has no Head CAS and therefore never invokes Head mutation
+journal completion; its own authenticated purge response is its completion
+boundary.
 
 ## Release provenance and source exports
 

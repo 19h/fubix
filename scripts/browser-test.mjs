@@ -97,6 +97,9 @@ await send("Network.setCacheDisabled", { cacheDisabled: true });
 await send("Runtime.enable");
 await send("Log.enable");
 await send("Page.enable");
+// This is a storage-migration regression, so every run must distinguish writes
+// made by the current build from localStorage left by an older browser client.
+await send("Storage.clearDataForOrigin", { origin: ORIGIN, storageTypes: "all" });
 await send("Page.addScriptToEvaluateOnNewDocument", {
   source: `
     window.__errors = [];
@@ -188,6 +191,25 @@ await sleep(300);
 report.readBack = await evaluate("document.querySelector('.read').textContent.trim().slice(0, 60)");
 report.revisionCount = await evaluate("document.querySelectorAll('.revision').length");
 report.shelfCount = await evaluate("document.getElementById('shelf-count').textContent");
+report.persistence = await evaluate(`
+  new Promise((resolve, reject) => {
+    const open = indexedDB.open('fubix-state-v10', 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const transaction = open.result.transaction('sealed-state', 'readonly');
+      const store = transaction.objectStore('sealed-state');
+      const shelf = store.get('fubix.shelf.v10');
+      const mutations = store.get('fubix.mutations.v10');
+      transaction.oncomplete = () => resolve({
+        shelf: typeof shelf.result === 'string' && shelf.result.length > 0,
+        mutations: mutations.result ?? null,
+        legacyShelf: localStorage.getItem('fubix.shelf.v10'),
+        legacyMutations: localStorage.getItem('fubix.mutations.v10'),
+      });
+      transaction.onabort = () => reject(transaction.error);
+    };
+  })
+`);
 
 /* R-URL-01, §10.3: opening a capability link must scrub the fragment at once. */
 const fullLink = await evaluate(
@@ -234,6 +256,11 @@ if (report.recoveryGate !== "your Recovery Key" || !report.recoveryKeyPresent) {
 }
 if (!report.link.startsWith(`${ORIGIN}/#v10/`)) failures.push("no capability link was produced");
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
+if (!report.persistence.shelf) failures.push("the Shelf did not commit to IndexedDB");
+if (report.persistence.mutations !== null) failures.push("the completed mutation journal remains");
+if (report.persistence.legacyShelf !== null || report.persistence.legacyMutations !== null) {
+  failures.push("new state was written to legacy localStorage");
+}
 if (report.locationHash === "" && report.link === "") failures.push("no route");
 if (consoleErrors.length > 0) failures.push("console errors");
 if (report.fragmentAfterOpen !== "#/drop") failures.push("the fragment was not scrubbed");

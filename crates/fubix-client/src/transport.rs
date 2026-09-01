@@ -182,6 +182,23 @@ pub async fn call<Q: Encode>(
     exchange(transport, path, request).await
 }
 
+/// Sends an already-canonical request without re-encoding it.
+///
+/// Crash-replayed mutations use this boundary so the bytes submitted after a
+/// restart are exactly the bytes that were durably recorded before the first
+/// attempt. Padding is deliberately regenerated: it is deterministic zero
+/// framing and is not part of the signed/idempotency-bound request.
+pub async fn call_canonical(
+    transport: &dyn Transport,
+    path: &str,
+    request: &[u8],
+) -> Result<ResponseKind, TransportError> {
+    let framed = padding::pad(FRAME_PROFILE, request).map_err(|_| TransportError::TooLarge)?;
+    let response = transport.send(path, framed).await?;
+    let payload = padding::unpad(&response).map_err(|_| TransportError::Malformed)?;
+    ResponseKind::from_canonical(payload).map_err(|_| TransportError::Malformed)
+}
+
 /// An HTTPS transport, optionally through a SOCKS proxy.
 #[cfg(not(target_family = "wasm"))]
 pub struct HttpTransport {

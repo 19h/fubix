@@ -2,19 +2,24 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************)
-(* Protocol-v10 review model: an exact successor is journaled before CAS,  *)
-(* anchored and published before success, and recovery never replaces a    *)
-(* retained exact checkpoint with a branch whose ancestry was not proved.  *)
+(* Protocol-v10 review model: an exact signed request and successor are     *)
+(* journaled before CAS; remote linearization and local anchoring are       *)
+(* distinct crash cuts; recovery replays only at the exact predecessor and *)
+(* promotes only the exact successor or one of its descendants.            *)
 (***************************************************************************)
 
 CONSTANTS Nodes, Genesis, Null
 
 VARIABLES live, parent, generation, tip, checkpoint,
-          pending, preparedParent, anchored, published, reported,
+          pending, preparedParent, preparedRequest, phase,
+          reply,
+          anchored, published, reported,
           recoveryCandidate, accepted
 
 vars == <<live, parent, generation, tip, checkpoint,
-          pending, preparedParent, anchored, published, reported,
+          pending, preparedParent, preparedRequest, phase,
+          reply,
+          anchored, published, reported,
           recoveryCandidate, accepted>>
 
 RECURSIVE Ancestors(_)
@@ -34,6 +39,9 @@ Init ==
   /\ checkpoint = Genesis
   /\ pending = Null
   /\ preparedParent = Null
+  /\ preparedRequest = Null
+  /\ phase = "none"
+  /\ reply = "none"
   /\ anchored = {Genesis}
   /\ published = {Genesis}
   /\ reported = {}
@@ -45,60 +53,97 @@ PrepareMutation ==
     /\ pending = Null
     /\ pending' = node
     /\ preparedParent' = tip
+    /\ preparedRequest' = node
+    /\ phase' = "prepared"
+    /\ reply' = "none"
     /\ UNCHANGED <<live, parent, generation, tip, checkpoint,
                     anchored, published, reported, recoveryCandidate, accepted>>
 
-AcceptCASAndAnchor ==
+(* The request may reach the service and commit before any local anchor. *)
+LinearizeExactCAS ==
   /\ pending # Null
+  /\ phase = "prepared"
+  /\ preparedRequest = pending
   /\ preparedParent = tip
+  /\ pending \notin live
   /\ live' = live \cup {pending}
   /\ parent' = [parent EXCEPT ![pending] = preparedParent]
   /\ generation' = [generation EXCEPT
                       ![pending] = generation[preparedParent] + 1]
   /\ tip' = pending
-  /\ anchored' = anchored \cup {pending}
-  /\ UNCHANGED <<checkpoint, pending, preparedParent, published, reported,
+  /\ UNCHANGED <<checkpoint, pending, preparedParent, preparedRequest, phase,
+                  reply, anchored, published, reported,
                   recoveryCandidate, accepted>>
+
+(* The service owns its reply and may emit any result before or after an      *)
+(* actual commit. No reply transition changes or clears prepared evidence.   *)
+ReceiveAdversarialReply ==
+  /\ pending # Null
+  /\ reply' \in {"accepted", "rejected", "lost", "malformed"}
+  /\ UNCHANGED <<live, parent, generation, tip, checkpoint, pending,
+                  preparedParent, preparedRequest, phase, anchored, published,
+                  reported, recoveryCandidate, accepted>>
+
+(* Normal acknowledgement and crash recovery share the same exact-ancestry *)
+(* promotion boundary. A fork or served predecessor cannot satisfy it.      *)
+AnchorAuthenticatedSuccessor ==
+  /\ pending # Null
+  /\ phase = "prepared"
+  /\ pending \in Ancestors(tip)
+  /\ anchored' = anchored \cup {pending}
+  /\ checkpoint' = pending
+  /\ phase' = "anchored"
+  /\ UNCHANGED <<live, parent, generation, tip, pending, preparedParent,
+                  preparedRequest, published, reported, recoveryCandidate,
+                  accepted, reply>>
 
 PublishCatalog ==
   /\ pending # Null
+  /\ phase = "anchored"
   /\ pending \in anchored
   /\ published' = published \cup {pending}
   /\ UNCHANGED <<live, parent, generation, tip, checkpoint, pending,
-                  preparedParent, anchored, reported, recoveryCandidate,
-                  accepted>>
+                  preparedParent, preparedRequest, phase, anchored, reported, recoveryCandidate,
+                  accepted, reply>>
 
 ReportSuccess ==
   /\ pending # Null
+  /\ phase = "anchored"
   /\ pending \in published
   /\ reported' = reported \cup {pending}
   /\ pending' = Null
   /\ preparedParent' = Null
+  /\ preparedRequest' = Null
+  /\ phase' = "none"
+  /\ reply' = "none"
   /\ checkpoint' = tip
   /\ UNCHANGED <<live, parent, generation, tip, anchored, published,
                   recoveryCandidate, accepted>>
 
-RejectPreparedMutation ==
-  /\ pending # Null
-  /\ pending \notin live
-  /\ pending' = Null
-  /\ preparedParent' = Null
-  /\ UNCHANGED <<live, parent, generation, tip, checkpoint, anchored,
-                  published, reported, recoveryCandidate, accepted>>
+(* Another writer may extend the current branch or create an alternate one *)
+(* while this client's response or local anchoring is interrupted.          *)
+ExternalAdvance ==
+  \E node \in Nodes \ (live \cup {pending}), base \in live:
+    /\ live' = live \cup {node}
+    /\ parent' = [parent EXCEPT ![node] = base]
+    /\ generation' = [generation EXCEPT ![node] = generation[base] + 1]
+    /\ tip' = node
+    /\ UNCHANGED <<checkpoint, pending, preparedParent, preparedRequest, phase,
+                    anchored, published, reported, recoveryCandidate, accepted, reply>>
 
 ServeAnyBranch ==
   \E node \in live:
-    /\ pending = Null
     /\ tip' = node
     /\ UNCHANGED <<live, parent, generation, checkpoint, pending,
-                    preparedParent, anchored, published, reported,
-                    recoveryCandidate, accepted>>
+                    preparedParent, preparedRequest, phase, anchored, published, reported,
+                    recoveryCandidate, accepted, reply>>
 
 SelectRecoveryCandidate ==
   \E node \in live:
     /\ recoveryCandidate' = node
     /\ UNCHANGED <<live, parent, generation, tip, checkpoint, pending,
-                    preparedParent, anchored, published, reported, accepted>>
+                    preparedParent, preparedRequest, phase, anchored, published, reported, accepted,
+                    reply>>
 
 MergeProvedRecovery ==
   /\ recoveryCandidate # Null
@@ -106,24 +151,27 @@ MergeProvedRecovery ==
   /\ tip' = recoveryCandidate
   /\ recoveryCandidate' = Null
   /\ UNCHANGED <<live, parent, generation, checkpoint, pending,
-                  preparedParent, anchored, published, reported, accepted>>
+                  preparedParent, preparedRequest, phase, anchored, published, reported, accepted,
+                  reply>>
 
 RejectUnprovedRecovery ==
   /\ recoveryCandidate # Null
   /\ ~CheckpointMatches(recoveryCandidate)
   /\ recoveryCandidate' = Null
   /\ UNCHANGED <<live, parent, generation, tip, checkpoint, pending,
-                  preparedParent, anchored, published, reported, accepted>>
+                  preparedParent, preparedRequest, phase, anchored, published, reported, accepted,
+                  reply>>
 
 ClientEvaluate ==
   /\ accepted' = <<tip, checkpoint, CheckpointMatches(tip)>>
   /\ UNCHANGED <<live, parent, generation, tip, checkpoint, pending,
-                  preparedParent, anchored, published, reported,
-                  recoveryCandidate>>
+                  preparedParent, preparedRequest, phase, anchored, published, reported,
+                  recoveryCandidate, reply>>
 
 Next ==
-  PrepareMutation \/ AcceptCASAndAnchor \/ PublishCatalog \/ ReportSuccess \/
-  RejectPreparedMutation \/ ServeAnyBranch \/ SelectRecoveryCandidate \/
+  PrepareMutation \/ LinearizeExactCAS \/ ReceiveAdversarialReply \/
+  AnchorAuthenticatedSuccessor \/ PublishCatalog \/ ReportSuccess \/
+  ExternalAdvance \/ ServeAnyBranch \/ SelectRecoveryCandidate \/
   MergeProvedRecovery \/ RejectUnprovedRecovery \/ ClientEvaluate
 
 TypeOK ==
@@ -133,6 +181,9 @@ TypeOK ==
   /\ checkpoint \in live \cup {Null}
   /\ pending \in Nodes \cup {Null}
   /\ preparedParent \in live \cup {Null}
+  /\ preparedRequest \in Nodes \cup {Null}
+  /\ phase \in {"none", "prepared", "anchored"}
+  /\ reply \in {"none", "accepted", "rejected", "lost", "malformed"}
   /\ anchored \subseteq live
   /\ published \subseteq live
   /\ reported \subseteq live
@@ -147,11 +198,23 @@ ReportedSuccessIsDurable ==
 AcceptedCheckpointIsExactAncestor ==
   accepted[3] => accepted[2] = Null \/ accepted[2] \in Ancestors(accepted[1])
 
-PendingAcceptedCASIsAnchored ==
-  pending \in live => pending \in anchored
+PendingBindsExactRequest ==
+  pending # Null => /\ preparedParent # Null
+                     /\ preparedRequest = pending
+                     /\ phase # "none"
+
+AnchoredPendingIsDurable ==
+  phase = "anchored" => /\ pending \in anchored
+                         /\ checkpoint = pending
+
+ReplyCannotErasePrepared ==
+  phase = "prepared" /\ reply # "none" =>
+    /\ pending # Null
+    /\ preparedRequest = pending
 
 Safety == TypeOK /\ ReportedSuccessIsDurable /\
-          AcceptedCheckpointIsExactAncestor /\ PendingAcceptedCASIsAnchored
+          AcceptedCheckpointIsExactAncestor /\ PendingBindsExactRequest /\
+          AnchoredPendingIsDurable /\ ReplyCannotErasePrepared
 
 Spec == Init /\ [][Next]_vars
 

@@ -1,0 +1,3 @@
+fmt=127
+test=127
+clippy=127

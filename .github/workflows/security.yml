@@ -42,10 +42,12 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 
-      - name: Execute and compare the v9 security model
+      - name: Execute and compare the v10 security models
         run: |
-          ./formal/fubix-v9-executable-model.py > "$RUNNER_TEMP/fubix-v9-model-output.txt"
-          diff -u docs/fubix-v9-executable-model-output.txt "$RUNNER_TEMP/fubix-v9-model-output.txt"
+          ./formal/fubix-v10-executable-model.py > "$RUNNER_TEMP/fubix-v10-model-output.txt"
+          diff -u docs/fubix-v10-executable-model-output.txt "$RUNNER_TEMP/fubix-v10-model-output.txt"
+          ./formal/fubix_v10_false_rejection_journal_model.py > "$RUNNER_TEMP/fubix-v10-false-rejection-output.txt"
+          diff -u docs/fubix-v10-false-rejection-journal-checked-output.txt "$RUNNER_TEMP/fubix-v10-false-rejection-output.txt"
           ./scripts/verify-tla-model.sh
 
       - name: Execute the proof-carrying authorization model
@@ -117,7 +119,7 @@ jobs:
       - name: Publish binaries and SBOMs from this run
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v8.0.1
         with:
-          name: fubix-v9-${{ github.sha }}
+          name: fubix-v10-${{ github.sha }}
           path: dist/
           if-no-files-found: error
 
@@ -152,7 +154,7 @@ jobs:
       - name: Upload independent rebuild
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v8.0.1
         with:
-          name: fubix-v9-rebuild-${{ matrix.builder }}
+          name: fubix-v10-rebuild-${{ matrix.builder }}
           path: dist/
           if-no-files-found: error
 
@@ -166,13 +168,13 @@ jobs:
       - name: Download rebuild one
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v8.0.0
         with:
-          name: fubix-v9-rebuild-one
+          name: fubix-v10-rebuild-one
           path: rebuilds/one
 
       - name: Download rebuild two
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v8.0.0
         with:
-          name: fubix-v9-rebuild-two
+          name: fubix-v10-rebuild-two
           path: rebuilds/two
 
       - name: Require byte-identical complete release trees

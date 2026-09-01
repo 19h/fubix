@@ -1,0 +1,7 @@
+protocol-v7 stale permit after repair
+permit lineage: 0
+current repair lineage: 1
+vulnerable store accepted reattachment: True
+clean client accepted stale child: False
+Head advanced after repair: True
+corrected store accepted: False

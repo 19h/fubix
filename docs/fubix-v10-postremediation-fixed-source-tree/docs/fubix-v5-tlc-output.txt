@@ -1,0 +1,16 @@
+Fubix v5 bounded TLA+ model check
+Date: 2026-08-28
+Runner: scripts/verify-tla-model.sh
+Tool artifact: TLA+ release v1.8.0 tla2tools.jar
+Tool SHA-256: eabd140a70f49eb9305a3bd3f3df944eddf87e5a90d329789085f8953a80533a
+Reported TLC version: 2026.08.21.155922 (rev: 9787e65)
+Model/config: formal/FubixV5.tla, formal/FubixV5.cfg
+
+Model checking completed. No error has been found.
+1,324,934 states generated; 92,490 distinct states; 0 states left on queue.
+Complete-state-graph depth: 10.
+
+The finite config permits every modeled action class and nondeterministic value,
+while ModelBound limits nonce claims, changed-command rejections, purge
+authorizations, and deletions to one representative instance apiece. This is
+local bounded-model evidence, not an independent audit or unbounded proof.

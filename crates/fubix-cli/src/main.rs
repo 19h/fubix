@@ -828,7 +828,6 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
     }
     let mut drop = open_mutating_drop(context, link).await?;
     drop.purge_history().await?;
-    context.finish_mutations().await?;
     println!("Revision history cryptographically shredded on this service.");
     println!(
         "{}",
@@ -852,31 +851,42 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
     let scope = capability.scope;
     let persona = context.persona(scope)?;
     let mut local = context.local()?;
-    let mut shelf = context.load_shelf(&mut local)?;
+    let shelf = context.load_shelf(&mut local)?;
     let pending: Vec<_> = local
         .pending_mutations()?
         .into_iter()
         .filter(|mutation| mutation.scope == scope)
         .collect();
-    let mut checkpoints: Vec<_> = shelf
+    if pending.len() > 1 {
+        return Err(fubix_client::ClientError::LocalState(
+            "multiple pending Head mutations exist for one Drop".into(),
+        )
+        .into());
+    }
+    let checkpoints: Vec<_> = shelf
         .get(scope)
         .and_then(|entry| entry.checkpoint.clone())
         .into_iter()
         .collect();
-    checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
-    let mut deletion =
-        Drop::open_for_deletion(&context.session, capability, persona, checkpoints).await?;
-    for mutation in &pending {
-        local.anchor_mutation(
-            mutation,
-            context.profile(),
-            Some(context.recovery_key()?.roots()),
-        )?;
+    std::mem::drop(local);
+    if let Some(mutation) = pending.first().cloned() {
+        let mut drop = Drop::open_reconciling_mutation(
+            &context.session,
+            capability,
+            persona,
+            checkpoints,
+            Some(mutation),
+            Some(context.mutation_journal()?),
+        )
+        .await?;
+        drop.delete().await?;
+    } else {
+        let mut deletion =
+            Drop::open_for_deletion(&context.session, capability, persona, checkpoints).await?;
+        deletion.delete().await?;
     }
-    deletion.delete().await?;
-    if !pending.is_empty() {
-        shelf = context.load_shelf(&mut local)?;
-    }
+    let mut local = context.local()?;
+    let mut shelf = context.load_shelf(&mut local)?;
     shelf.forget(scope);
     context.save_shelf(&local, &mut shelf).await?;
     for mutation in pending {
@@ -1276,7 +1286,7 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
 
     let mut local = context.local()?;
     let mut shelf = context.load_shelf(&mut local)?;
-    let mut checkpoints: Vec<_> = shelf
+    let checkpoints: Vec<_> = shelf
         .get(capability.scope)
         .and_then(|entry| entry.checkpoint.clone())
         .into_iter()
@@ -1286,33 +1296,34 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
         .into_iter()
         .filter(|mutation| mutation.scope == capability.scope)
         .collect();
-    checkpoints.extend(pending.iter().map(|mutation| mutation.successor.clone()));
-    let mut drop = Drop::open_checked_many(&context.session, capability, persona, checkpoints)
-        .await
-        .map_err(CliError::from)?;
-    // A prepared mutation survived a crash. The open above proved that the
-    // served Head is its exact successor or descendant before we promote it.
-    for mutation in &pending {
-        local.anchor_mutation(
-            mutation,
-            context.profile(),
-            Some(context.recovery_key()?.roots()),
-        )?;
+    if pending.len() > 1 {
+        return Err(fubix_client::ClientError::LocalState(
+            "multiple pending Head mutations exist for one Drop".into(),
+        )
+        .into());
     }
-    if !pending.is_empty() {
-        shelf = context.load_shelf(&mut local)?;
-    }
+    let has_pending = !pending.is_empty();
+    std::mem::drop(local);
+    let mut drop = Drop::open_reconciling_mutation(
+        &context.session,
+        capability,
+        persona,
+        checkpoints,
+        pending.into_iter().next(),
+        has_pending
+            .then(|| context.mutation_journal())
+            .transpose()?,
+    )
+    .await
+    .map_err(CliError::from)?;
+    let mut local = context.local()?;
+    shelf = context.load_shelf(&mut local)?;
     // The old checkpoint was enforced before `open_checked` traversed history;
     // record and persist the new one before exposing the Drop to the command.
-    shelf.record(
-        drop.capability(),
-        drop.head(),
-        drop.head_manifest()?,
-        context.now(),
-    )?;
+    shelf.record_authenticated(&drop.authenticated_observation()?, context.now())?;
     local.save_shelf(&shelf)?;
     std::mem::drop(local);
-    if !pending.is_empty() {
+    if has_pending {
         // Crash reconciliation is not complete until the exact proved
         // successor is recoverably published and its intent is cleared.
         context.finish_mutations().await?;
@@ -1463,6 +1474,19 @@ mod tests {
         assert!(statement.contains("this service"));
         assert!(statement.contains("does not reach"));
         assert!(statement.contains("backups"));
+    }
+
+    /// F10-04: purge has no Head CAS and therefore must never finalize the Head
+    /// mutation journal. Its service acknowledgement is its own completion
+    /// boundary.
+    #[test]
+    fn purge_does_not_finalize_a_head_mutation() {
+        let source = include_str!("main.rs");
+        let body = source
+            .split_once("async fn purge(")
+            .and_then(|(_, rest)| rest.split_once("async fn remove(").map(|(body, _)| body))
+            .expect("purge and remove functions must remain auditable");
+        assert!(!body.contains("finish_mutations"));
     }
 
     #[test]

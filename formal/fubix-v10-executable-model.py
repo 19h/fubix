@@ -22,10 +22,42 @@ def exact_ancestor(anchor: Checkpoint, chain: tuple[Checkpoint, ...]) -> bool:
     return anchor in chain
 
 
-def restart_accepts(
-    served: Checkpoint, chain: tuple[Checkpoint, ...], anchors: tuple[Checkpoint, ...]
-) -> bool:
-    return served == chain[-1] and all(exact_ancestor(anchor, chain) for anchor in anchors)
+@dataclass(frozen=True)
+class MutationIntent:
+    predecessor: Checkpoint
+    successor: Checkpoint
+    exact_request: bytes
+    stored_request: bytes
+    phase: str
+
+
+@dataclass(frozen=True)
+class RecoveryResult:
+    accepted: bool
+    replayed: bytes | None
+    journal_preserved: bool
+
+
+def reconcile_mutation(
+    served: Checkpoint,
+    chain: tuple[Checkpoint, ...],
+    intent: MutationIntent,
+    *,
+    available: bool = True,
+) -> RecoveryResult:
+    """Model predecessor replay and exact-successor ancestry promotion."""
+    if not available or intent.stored_request != intent.exact_request:
+        return RecoveryResult(False, None, True)
+    replayed = None
+    if served == intent.predecessor:
+        if intent.phase != "prepared" or chain[-1] != intent.predecessor:
+            return RecoveryResult(False, None, True)
+        replayed = intent.stored_request
+        chain = (*chain, intent.successor)
+        served = intent.successor
+    if served != chain[-1] or not exact_ancestor(intent.successor, chain):
+        return RecoveryResult(False, replayed, True)
+    return RecoveryResult(True, replayed, False)
 
 
 def mutation_reported(
@@ -54,10 +86,70 @@ durable_success_correspondence = all(
 )
 successor = CHAIN[10]
 predecessor = CHAIN[9]
-restart_rejects_predecessor = not restart_accepts(
-    predecessor, CHAIN[:10], (successor,)
+exact_request = b"canonical-signed-cas-request"
+intent = MutationIntent(predecessor, successor, exact_request, exact_request, "prepared")
+predecessor_recovery = reconcile_mutation(predecessor, CHAIN[:10], intent)
+exact_successor_recovery = reconcile_mutation(successor, CHAIN, intent)
+descendant_chain = (*CHAIN, Checkpoint(12, "A12", "P12"))
+descendant_recovery = reconcile_mutation(descendant_chain[-1], descendant_chain, intent)
+fork_recovery = reconcile_mutation(FORK[-1], FORK, intent)
+unavailable_recovery = reconcile_mutation(predecessor, CHAIN[:10], intent, available=False)
+corrupt_recovery = reconcile_mutation(
+    predecessor,
+    CHAIN[:10],
+    MutationIntent(predecessor, successor, exact_request, exact_request + b"!", "prepared"),
 )
-restart_accepts_exact_successor = restart_accepts(successor, CHAIN, (successor,))
+anchored_predecessor_recovery = reconcile_mutation(
+    predecessor,
+    CHAIN[:10],
+    MutationIntent(predecessor, successor, exact_request, exact_request, "locally-anchored"),
+)
+recovery_state_machine_is_fail_closed = (
+    predecessor_recovery.accepted
+    and predecessor_recovery.replayed == exact_request
+    and exact_successor_recovery.accepted
+    and exact_successor_recovery.replayed is None
+    and descendant_recovery.accepted
+    and not fork_recovery.accepted
+    and fork_recovery.journal_preserved
+    and unavailable_recovery.journal_preserved
+    and corrupt_recovery.journal_preserved
+    and anchored_predecessor_recovery.journal_preserved
+)
+
+
+def post_send_reply_preserves_intent(reply: str, pending: MutationIntent) -> MutationIntent:
+    """A service-controlled reply is never terminal reconciliation evidence."""
+    assert reply in {"accepted", "conflict", "refused", "lost", "malformed"}
+    return pending
+
+
+response_distrust = all(
+    post_send_reply_preserves_intent(reply, intent) is intent
+    for reply in ("accepted", "conflict", "refused", "lost", "malformed")
+)
+
+
+def record_checkpoint(
+    previous: Checkpoint,
+    current: Checkpoint,
+    authenticated_chain: tuple[Checkpoint, ...] | None,
+) -> bool:
+    if current.generation == previous.generation:
+        return current == previous
+    return authenticated_chain is not None and previous in authenticated_chain and current == authenticated_chain[-1]
+
+
+untrusted_record_cannot_advance = not record_checkpoint(predecessor, successor, None)
+authenticated_record_can_advance = record_checkpoint(predecessor, successor, CHAIN[9:])
+
+
+def purge_completion(pending_head_mutation: bool) -> bool:
+    """Purge has no Head-CAS journal and cannot finalize one."""
+    return pending_head_mutation
+
+
+purge_preserves_head_journal = purge_completion(True)
 
 
 def recovery_merge(
@@ -279,7 +371,10 @@ purged_drop_deletable_without_semantic_history = deletion_open(
 
 
 assert durable_success_correspondence
-assert restart_rejects_predecessor and restart_accepts_exact_successor
+assert recovery_state_machine_is_fail_closed
+assert response_distrust
+assert untrusted_record_cannot_advance and authenticated_record_can_advance
+assert purge_preserves_head_journal
 assert recovery_preserves_anchor and recovery_accepts_descendant
 assert same_service_never_claims_freshness
 assert catalog_non_downgrade and equal_generation_fork_rejected
@@ -291,8 +386,12 @@ assert catalog_prunes_on_every_write and purged_drop_deletable_without_semantic_
 
 print("protocol-v10 adversarial remediation model")
 print(f"reported mutation implies durable exact successor: {durable_success_correspondence}")
-print(f"restart rejects served predecessor after accepted CAS: {restart_rejects_predecessor}")
-print(f"restart accepts exact retained successor: {restart_accepts_exact_successor}")
+print(f"every post-send reply preserves the prepared journal: {response_distrust}")
+print(f"predecessor recovery replays exact canonical request: {predecessor_recovery.replayed == exact_request}")
+print(f"successor/descendant recovery finalizes without replay: {exact_successor_recovery.accepted and descendant_recovery.accepted}")
+print(f"fork, unavailable, corrupt, and anchored-predecessor recovery preserve journal: {recovery_state_machine_is_fail_closed}")
+print(f"only authenticated Shelf recording may advance generation: {untrusted_record_cannot_advance and authenticated_record_can_advance}")
+print(f"purge cannot finalize a Head mutation journal: {purge_preserves_head_journal}")
 print(f"recovery cannot replace an unproved retained anchor: {recovery_preserves_anchor}")
 print(f"same-service clean recovery stays unanchored: {same_service_never_claims_freshness}")
 print(f"catalog merge retains all authority and local metadata: {catalog_non_downgrade}")

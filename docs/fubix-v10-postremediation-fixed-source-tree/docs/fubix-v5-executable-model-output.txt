@@ -1,0 +1,7 @@
+commitment fields covered: 20/20; same-nonce mutations rejected: 19/19
+foreign delete after accepted nonce: rejected; victim present
+epoch cutover: scoped loaded 2 current objects; root loaded all 3
+visibility: floor snapshot preserved; Grant/Persona/context mutations rejected
+revocation: revoked Grant cannot authorize a later child or event
+malicious server: pinned rollback detected; clean-client rollback remains external (clean_client_detects=False)
+RESULT: all modeled v5 safety invariants hold

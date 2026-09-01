@@ -1,0 +1,6 @@
+/target/
+/dendrite-data/
+/downloads/
+*.torrent
+*.zip
+fubix-data/

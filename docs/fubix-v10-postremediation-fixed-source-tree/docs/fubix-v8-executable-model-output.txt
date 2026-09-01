@@ -1,0 +1,10 @@
+protocol-v8 adversarial transition model
+candidate states checked: 147456
+server-accepted states: 64
+server accepted with pinned genesis => clean client accepted: true
+writer/server genesis substitution rejected by clean client: true
+v7 epoch substitution rejected: true
+v7 authority laundering rejected: true
+v7 stale repair permit rejected: true
+v7 stale repair view rejected: true
+repair invalidates every prior-lineage permit: true

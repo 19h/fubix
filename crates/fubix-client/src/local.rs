@@ -46,7 +46,7 @@ use crate::shelf::{Shelf, ShelfProfile};
 const STATE: TableDefinition<'static, &str, &[u8]> = TableDefinition::new("state");
 /// Journal entries, keyed by operation identifier.
 const JOURNAL: TableDefinition<'static, &[u8; 16], &[u8]> = TableDefinition::new("journal");
-/// Exact expected successors, keyed by their signed request nonce.
+/// Exact signed CAS requests and expected successors, keyed by request nonce.
 const MUTATIONS: TableDefinition<'static, &[u8; 16], &[u8]> =
     TableDefinition::new("pending_mutations");
 
@@ -223,13 +223,6 @@ impl MutationJournal for FileMutationJournal {
                 .anchor_mutation(mutation, self.profile, self.roots.clone())
         })
     }
-
-    fn rejected<'a>(
-        &'a self,
-        mutation: &'a PendingMutation,
-    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + 'a>> {
-        Box::pin(async move { self.open()?.complete_mutation(mutation.request_nonce) })
-    }
 }
 
 fn seal_mutation(key: &SymmetricKey, mutation: &PendingMutation) -> Result<Vec<u8>> {
@@ -312,10 +305,28 @@ impl LocalStore {
             .database
             .begin_write()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
-        txn.open_table(MUTATIONS)
-            .map_err(|error| ClientError::LocalState(error.to_string()))?
-            .insert(mutation.request_nonce.as_bytes(), sealed.as_slice())
-            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        {
+            let mut table = txn
+                .open_table(MUTATIONS)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            for row in table
+                .iter()
+                .map_err(|error| ClientError::LocalState(error.to_string()))?
+            {
+                let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+                let existing = open_mutation(&self.key, value.value())?;
+                if existing.scope == mutation.scope
+                    && existing.request_nonce != mutation.request_nonce
+                {
+                    return Err(ClientError::LocalState(
+                        "another Head mutation is already pending for this Drop".into(),
+                    ));
+                }
+            }
+            table
+                .insert(mutation.request_nonce.as_bytes(), sealed.as_slice())
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        }
         txn.commit()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
         Ok(())
@@ -634,13 +645,22 @@ mod tests {
             observed_at: NOW,
             witness_tree_heads: Vec::new(),
         };
+        let predecessor = Checkpoint {
+            generation: 6,
+            manifest_digest: Digest::from_bytes([0x21; 32]),
+            authority_commitment: Digest::from_bytes([0x22; 32]),
+            absolute_max_expiry: successor.absolute_max_expiry,
+            observed_at: NOW,
+            witness_tree_heads: Vec::new(),
+        };
         let mutation = PendingMutation::new(
             RequestNonce::from_bytes([0x33; 16]),
             "edit",
             &capability,
-            None,
+            Some(predecessor),
             successor.clone(),
             NOW.saturating_add(fubix_proto::time::Duration::from_days(30)),
+            Vec::new(),
         );
         let mut store = store(&directory, 1);
 
@@ -649,6 +669,18 @@ mod tests {
             store.pending_mutations().unwrap()[0].phase,
             MutationPhase::Prepared
         );
+        let mut competing = mutation.clone();
+        competing.request_nonce = RequestNonce::from_bytes([0x34; 16]);
+        assert!(matches!(
+            store.prepare_mutation(&competing),
+            Err(ClientError::LocalState(message))
+                if message.contains("already pending")
+        ));
+        store
+            .anchor_mutation(&mutation, ShelfProfile::LocalOnly, Some(recovery.roots()))
+            .unwrap();
+        // A crash after the Shelf write but before journal cleanup re-enters the
+        // same boundary. Exact-successor anchoring must be idempotent.
         store
             .anchor_mutation(&mutation, ShelfProfile::LocalOnly, Some(recovery.roots()))
             .unwrap();

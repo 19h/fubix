@@ -1,0 +1,10 @@
+vulnerable reply: REJECTED_CONFLICT
+server committed successor: True
+vulnerable journal retained: False
+successor recoverably anchored: False
+fixed reply: REJECTED_CONFLICT
+fixed journal retained after rejection: True
+fixed reconciliation: anchored-successor
+fixed successor anchored: True
+vulnerable authority substitution: True
+fixed preserves caller authority: True

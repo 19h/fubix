@@ -1,0 +1,7 @@
+v6 Grant-evidence model
+fabricated Persona acceptance verifies: True
+recipient API private-key control proven: False
+same Invitation links Drop A and Drop B: True
+expired original Invitation rejected from persisted evidence: False
+Group-Ambiguous Grant installable: False
+Unattributed Grant installable: False

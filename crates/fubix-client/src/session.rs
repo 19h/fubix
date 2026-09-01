@@ -13,6 +13,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fubix_proto::codec::{Decode, Encode};
 use fubix_proto::crypto::{Digest, SigningKey, pow};
 use fubix_proto::ids::{GrantId, Locator, RequestNonce};
 use fubix_proto::objects::{ObjectKind, SealedObject};
@@ -26,7 +27,48 @@ use fubix_proto::wire::{
 };
 
 use crate::error::{ClientError, Result};
-use crate::transport::{NetworkProfile, Transport, call, exchange};
+use crate::transport::{NetworkProfile, Transport, call, call_canonical, exchange};
+
+/// One fully signed CAS request together with its exact canonical wire bytes.
+///
+/// The canonical bytes, rather than merely the nonce and intended successor,
+/// are the unit persisted by the mutation journal and replayed after a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCas {
+    request: CasRequest,
+    canonical: Vec<u8>,
+}
+
+impl PreparedCas {
+    /// Reconstructs a prepared request from crash-surviving canonical bytes.
+    pub fn from_canonical(canonical: &[u8]) -> Result<Self> {
+        if canonical.len() > fubix_proto::wire::MAX_FRAME {
+            return Err(ClientError::Verification(
+                "prepared CAS request exceeds the protocol frame limit".into(),
+            ));
+        }
+        let request = CasRequest::from_canonical(canonical)
+            .map_err(|_| ClientError::LocalState("prepared CAS request is malformed".into()))?;
+        if request.to_canonical() != canonical {
+            return Err(ClientError::LocalState(
+                "prepared CAS request is not canonical".into(),
+            ));
+        }
+        Ok(Self {
+            request,
+            canonical: canonical.to_vec(),
+        })
+    }
+
+    /// Exact unpadded canonical bytes to persist before the request is sent.
+    pub fn canonical(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    pub(crate) const fn request(&self) -> &CasRequest {
+        &self.request
+    }
+}
 
 /// Where the client's notion of "now" comes from.
 ///
@@ -239,8 +281,9 @@ impl Session {
 
     /// Replaces a mutable object using a caller-retained request nonce.
     ///
-    /// Durable mutation journals use this form so the exact request identity is
-    /// recorded before the service can linearize it.
+    /// This compatibility wrapper prepares canonical bytes and submits them.
+    /// Durable mutation code uses the separate prepare/submit methods so the
+    /// complete request is recorded before the service can linearize it.
     #[expect(
         clippy::too_many_arguments,
         reason = "a signed mutation binds its full context and durable request identity"
@@ -258,6 +301,39 @@ impl Session {
         requested_expiry: Timestamp,
         request_nonce: RequestNonce,
     ) -> Result<Accepted> {
+        let prepared = self.prepare_compare_and_swap_with_nonce(
+            operation,
+            locator,
+            expected_generation,
+            expected_manifest,
+            payload,
+            authorities,
+            signer,
+            grant,
+            requested_expiry,
+            request_nonce,
+        );
+        self.submit_prepared_compare_and_swap(&prepared).await
+    }
+
+    /// Builds and signs the exact CAS request without sending it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a signed mutation binds its full context and durable request identity"
+    )]
+    pub fn prepare_compare_and_swap_with_nonce(
+        &self,
+        operation: Operation,
+        locator: Locator,
+        expected_generation: u64,
+        expected_manifest: Option<Digest>,
+        payload: SealedObject,
+        authorities: Option<Vec<ServerAuthority>>,
+        signer: &SigningKey,
+        grant: GrantId,
+        requested_expiry: Timestamp,
+        request_nonce: RequestNonce,
+    ) -> PreparedCas {
         let body = fubix_proto::codec::Encode::to_canonical(&payload);
         let context = RequestContext {
             protocol_version: PROTOCOL_VERSION,
@@ -279,7 +355,18 @@ impl Session {
             payload,
             authorities,
         };
-        accepted(call(self.transport.as_ref(), endpoint::CAS, &request).await?)
+        let canonical = request.to_canonical();
+        PreparedCas { request, canonical }
+    }
+
+    /// Submits a prepared request without changing any signed byte.
+    pub async fn submit_prepared_compare_and_swap(
+        &self,
+        prepared: &PreparedCas,
+    ) -> Result<Accepted> {
+        accepted(
+            call_canonical(self.transport.as_ref(), endpoint::CAS, prepared.canonical()).await?,
+        )
     }
 
     /// Purges ciphertext, or deletes objects outright.

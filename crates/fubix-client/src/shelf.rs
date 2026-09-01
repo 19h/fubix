@@ -209,6 +209,16 @@ impl Shelf {
             return Ok(());
         }
         self.verify_observation(head, manifest, capability.scope)?;
+        self.record_verified(capability, head, manifest, now)
+    }
+
+    fn record_verified(
+        &mut self,
+        capability: &Capability,
+        head: &HeadState,
+        manifest: Digest,
+        now: Timestamp,
+    ) -> Result<()> {
         let head_locator = capability.head_locator()?;
         let checkpoint = Some(Self::checkpoint(head, manifest, now));
         let authority = catalog_authority(capability);
@@ -265,6 +275,35 @@ impl Shelf {
         self.entries.insert(capability.scope, descriptor);
         self.mark_dirty(capability.scope, created_at);
         Ok(())
+    }
+
+    /// Records a Head whose exact authorization lineage was authenticated while
+    /// it was opened. Unlike [`Self::record`], this path may advance to a higher
+    /// generation, but only after proving the retained checkpoint is an exact
+    /// ancestor.
+    pub fn record_authenticated(
+        &mut self,
+        observation: &crate::drop::AuthenticatedObservation,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self.profile == ShelfProfile::Ephemeral {
+            return Ok(());
+        }
+        let scope = observation.capability.scope;
+        if let Some(previous) = self
+            .entries
+            .get(&scope)
+            .and_then(|entry| entry.checkpoint.as_ref())
+        {
+            Self::verify_checkpoint_floor(&observation.head, observation.manifest, previous)?;
+            observation.authenticates_checkpoint(previous)?;
+        }
+        self.record_verified(
+            &observation.capability,
+            &observation.head,
+            observation.manifest,
+            now,
+        )
     }
 
     /// Updates the local checkpoint after observing a Head.
@@ -386,27 +425,7 @@ impl Shelf {
         drop: &crate::drop::Drop<'_>,
         now: Timestamp,
     ) -> Result<()> {
-        let scope = drop.capability().scope;
-        let manifest = drop.head_manifest()?;
-        if let Some(previous) = self
-            .entries
-            .get(&scope)
-            .and_then(|entry| entry.checkpoint.as_ref())
-        {
-            Self::verify_checkpoint_floor(drop.head(), manifest, previous)?;
-            drop.authenticates_checkpoint(previous)?;
-        }
-        let Some(entry) = self.entries.get_mut(&scope) else {
-            return Ok(());
-        };
-        entry.expiry = drop.head().expiry;
-        entry.checkpoint = Some(Self::checkpoint(drop.head(), manifest, now));
-        if !drop.head().witnesses.is_empty() {
-            entry.freshness = CheckpointFreshness::WitnessAnchored;
-        }
-        let created_at = entry.created_at;
-        self.mark_dirty(scope, created_at);
-        Ok(())
+        self.record_authenticated(&drop.authenticated_observation()?, now)
     }
 
     fn checkpoint(head: &HeadState, manifest: Digest, now: Timestamp) -> Checkpoint {
@@ -600,7 +619,7 @@ impl Shelf {
                     freshness,
                 },
             );
-            self.record(drop.capability(), drop.head(), drop.head_manifest()?, now)?;
+            self.record_authenticated(&drop.authenticated_observation()?, now)?;
             let entry = self
                 .entries
                 .get_mut(&incoming.scope)
@@ -622,45 +641,75 @@ impl Shelf {
         if capability.scope != mutation.scope {
             return Err(ClientError::Tampered);
         }
-        if let Some(existing) = self.entries.get(&mutation.scope)
-            && let (Some(current), Some(predecessor)) =
-                (existing.checkpoint.as_ref(), mutation.predecessor.as_ref())
-        {
-            reject_equal_generation_fork(current, predecessor)?;
-            if current.generation > predecessor.generation {
-                return Err(ClientError::Verification(
-                    "mutation journal predecessor is older than the durable Shelf anchor".into(),
-                ));
+        let authority = catalog_authority(&capability);
+        let existing = self.entries.get(&mutation.scope).cloned();
+        let head_locator = capability.head_locator()?;
+        if let Some(existing) = &existing {
+            if existing.head_locator != head_locator
+                || existing.absolute_max_expiry != mutation.successor.absolute_max_expiry
+            {
+                return Err(ClientError::Tampered);
+            }
+            if let Some(current) = &existing.checkpoint {
+                if current.absolute_max_expiry != mutation.successor.absolute_max_expiry {
+                    return Err(ClientError::Tampered);
+                }
+                if let Some(predecessor) = &mutation.predecessor {
+                    reject_equal_generation_fork(current, predecessor)?;
+                }
+                reject_equal_generation_fork(current, &mutation.successor)?;
             }
         }
-        let authority = catalog_authority(&capability);
-        let created_at = creation_time(mutation.successor.absolute_max_expiry);
-        let existing = self.entries.get(&mutation.scope).cloned();
+        let preserve_current = existing
+            .as_ref()
+            .and_then(|entry| entry.checkpoint.as_ref())
+            .is_some_and(|current| current.generation >= mutation.successor.generation);
+        let created_at = existing.as_ref().map_or_else(
+            || creation_time(mutation.successor.absolute_max_expiry),
+            |entry| entry.created_at,
+        );
         let authorities = merge_authorities(
             existing
                 .as_ref()
                 .map_or_else(Vec::new, |entry| entry.authorities.clone()),
             core::iter::once(authority),
             mutation.scope,
-            capability.head_locator()?,
+            head_locator,
         )?;
         self.entries.insert(
             mutation.scope,
             CatalogDescriptor {
                 scope: mutation.scope,
-                head_locator: capability.head_locator()?,
+                head_locator,
                 authorities,
                 title: existing.as_ref().and_then(|entry| entry.title.clone()),
                 tags: existing
                     .as_ref()
                     .map_or_else(Vec::new, |entry| entry.tags.clone()),
                 created_at,
-                expiry: mutation.expiry,
+                expiry: if preserve_current {
+                    existing
+                        .as_ref()
+                        .map_or(mutation.expiry, |entry| entry.expiry)
+                } else {
+                    mutation.expiry
+                },
                 absolute_max_expiry: mutation.successor.absolute_max_expiry,
-                checkpoint: Some(mutation.successor.clone()),
+                checkpoint: if preserve_current {
+                    existing.as_ref().and_then(|entry| entry.checkpoint.clone())
+                } else {
+                    Some(mutation.successor.clone())
+                },
                 recovery_checkpoints: existing
-                    .map_or_else(Vec::new, |entry| entry.recovery_checkpoints),
-                freshness: if mutation.successor.witness_tree_heads.is_empty() {
+                    .as_ref()
+                    .map_or_else(Vec::new, |entry| entry.recovery_checkpoints.clone()),
+                freshness: if preserve_current {
+                    existing
+                        .as_ref()
+                        .map_or(CheckpointFreshness::RollbackAnchored, |entry| {
+                            entry.freshness
+                        })
+                } else if mutation.successor.witness_tree_heads.is_empty() {
                     CheckpointFreshness::RollbackAnchored
                 } else {
                     CheckpointFreshness::WitnessAnchored
@@ -1058,7 +1107,7 @@ impl Shelf {
                     "no recovered capability authenticated the catalog entry".into(),
                 )
             })?;
-            self.record(drop.capability(), drop.head(), drop.head_manifest()?, now)?;
+            self.record_authenticated(&drop.authenticated_observation()?, now)?;
             if let Some(entry) = self.entries.get_mut(&scope)
                 && entry.freshness != CheckpointFreshness::WitnessAnchored
             {

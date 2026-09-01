@@ -1,0 +1,243 @@
+===== archive_sha256 (exit 0) =====
+18882ae2db47d2ea0feef29e0265f1c064cf542ada787198600225fafc1b56c7  /mnt/data/asd2(1).zip
+
+===== python_version (exit 0) =====
+Python 3.13.5
+
+===== rustc_version (exit 127) =====
+[Errno 2] No such file or directory: 'rustc'
+===== cargo_version (exit 127) =====
+[Errno 2] No such file or directory: 'cargo'
+===== py_compile:docs/fubix-nonce-reuse-probe.py (exit 0) =====
+
+===== py_compile:docs/fubix-v3-head-splice-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v4-epoch-visibility-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v4-nonce-confusion-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v4-state-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v5-authority-divergence-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v5-history-pruning-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v5-liveness-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v5-release-quorum-toctou-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v6-grant-evidence-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v6-resource-deletion-model.py (exit 0) =====
+
+===== py_compile:docs/fubix-v6-transition-semantic-mismatch-model.py (exit 0) =====
+
+===== py_compile:formal/fubix-v5-executable-model.py (exit 0) =====
+
+===== py_compile:formal/fubix-v6-executable-model.py (exit 0) =====
+
+===== py_compile:formal/fubix-v7-executable-model.py (exit 0) =====
+
+===== py_compile:scripts/test-release-verification.py (exit 0) =====
+
+===== py_compile:scripts/verify-release.py (exit 0) =====
+
+===== py_compile:scripts/verify-trusted-release.py (exit 0) =====
+
+===== py_compile:scripts/write-release-manifest.py (exit 0) =====
+
+===== node_check:mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_bundle.js (exit 0) =====
+
+===== node_check:mockup/ds-base.js (exit 0) =====
+
+===== node_check:mockup/support.js (exit 0) =====
+
+===== node_check:web/app.js (exit 0) =====
+
+===== bash_n:scripts/build-web.sh (exit 0) =====
+
+===== bash_n:scripts/reproducible-build.sh (exit 0) =====
+
+===== bash_n:scripts/sign-release.sh (exit 0) =====
+
+===== bash_n:scripts/stage-release.sh (exit 0) =====
+
+===== bash_n:scripts/verify-tla-model.sh (exit 0) =====
+
+===== execute:docs/fubix-v3-head-splice-model.py (exit 0) =====
+VULNERABLE VERIFIER ACCEPTED A FRANKENSTATE
+{
+  "content": {
+    "head": "revision-11"
+  },
+  "expiry": {
+    "unix": 2000000000
+  },
+  "policy": {
+    "delegate_A_revoked": false
+  },
+  "visibility": {
+    "revision-1-hidden": false
+  }
+}
+BOUND VERIFIER REJECTED THE SPLICE: manifest/cell mismatch
+
+===== execute:docs/fubix-v4-epoch-visibility-model.py (exit 0) =====
+fubix v4 scoped-epoch loading
+immediately after rotate, Head still selects epoch-0 tip: FAILS as expected (missing epoch 0 for revision r0)
+first epoch-1 patch follows epoch-0 parent: FAILS as expected (missing epoch 0 for revision r0)
+even an epoch-1 full snapshot still traverses epoch-0 parent: FAILS as expected (missing epoch 0 for revision r0)
+
+fubix v4 visibility loading
+full-root holder opens pre-rotation visibility event after rotate: FAILS as expected (visibility v0 epoch 0 != current Head epoch 1)
+new event chains to old event and eventually rejects old epoch: FAILS as expected (visibility v0 epoch 0 != current Head epoch 1)
+
+authenticated cutover reference behavior
+current-epoch-only reader loaded: ('r1-snapshot',)
+
+RESULT: explicit epoch keys alone do not implement future-key redaction; rotation needs an authenticated full-snapshot cutover/history floor, and visibility history needs epoch-correct verification or its own key/cutover scheme.
+
+===== execute:docs/fubix-v4-nonce-confusion-model.py (exit 0) =====
+v4 vulnerable model
+default shards: 8
+victim shard: 6
+attacker locator grind trials: 2
+attacker Create accepted: True
+forged Delete signature valid: False
+forged Delete replay returned accepted: True
+victim Head still present: False
+
+request-bound corrected model
+changed-command same-nonce accepted: False
+victim Head still present: True
+
+substitution check under corrected invariant
+original accepted: True
+same-nonce changed target accepted: False
+
+RESULT: nonce-only outcome caching authorizes a different command; exact request binding closes the modeled confusion.
+
+===== execute:docs/fubix-v4-state-model.py (exit 0) =====
+aggregate splice candidates rejected: 62
+child authorization states checked: 48 (2 accepted)
+shorten/create serializations checked: 2
+INVARIANTS HOLD: no Frankenstate, read-write escalation, Persona substitution, or post-expiry child fetch
+
+===== execute:docs/fubix-v5-authority-divergence-model.py (exit 0) =====
+v5 independently committed authority views
+mismatched encrypted Grant cell and clear ACL accepted: True
+server authorizes Bob: True
+reader sees Mallory: True
+honest reader accepts fetched Head/ACL pair: False
+
+shared canonical authority commitment
+mismatched views accepted: False
+matching views accepted: True
+
+===== execute:docs/fubix-v5-history-pruning-model.py (exit 0) =====
+v5 vulnerable model
+missing selected digest accepted by HeadEdit shape: True
+clean reader can traverse missing selection: False
+parentless reset accepted after genesis: True
+reachable after reset: ['reset']
+silently unreachable prior history: ['r0', 'r1', 'r2']
+merge selecting revision that omits a live branch accepted by shape: True
+
+request-bound transition-permit model
+missing selection accepted: False
+parentless reset accepted: False
+exact one-tip successor accepted: True
+exact all-tip merge accepted: True
+branch-omitting merge accepted: False
+
+===== execute:docs/fubix-v5-liveness-model.py (exit 0) =====
+v5 branch-limit model
+HeadState accepts 17 heads: True
+honest edit can parent all 17: False
+honest merge can parent all 17: False
+epoch cutover can parent all 17: False
+
+v5 post-cutover visibility model
+full-root owner may target old-r1: True
+current-epoch scoped client has old-r1: False
+current scoped loader accepts valid event: False
+loader with authenticated prior-history membership accepts: True
+
+v5 traversal-bound model
+clean client opens 4096 revisions: True
+clean client opens 4097 revisions: False
+
+===== execute:docs/fubix-v5-release-quorum-toctou-model.py (exit 0) =====
+v5 pathname-reopen verifier
+operator one signed A: True
+operator two signed B: True
+mixed-manifest threshold reported satisfied: True
+manifest A actually has 2 signatures: False
+manifest B actually has 2 signatures: False
+
+immutable-snapshot verifier
+snapshot A accepted: False
+snapshot B accepted: False
+
+===== execute:docs/fubix-v6-grant-evidence-model.py (exit 0) =====
+v6 Grant-evidence model
+fabricated Persona acceptance verifies: True
+recipient API private-key control proven: False
+same Invitation links Drop A and Drop B: True
+expired original Invitation rejected from persisted evidence: False
+Group-Ambiguous Grant installable: False
+Unattributed Grant installable: False
+
+===== execute:docs/fubix-v6-resource-deletion-model.py (exit 0) =====
+v6 resource/deletion model
+abandoned history permits: 2048
+persisted history objects: 0
+owner can authorize next revision: False
+events/day to exhaust in 180 days: 11.38
+mean interval to exhaust: 2.11 h
+anchor children omitted by client delete: ['attachment-a1', 'grant-envelope-g1', 'transition-t1']
+omitted active-store child count: 3
+illustrative unmetered attachment bytes: 41943000000
+illustrative certificates from one semantic permit: 10000
+
+===== execute:docs/fubix-v6-transition-semantic-mismatch-model.py (exit 0) =====
+v6 vulnerable semantic-binding model
+server accepted certificate: True
+clean reader accepted decrypted child: False
+Head advanced: True
+ordinary clients can reopen Drop: False
+
+corrected authoritative-semantic-envelope model
+mismatched certificate accepted: False
+
+===== execute:formal/fubix-v5-executable-model.py (exit 0) =====
+commitment fields covered: 20/20; same-nonce mutations rejected: 19/19
+foreign delete after accepted nonce: rejected; victim present
+epoch cutover: scoped loaded 2 current objects; root loaded all 3
+visibility: floor snapshot preserved; Grant/Persona/context mutations rejected
+revocation: revoked Grant cannot authorize a later child or event
+malicious server: pinned rollback detected; clean-client rollback remains external (clean_client_detects=False)
+RESULT: all modeled v5 safety invariants hold
+
+===== execute:formal/fubix-v6-executable-model.py (exit 0) =====
+transition relation: valid edit and 32-tip merge accepted; 5 malicious messages rejected
+cutover visibility: authenticated prior target ignored by scoped current-state view
+authority: manifest ACL equality and complete envelope evidence required; divergent cache ignored
+history budget: object 2049 rejected below traversal bound
+
+===== execute:formal/fubix-v7-executable-model.py (exit 0) =====
+semantic binding: contradictory encrypted topology is replaced by the authoritative public envelope
+observed state: non-repair child parents must exactly match the Head observed when its permit was issued
+repair: controller snapshot quarantines prior history and resets the verification floor
+resources: pending permits are bounded, expire, preserve controller capacity, and allow one active transition per child
+cross-shard expiry: an unconfirmed physical child is durably fenced before its inventory record is retired
+grant evidence: Invitation, offer, acceptance, scoped API, non-future timestamps, and live-at-install proofs are mandatory
+invitation use: exact retry accepted; cross-Drop reuse rejected
+deletion: authoritative inventory removed and fenced revisions, visibility, attachments, grants, transitions, and pending permits
+
+===== execute:scripts/verify-release.py (exit 1) =====
+usage: verify-release.py DIST [MINIMUM_VERSION]
+
+===== execute:scripts/verify-trusted-release.py (exit 1) =====
+usage: verify-trusted-release.py DIST TRUST_POLICY.json MONOTONIC_STATE.json
+

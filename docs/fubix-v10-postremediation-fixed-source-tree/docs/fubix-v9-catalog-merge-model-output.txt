@@ -1,0 +1,6 @@
+opening Read Link downgrades stored Control: True
+higher-generation recovered Read replaces local Control: True
+same-generation manifest conflict is reported: False
+same-generation conflict silently keeps: local control
+duplicate-slot recovery can select weaker stale descriptor: True
+authority-lattice merge retains Control: True

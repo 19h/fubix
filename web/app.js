@@ -17,13 +17,16 @@
  *     point at the same discipline: build DOM, never parse strings into it.
  *   - No third-party origin, no remote font, no analytics (§19.1, NFR-02).
  *   - The URL fragment is scrubbed the instant it is parsed (§10.3, R-URL-01).
- *   - Nothing this host stores is plaintext: only the Shelf goes to localStorage,
- *     sealed by the engine. Recovery Keys are session-memory only.
+ *   - Nothing this host stores is plaintext: the Shelf and exact mutation
+ *     journal go to transaction-acknowledged IndexedDB, sealed by the engine.
+ *     Recovery Keys are session-memory only.
  */
 
 const WASM_URL = "./fubix_web.wasm";
 const STORAGE_SHELF = "fubix.shelf.v10";
 const STORAGE_MUTATIONS = "fubix.mutations.v10";
+const STORAGE_DATABASE = "fubix-state-v10";
+const STORAGE_OBJECT_STORE = "sealed-state";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
 const FRAGMENT_PREFIX = "v10/";
 
@@ -154,17 +157,17 @@ async function run(startOperation) {
       await Promise.all(
         reply.requests.map(async (item) => {
           if (item.path === "fubix-local:durable-shelf") {
-            localStorage.setItem(STORAGE_SHELF, item.body);
+            await durableStore(STORAGE_SHELF, item.body);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
           if (item.path === "fubix-local:durable-mutations") {
-            localStorage.setItem(STORAGE_MUTATIONS, item.body);
+            await durableStore(STORAGE_MUTATIONS, item.body);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
           if (item.path === "fubix-local:clear-mutations") {
-            localStorage.removeItem(STORAGE_MUTATIONS);
+            await durableRemove(STORAGE_MUTATIONS);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
@@ -217,7 +220,9 @@ function base64urlEncode(bytes) {
 /* ------------------------------------------------------------ persistence */
 
 /**
- * Local storage holds ciphertext and nothing else.
+ * IndexedDB holds ciphertext and nothing else.  A host acknowledgement is sent
+ * back to the engine only from the transaction's `complete` event; queuing an
+ * IDB request or resolving an earlier callback is not the durability boundary.
  *
  * §9 is clear that a root-enabled device is the highest-consequence persistence
  * level, so remembering the Recovery Key is off by default and the consequence
@@ -225,13 +230,92 @@ function base64urlEncode(bytes) {
  * code this origin serves — §5.1.3 — and is still worth doing for every other
  * way a browser leaks.
  */
-function persistShelf() {
-  const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
-  if (sealed) localStorage.setItem(STORAGE_SHELF, base64urlEncode(sealed));
+let stateDatabasePromise = null;
+
+function stateDatabase() {
+  if (stateDatabasePromise) return stateDatabasePromise;
+  stateDatabasePromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(STORAGE_DATABASE, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORAGE_OBJECT_STORE)) {
+        request.result.createObjectStore(STORAGE_OBJECT_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"));
+    request.onblocked = () => reject(new Error("IndexedDB upgrade was blocked"));
+  });
+  return stateDatabasePromise;
 }
 
-function restoreShelf() {
-  const stored = localStorage.getItem(STORAGE_SHELF);
+function durableTransaction(database, mutate) {
+  return new Promise((resolve, reject) => {
+    let transaction;
+    try {
+      transaction = database.transaction(STORAGE_OBJECT_STORE, "readwrite", {
+        durability: "strict",
+      });
+    } catch {
+      transaction = database.transaction(STORAGE_OBJECT_STORE, "readwrite");
+    }
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
+    transaction.onerror = () => {
+      /* `abort` is the terminal event and carries the authoritative outcome. */
+    };
+    try {
+      mutate(transaction.objectStore(STORAGE_OBJECT_STORE));
+    } catch (error) {
+      transaction.abort();
+      reject(error);
+    }
+  });
+}
+
+async function durableStore(key, value) {
+  const database = await stateDatabase();
+  await durableTransaction(database, (store) => store.put(value, key));
+}
+
+async function durableRemove(key) {
+  const database = await stateDatabase();
+  await durableTransaction(database, (store) => store.delete(key));
+}
+
+async function durableLoad(key) {
+  const database = await stateDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORAGE_OBJECT_STORE, "readonly");
+    const request = transaction.objectStore(STORAGE_OBJECT_STORE).get(key);
+    let value = null;
+    request.onsuccess = () => {
+      value = request.result ?? null;
+    };
+    transaction.oncomplete = () => resolve(value);
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("IndexedDB read transaction aborted"));
+    transaction.onerror = () => {
+      /* `abort` reports the terminal failure. */
+    };
+  });
+}
+
+async function loadWithLegacyFallback(key) {
+  const stored = await durableLoad(key);
+  if (stored !== null) return stored;
+  const legacy = localStorage.getItem(key);
+  if (legacy !== null) await durableStore(key, legacy);
+  return legacy;
+}
+
+async function persistShelf() {
+  const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
+  if (sealed) await durableStore(STORAGE_SHELF, base64urlEncode(sealed));
+}
+
+async function restoreShelf() {
+  const stored = await loadWithLegacyFallback(STORAGE_SHELF);
   if (stored) {
     const bytes = base64urlDecode(stored);
     const result = withBytes(bytes, (pointer, length) =>
@@ -242,7 +326,7 @@ function restoreShelf() {
       toast("Stored Shelf state did not decrypt. It has been left untouched.", "warn");
     }
   }
-  const pending = localStorage.getItem(STORAGE_MUTATIONS);
+  const pending = await loadWithLegacyFallback(STORAGE_MUTATIONS);
   if (pending) {
     const mutationBytes = base64urlDecode(pending);
     const mutationResult = withBytes(mutationBytes, (pointer, length) =>
@@ -909,16 +993,18 @@ function identitySheet() {
     );
 
     const buttons = el("div", "buttons");
-    button(buttons, "[ generate ]", () => {
-      const text = takeJson(wasm.fubix_identity_generate(state.engine));
-      if (typeof text !== "string") {
-        toast("Could not generate a Recovery Key.", "error");
-        return;
-      }
-      refreshIdentity();
-      persistShelf();
-      revealSheet();
-    });
+    button(buttons, "[ generate ]", () =>
+      guard(async () => {
+        const text = takeJson(wasm.fubix_identity_generate(state.engine));
+        if (typeof text !== "string") {
+          toast("Could not generate a Recovery Key.", "error");
+          return;
+        }
+        refreshIdentity();
+        await persistShelf();
+        revealSheet();
+      }),
+    );
     button(buttons, "[ I already have one ]", () => importSheet());
     body.appendChild(buttons);
   });
@@ -933,20 +1019,22 @@ function importSheet() {
     body.appendChild(input);
     note(body, "It is checksummed, so a mistyped character is caught here rather than later.");
     const buttons = el("div", "buttons");
-    button(buttons, "[ use it ]", () => {
-      const result = withText(input.value.trim(), (pointer, length) =>
-        takeJson(wasm.fubix_identity_import(state.engine, pointer, length)),
-      );
-      if (!result || result.state === "error") {
-        toast(result ? result.message : "That is not a Recovery Key.", "error");
-        return;
-      }
-      refreshIdentity();
-      restoreShelf();
-      refreshShelf();
-      closeSheet();
-      paint();
-    });
+    button(buttons, "[ use it ]", () =>
+      guard(async () => {
+        const result = withText(input.value.trim(), (pointer, length) =>
+          takeJson(wasm.fubix_identity_import(state.engine, pointer, length)),
+        );
+        if (!result || result.state === "error") {
+          toast(result ? result.message : "That is not a Recovery Key.", "error");
+          return;
+        }
+        refreshIdentity();
+        await restoreShelf();
+        refreshShelf();
+        closeSheet();
+        paint();
+      }),
+    );
     body.appendChild(buttons);
   });
 }
@@ -1070,7 +1158,7 @@ async function recoverShelf() {
       "warn",
     );
     await run(() => wasm.fubix_op_recover(state.engine));
-    persistShelf();
+    await persistShelf();
     refreshShelf();
     paint();
   });
@@ -1093,11 +1181,11 @@ async function openLink(link) {
  * privacy decision, and the profile the user chose decides whether it happens.
  */
 async function publish() {
-  persistShelf();
+  await persistShelf();
   refreshShelf();
   if (state.identity && state.identity.profile === "recoverable") {
     await run(() => wasm.fubix_op_publish(state.engine));
-    persistShelf();
+    await persistShelf();
     refreshShelf();
   }
 }

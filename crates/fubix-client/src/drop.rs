@@ -63,7 +63,7 @@ use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{Operation, ServerAuthority, StoredObject, body_hash};
 
 use crate::error::{ClientError, Result};
-use crate::mutation::{MutationJournal, PendingMutation};
+use crate::mutation::{MutationJournal, MutationPhase, PendingMutation};
 use crate::session::Session;
 
 /// Largest number of revisions a single traversal will visit.
@@ -175,6 +175,36 @@ pub struct Drop<'a> {
     pending_policy_evidence: PolicyTransitionEvidence,
     mutation_journal: Option<Arc<dyn MutationJournal>>,
     options: DropOptions,
+}
+
+/// Opaque proof that a Head and its authorization lineage were authenticated
+/// together by [`Drop::open_checked_many`].
+///
+/// Callers may retain and pass this value to the Shelf, but cannot construct or
+/// alter it. That separates ancestry-proven checkpoint advancement from the
+/// deliberately stricter untrusted import path.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedObservation {
+    pub(crate) capability: Capability,
+    pub(crate) head: HeadState,
+    pub(crate) manifest: Digest,
+    pub(crate) authorization_manifests: BTreeMap<u64, (Digest, Digest)>,
+}
+
+impl AuthenticatedObservation {
+    pub(crate) fn authenticates_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        if checkpoint_matches_authenticated_lineage(
+            checkpoint,
+            self.head.absolute_max_expiry,
+            &self.authorization_manifests,
+        ) {
+            Ok(())
+        } else {
+            Err(ClientError::Verification(
+                "checkpoint conflicts with the authenticated Head lineage".into(),
+            ))
+        }
+    }
 }
 
 /// A controller-only recovery handle that has authenticated the Head but has
@@ -567,6 +597,84 @@ impl<'a> Drop<'a> {
         Ok(drop)
     }
 
+    /// Reconciles one crash-surviving Head mutation before returning an open
+    /// Drop to application code.
+    ///
+    /// Recovery is deliberately predecessor-anchored. If the service still
+    /// presents that exact predecessor, the stored canonical request is replayed
+    /// byte-for-byte. Otherwise the served Head must authenticate the exact
+    /// expected successor in its authorization lineage. Forks and unavailable
+    /// responses leave the journal untouched.
+    pub fn open_reconciling_mutation(
+        session: &'a Session,
+        capability: Capability,
+        persona: PersonaKeys,
+        mut trusted_checkpoints: Vec<Checkpoint>,
+        pending: Option<PendingMutation>,
+        journal: Option<Arc<dyn MutationJournal>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Self>> + 'a>> {
+        Box::pin(async move {
+            let Some(mutation) = pending else {
+                return Self::open_checked_many(session, capability, persona, trusted_checkpoints)
+                    .await;
+            };
+            let journal = journal.ok_or_else(|| {
+                ClientError::LocalState("pending mutation has no durability journal".into())
+            })?;
+            let mutation_capability = Capability::parse(&mutation.capability)?;
+            if mutation.scope != capability.scope
+                || mutation_capability.scope != capability.scope
+                || mutation_capability.head_locator()? != capability.head_locator()?
+            {
+                return Err(ClientError::LocalState(
+                    "pending mutation belongs to a different Drop".into(),
+                ));
+            }
+            let prepared = mutation.prepared_request(&mutation_capability)?;
+            let predecessor = mutation.predecessor.clone().ok_or_else(|| {
+                ClientError::LocalState("Head mutation journal has no predecessor".into())
+            })?;
+            trusted_checkpoints.push(predecessor.clone());
+            // The journal capability exists solely to authenticate and replay
+            // the already-signed request.  The handle returned to application
+            // code must retain exactly the authority supplied by this caller.
+            let mut drop =
+                Self::open_checked_many(session, capability, persona, trusted_checkpoints).await?;
+            let current_manifest = drop.head_manifest()?;
+            let at_predecessor = drop.head.generation == predecessor.generation
+                && current_manifest == predecessor.manifest_digest
+                && drop.head.authority_commitment() == predecessor.authority_commitment;
+
+            if at_predecessor {
+                if mutation.phase != MutationPhase::Prepared {
+                    return Err(ClientError::Verification(
+                        "service returned the predecessor of a locally anchored mutation".into(),
+                    ));
+                }
+                // A concurrent writer can move from the predecessor to a fork
+                // between fetch and replay. Recovery therefore preserves the
+                // evidence on every replay error and reclassifies remote state
+                // on the next attempt; it never treats a raced conflict as
+                // proof that the crash-surviving intent is disposable.
+                let accepted = session.submit_prepared_compare_and_swap(&prepared).await?;
+                if accepted.generation != mutation.successor.generation
+                    || accepted.expiry != mutation.expiry
+                    || accepted.absolute_max_expiry != mutation.successor.absolute_max_expiry
+                {
+                    return Err(ClientError::Tampered);
+                }
+                // Refresh is anchored to the predecessor already held by `drop` and
+                // authenticates the complete authorization chain before replacing
+                // any in-memory state.
+                drop.refresh().await?;
+            }
+
+            drop.authenticates_checkpoint(&mutation.successor)?;
+            journal.accepted(&mutation).await?;
+            Ok(drop)
+        })
+    }
+
     /// Re-reads the Head and the history.
     pub async fn refresh(&mut self) -> Result<()> {
         let (head, head_sealed) = fetch_head(self.session, &self.capability).await?;
@@ -653,6 +761,17 @@ impl<'a> Drop<'a> {
             .head_manifest
             .map(|manifest| manifest.commitment())
             .ok_or(ClientError::Tampered)
+    }
+
+    /// Captures the authenticated Head and exact authorization lineage for a
+    /// later durable Shelf update.
+    pub fn authenticated_observation(&self) -> Result<AuthenticatedObservation> {
+        Ok(AuthenticatedObservation {
+            capability: self.capability.clone(),
+            head: self.head.clone(),
+            manifest: self.head_manifest()?,
+            authorization_manifests: self.authorization_manifests.clone(),
+        })
     }
 
     pub(crate) fn authenticates_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
@@ -854,40 +973,11 @@ impl<'a> Drop<'a> {
                 state.heads.push(hash);
             }
         });
-        match self.commit(Operation::HeadEdit, next).await {
-            Ok(_) => {}
-            Err(ClientError::Conflict) => {
-                // The immutable revision already exists. Preserve that exact
-                // hash while repeatedly reconciling with the current Head; a
-                // fresh edit would orphan the losing ciphertext.
-                let orphan = self
-                    .revisions
-                    .get(&hash)
-                    .cloned()
-                    .ok_or(ClientError::IncompleteHistory)?;
-                let orphan_evidence = self
-                    .child_evidence
-                    .get(&hash)
-                    .cloned()
-                    .ok_or(ClientError::IncompleteHistory)?;
-                loop {
-                    self.refresh().await?;
-                    self.revisions.insert(hash, orphan.clone());
-                    self.child_evidence.insert(hash, orphan_evidence.clone());
-                    let next = self.head.advance(|state| {
-                        state.heads.push(hash);
-                        state.heads.sort_unstable();
-                        state.heads.dedup();
-                    });
-                    match self.commit(Operation::HeadEdit, next).await {
-                        Ok(_) => break,
-                        Err(ClientError::Conflict) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-            Err(error) => return Err(error),
-        }
+        // Any reply after the Head CAS is adversarially ambiguous.  In
+        // particular, Conflict may be returned after the exact request was
+        // committed; retrying here would begin a second mutation while the
+        // first journal still requires reconciliation.
+        self.commit(Operation::HeadEdit, next).await?;
         Ok(hash)
     }
 
@@ -1373,71 +1463,67 @@ impl<'a> Drop<'a> {
     /// It does not retract anything a prior reader already holds.
     pub async fn rotate(&mut self) -> Result<u32> {
         self.capability.require(Rights::ROTATE)?;
-        for _ in 0..4 {
-            let epoch = self
-                .head
-                .key_epoch
-                .checked_add(1)
-                .filter(|epoch| *epoch <= fubix_proto::objects::head::MAX_CONTENT_EPOCH)
-                .ok_or_else(|| {
-                    ClientError::Verification("this Drop has exhausted its key epochs".into())
-                })?;
-            let parents = self.head.heads.clone();
-            if parents.is_empty() {
-                return Err(ClientError::IncompleteHistory);
-            }
-            let branches = parents
-                .iter()
-                .map(|hash| self.document_at(*hash).map(|document| (*hash, document)))
-                .collect::<Result<Vec<_>>>()?;
-            let document = if branches.len() == 1 {
-                branches[0].1.clone()
-            } else {
-                merge_documents(&branches)
-            };
-            let parent_manifest = self.head_manifest()?;
-            let parent_generation = self.head.generation;
-            let snapshot = self
-                .write_new_revision_once(
-                    parents.clone(),
-                    PayloadKind::Snapshot,
-                    document.to_canonical(),
-                    epoch,
-                    self.head.selection_lineage.saturating_add(1),
-                )
-                .await?;
-            let visibility_snapshot = self
-                .visibility
-                .iter()
-                .map(|(target, audience)| VisibilityMark {
-                    target: *target,
-                    audience: *audience,
-                })
-                .collect();
-            let cutover = EpochCutover {
-                snapshot,
-                history_floor: snapshot,
-                previous_heads: parents,
-                visibility_floor: self.head.visibility_tip,
-                visibility_snapshot,
-                parent_manifest,
-                parent_generation,
-                new_epoch: epoch,
-                prior_history: PriorHistoryPolicy::RootOnly,
-            };
-            let next = self.head.advance(|state| {
-                state.heads = vec![snapshot];
-                state.key_epoch = epoch;
-                state.selection_lineage = state.selection_lineage.saturating_add(1);
-                state.cutover = Some(cutover);
-            });
-            match self.commit(Operation::HeadRotate, next).await {
-                Ok(_) => return Ok(epoch),
-                Err(ClientError::Conflict) => self.refresh().await?,
-                Err(error) => return Err(error),
-            }
+        let epoch = self
+            .head
+            .key_epoch
+            .checked_add(1)
+            .filter(|epoch| *epoch <= fubix_proto::objects::head::MAX_CONTENT_EPOCH)
+            .ok_or_else(|| {
+                ClientError::Verification("this Drop has exhausted its key epochs".into())
+            })?;
+        let parents = self.head.heads.clone();
+        if parents.is_empty() {
+            return Err(ClientError::IncompleteHistory);
         }
-        Err(ClientError::Conflict)
+        let branches = parents
+            .iter()
+            .map(|hash| self.document_at(*hash).map(|document| (*hash, document)))
+            .collect::<Result<Vec<_>>>()?;
+        let document = if branches.len() == 1 {
+            branches[0].1.clone()
+        } else {
+            merge_documents(&branches)
+        };
+        let parent_manifest = self.head_manifest()?;
+        let parent_generation = self.head.generation;
+        let snapshot = self
+            .write_new_revision_once(
+                parents.clone(),
+                PayloadKind::Snapshot,
+                document.to_canonical(),
+                epoch,
+                self.head.selection_lineage.saturating_add(1),
+            )
+            .await?;
+        let visibility_snapshot = self
+            .visibility
+            .iter()
+            .map(|(target, audience)| VisibilityMark {
+                target: *target,
+                audience: *audience,
+            })
+            .collect();
+        let cutover = EpochCutover {
+            snapshot,
+            history_floor: snapshot,
+            previous_heads: parents,
+            visibility_floor: self.head.visibility_tip,
+            visibility_snapshot,
+            parent_manifest,
+            parent_generation,
+            new_epoch: epoch,
+            prior_history: PriorHistoryPolicy::RootOnly,
+        };
+        let next = self.head.advance(|state| {
+            state.heads = vec![snapshot];
+            state.key_epoch = epoch;
+            state.selection_lineage = state.selection_lineage.saturating_add(1);
+            state.cutover = Some(cutover);
+        });
+        // As with edits, a post-send Conflict is not proof of non-commit and
+        // cannot authorize an automatic second rotation.
+        self.commit(Operation::HeadRotate, next).await?;
+        Ok(epoch)
     }
 
     /// Changes the expiry, within the immutable maximum.
@@ -1890,7 +1976,6 @@ impl<'a> Drop<'a> {
         mut next: HeadState,
     ) -> Pin<Box<dyn Future<Output = Result<Timestamp>> + '_>> {
         Box::pin(async move {
-            let mut written_transition = None;
             if matches!(
                 operation,
                 Operation::HeadEdit
@@ -1902,7 +1987,6 @@ impl<'a> Drop<'a> {
             ) {
                 let reference = self.write_transition(operation, &next).await?;
                 next.transition = Some(reference);
-                written_transition = Some(reference.locator);
             }
             let locator = self.locator()?;
             let change = match operation {
@@ -1988,7 +2072,6 @@ impl<'a> Drop<'a> {
                 &signer,
                 self.grant_id(),
             )?;
-            let accepted_sealed = sealed.clone();
             let successor = sealed.header.head_manifest.ok_or(ClientError::Tampered)?;
             let predecessor_authorities: Vec<_> =
                 self.head.grants.iter().map(authority_from).collect();
@@ -2048,6 +2131,18 @@ impl<'a> Drop<'a> {
                 != self.head.grant_state_hash())
             .then(|| next.grants.iter().map(authority_from).collect());
             let request_nonce = fubix_proto::ids::RequestNonce::random()?;
+            let prepared = self.session.prepare_compare_and_swap_with_nonce(
+                operation,
+                locator,
+                self.head.generation,
+                Some(predecessor.commitment()),
+                sealed,
+                authorities,
+                &signer,
+                self.grant_id(),
+                next.expiry,
+                request_nonce,
+            );
             let mutation = PendingMutation::new(
                 request_nonce,
                 operation_name(operation),
@@ -2059,45 +2154,21 @@ impl<'a> Drop<'a> {
                 )),
                 checkpoint_for(&next, successor.commitment(), self.session.now()),
                 next.expiry,
+                prepared.canonical().to_vec(),
             );
             if let Some(journal) = &self.mutation_journal {
                 journal.prepare(&mutation).await?;
             }
             let accepted = self
                 .session
-                .compare_and_swap_with_nonce(
-                    operation,
-                    locator,
-                    self.head.generation,
-                    self.head_sealed
-                        .header
-                        .head_manifest
-                        .map(|manifest| manifest.commitment()),
-                    sealed,
-                    authorities,
-                    &signer,
-                    self.grant_id(),
-                    next.expiry,
-                    request_nonce,
-                )
+                .submit_prepared_compare_and_swap(&prepared)
                 .await;
-            let accepted = match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    // Only a decoded protocol rejection proves that an honest
-                    // service did not linearize this CAS. Missing, malformed,
-                    // or otherwise unexpected answers are ambiguous and retain
-                    // the exact expected successor for restart reconciliation.
-                    if matches!(
-                        &error,
-                        ClientError::Unavailable | ClientError::Conflict | ClientError::Refused(_)
-                    ) && let Some(journal) = &self.mutation_journal
-                    {
-                        journal.rejected(&mutation).await?;
-                    }
-                    return Err(error);
-                }
-            };
+            // The service controls both mutation and reply.  Even an ordinary,
+            // well-formed rejection may be emitted after this CAS committed, so
+            // no post-send outcome can erase the prepared recovery evidence.
+            // Only authenticated successor/descendant reconciliation completes
+            // the journal.
+            let accepted = accepted?;
             if accepted.generation != next.generation
                 || accepted.expiry != next.expiry
                 || accepted.absolute_max_expiry != next.absolute_max_expiry
@@ -2108,22 +2179,13 @@ impl<'a> Drop<'a> {
                 return Err(ClientError::Tampered);
             }
 
-            self.head = next;
-            self.head.generation = accepted.generation;
-            self.head.expiry = accepted.expiry;
-            self.head_sealed = accepted_sealed;
-            if let Some(locator) = written_transition {
-                self.transition_locators.insert(locator);
-            }
-            self.authorization_locators
-                .insert(authorization_ref.locator);
-            self.authorization_manifests
-                .entry(predecessor.generation)
-                .or_insert((predecessor.commitment(), predecessor.authority_commitment));
-            self.authorization_manifests.insert(
-                successor.generation,
-                (successor.commitment(), successor.authority_commitment),
-            );
+            // Accepted is also a service-controlled hint: the server may emit it
+            // without committing, or equivocate immediately afterward. Refresh
+            // from the retained predecessor and prove the exact expected
+            // successor in the authenticated authorization lineage before the
+            // journal crosses its local durability boundary.
+            self.refresh().await?;
+            self.authenticates_checkpoint(&mutation.successor)?;
             if let Some(journal) = &self.mutation_journal {
                 journal.accepted(&mutation).await?;
             }

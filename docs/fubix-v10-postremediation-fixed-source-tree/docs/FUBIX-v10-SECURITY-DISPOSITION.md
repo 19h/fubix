@@ -1,0 +1,39 @@
+# Protocol v10 review dispositions
+
+The supplied v9 review artifacts are retained unchanged. Protocol v10 is an
+incompatible remediation boundary.
+
+| Finding | Disposition |
+|---|---|
+| F9-01 | Closed: durable-profile preflight; exact canonical signed-request/successor journal before CAS; atomic local anchor after CAS; catalog and post-publish persistence before success; browser host acknowledgements. |
+| F9-02 | Closed: recovered checkpoints remain candidates; existing anchors and capabilities are retained; all anchors require exact authenticated ancestry before promotion. |
+| F9-03 | Closed as an assurance claim: same-service recovery is always labelled `unanchored; freshness unknown`; witness/quorum classifications require independent evidence. |
+| F9-04 | Closed: descriptor authority set, deterministic non-downgrading union, local annotation policy, hard equal-generation fork errors. |
+| F9-05 | Closed: epoch derives from immutable creation boundary; recovery detects, removes, and republishes legacy duplicate locations. |
+| F9-06 | Closed: native and browser Grant install; native parent-token nested offer/install; exposed delegation depth and quotas. Shelf/account stewardship is explicitly outside Drop-Grant scope. |
+| F9-07 | Closed: signed fair per-Grant/class quotas, nested-quota attenuation and shared subtree budgets, controller reserves, no-op coalescing, revoked-subtree compaction, expired failed-CAS child reclamation. |
+| F9-08 | Closed as an assurance claim: UI and protocol state the honest-store clock limitation and make no cryptographic real-time claim. |
+| F9-09 | Closed: prune on every catalog write, live-boundary retention, short empty tombstones, durable published removal. |
+| F9-10 | Closed: purge is named as shredding and controller deletion authenticates without traversing purged semantic history. |
+| F9-11 | Closed: releases use the allowlisted clean committed `git archive` export; operational databases are prohibited. |
+| F9-12 | Closed: recovery-share output describes the fail-closed threshold, set, index, and key-commitment checks. |
+
+## Disposition of the supplied v10 review
+
+The supplied review evidence is retained unchanged. Its proposed patch and
+modified-path archive contain no source changes, and its Rust logs record that
+`cargo` was unavailable; closure therefore rests on the independently
+implemented source changes and locally executed regressions below.
+
+| Finding | Disposition |
+|---|---|
+| F10-01 | Closed: the journal stores the complete canonical signed CAS request before send. Recovery validates its signature and all request/predecessor/successor bindings and replays those identical bytes only when the authenticated service state is the exact predecessor. Exact successor and descendant states finalize without reconstruction or replay; unavailable, malformed, corrupt, and forked states preserve the journal. |
+| F10-02 | Closed: successor anchoring is idempotent. An already anchored exact successor or newer proven descendant is preserved, the mutation phase can advance again safely, and an anchored-predecessor contradiction fails closed. |
+| F10-03 | Closed: equality-only untrusted `Shelf::record` remains strict. Forward advancement uses `AuthenticatedObservation`, an opaque value carrying the exact authorization-manifest lineage produced during authenticated open. CLI, browser, and recovery paths use that API. |
+| F10-04 | Closed: CLI purge no longer calls Head mutation finalization. Purge completion is confined to its signed purge state machine; any prior Head intent is reconciled during open. |
+
+Residual limits remain explicit: same-service recovery is not independent
+freshness evidence; transport ambiguity permits at-least-once delivery but the
+full-command idempotency commitment makes repeated identical requests one
+logical effect while retained; browser-origin compromise remains in scope; and
+purge cannot erase reader copies, operator backups, or other replicas.

@@ -11,8 +11,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use fubix_client::drop::DropOptions;
@@ -20,20 +20,23 @@ use fubix_client::grants::{Delegate, OfferTerms};
 use fubix_client::session::Clock;
 use fubix_client::shelf::Shelf;
 use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
-use fubix_client::transport::{BoxFuture, NetworkProfile, Transport, TransportError};
-use fubix_client::{ClientError, Drop, RepairAnchors, Session};
+use fubix_client::transport::{
+    BoxFuture, FRAME_PROFILE, NetworkProfile, Transport, TransportError,
+};
+use fubix_client::{ClientError, Drop, MutationJournal, PendingMutation, RepairAnchors, Session};
 use fubix_proto::capability::Capability;
 use fubix_proto::codec::Decode as _;
 use fubix_proto::crypto::{SigningKey, SymmetricKey};
 use fubix_proto::ids::InvitationId;
 use fubix_proto::keys::{DropSecrets, PersonaKeys, RecoveryKey};
 use fubix_proto::objects::{
-    AttributionMode, Audience, Checkpoint, Document, DocumentFile, HeadTransition,
+    AttributionMode, Audience, Checkpoint, Document, DocumentFile, HeadTransition, ObjectKind,
     PriorHistoryPolicy, WitnessCheckpoint,
 };
 use fubix_proto::rights::Rights;
 use fubix_proto::suite::{Suite, Version};
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
+use fubix_proto::wire::{CasRequest, RejectionCode, ResponseKind};
 use fubix_proto::witness::MerkleLog;
 use fubix_server::config::{AdmissionConfig, Config, StorageConfig};
 use fubix_server::{AppState, build_state};
@@ -120,6 +123,211 @@ impl Transport for Loopback {
     }
 }
 
+/// A CAS fault boundary that can lose the first request before delivery or the
+/// first response after delivery, while retaining the exact transmitted frame.
+#[derive(Debug)]
+struct CasFault {
+    inner: Arc<Loopback>,
+    offline: bool,
+    fail_before: AtomicBool,
+    fail_after: AtomicBool,
+    accept_without_commit: AtomicBool,
+    reject_after: Mutex<Option<RejectionCode>>,
+    frames: Mutex<Vec<Vec<u8>>>,
+}
+
+impl CasFault {
+    fn before(inner: Arc<Loopback>) -> Self {
+        Self {
+            inner,
+            offline: false,
+            fail_before: AtomicBool::new(true),
+            fail_after: AtomicBool::new(false),
+            accept_without_commit: AtomicBool::new(false),
+            reject_after: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn after(inner: Arc<Loopback>) -> Self {
+        Self {
+            inner,
+            offline: false,
+            fail_before: AtomicBool::new(false),
+            fail_after: AtomicBool::new(true),
+            accept_without_commit: AtomicBool::new(false),
+            reject_after: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pass(inner: Arc<Loopback>) -> Self {
+        Self {
+            inner,
+            offline: false,
+            fail_before: AtomicBool::new(false),
+            fail_after: AtomicBool::new(false),
+            accept_without_commit: AtomicBool::new(false),
+            reject_after: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn unavailable(inner: Arc<Loopback>) -> Self {
+        Self {
+            inner,
+            offline: true,
+            fail_before: AtomicBool::new(false),
+            fail_after: AtomicBool::new(false),
+            accept_without_commit: AtomicBool::new(false),
+            reject_after: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn false_rejection(inner: Arc<Loopback>, code: RejectionCode) -> Self {
+        Self {
+            inner,
+            offline: false,
+            fail_before: AtomicBool::new(false),
+            fail_after: AtomicBool::new(false),
+            accept_without_commit: AtomicBool::new(false),
+            reject_after: Mutex::new(Some(code)),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn false_acceptance(inner: Arc<Loopback>) -> Self {
+        Self {
+            inner,
+            offline: false,
+            fail_before: AtomicBool::new(false),
+            fail_after: AtomicBool::new(false),
+            accept_without_commit: AtomicBool::new(true),
+            reject_after: Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn canonical_requests(&self) -> Vec<Vec<u8>> {
+        self.frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|frame| fubix_proto::padding::unpad(frame).unwrap().to_vec())
+            .collect()
+    }
+}
+
+impl Transport for CasFault {
+    fn send<'a>(
+        &'a self,
+        path: &'a str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        Box::pin(async move {
+            if self.offline {
+                return Err(TransportError::Unreachable("injected outage".into()));
+            }
+            if path == fubix_proto::wire::endpoint::CAS
+                && fubix_proto::padding::unpad(&body)
+                    .ok()
+                    .and_then(|canonical| CasRequest::from_canonical(canonical).ok())
+                    .is_some_and(|request| request.payload.header.kind == ObjectKind::Head)
+            {
+                self.frames
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(body.clone());
+                if self.accept_without_commit.swap(false, Ordering::SeqCst) {
+                    let canonical = fubix_proto::padding::unpad(&body)
+                        .map_err(|_| TransportError::Malformed)?;
+                    let request = CasRequest::from_canonical(canonical)
+                        .map_err(|_| TransportError::Malformed)?;
+                    let manifest = request
+                        .payload
+                        .header
+                        .head_manifest
+                        .ok_or(TransportError::Malformed)?;
+                    return fubix_proto::wire::frame(
+                        FRAME_PROFILE,
+                        &ResponseKind::Accepted {
+                            generation: manifest.generation,
+                            expiry: manifest.effective_expiry,
+                            absolute_max_expiry: manifest.absolute_max_expiry,
+                        },
+                    )
+                    .map_err(|_| TransportError::TooLarge);
+                }
+                if self.fail_before.swap(false, Ordering::SeqCst) {
+                    return Err(TransportError::Unreachable(
+                        "injected loss before CAS delivery".into(),
+                    ));
+                }
+                let response = self.inner.send(path, body).await?;
+                if self.fail_after.swap(false, Ordering::SeqCst) {
+                    return Err(TransportError::Unreachable(
+                        "injected loss after CAS commit".into(),
+                    ));
+                }
+                if let Some(code) = self
+                    .reject_after
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    return fubix_proto::wire::frame(FRAME_PROFILE, &ResponseKind::Rejected(code))
+                        .map_err(|_| TransportError::TooLarge);
+                }
+                return Ok(response);
+            }
+            self.inner.send(path, body).await
+        })
+    }
+
+    fn profile(&self) -> NetworkProfile {
+        NetworkProfile::InProcess
+    }
+
+    fn origin(&self) -> &'static str {
+        "in-process"
+    }
+}
+
+#[derive(Debug, Default)]
+struct RecordingMutationJournal {
+    prepared: Mutex<Vec<PendingMutation>>,
+    accepted: Mutex<Vec<PendingMutation>>,
+}
+
+impl MutationJournal for RecordingMutationJournal {
+    fn prepare<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            self.prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mutation.clone());
+            Ok(())
+        })
+    }
+
+    fn accepted<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            self.accepted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mutation.clone());
+            Ok(())
+        })
+    }
+}
+
 struct Harness {
     _directory: tempfile::TempDir,
     loopback: Arc<Loopback>,
@@ -165,6 +373,22 @@ fn owner_identity() -> (RecoveryKey, DropSecrets, PersonaKeys) {
     let secrets = DropSecrets::generate().unwrap();
     let persona = recovery.roots().persona(secrets.scope);
     (recovery, secrets, persona)
+}
+
+fn checkpoint(drop: &Drop<'_>) -> Checkpoint {
+    Checkpoint {
+        generation: drop.head().generation,
+        manifest_digest: drop.head_manifest().unwrap(),
+        authority_commitment: drop.head().authority_commitment(),
+        absolute_max_expiry: drop.head().absolute_max_expiry,
+        observed_at: T0,
+        witness_tree_heads: drop
+            .head()
+            .witnesses
+            .iter()
+            .map(|receipt| receipt.tree_head)
+            .collect(),
+    }
 }
 
 #[tokio::test]
@@ -898,14 +1122,16 @@ async fn anchored_repair_rejects_a_withheld_newer_checkpoint_before_signing() {
         .unwrap();
 
     // Cache this valid predecessor in the equivocating transport, then move the
-    // real Head and the device's authenticated checkpoint forward without a
-    // second fetch.
+    // real Head and the device's authenticated checkpoint forward. Successful
+    // mutations now perform a mandatory authenticated follow-up fetch, so keep
+    // an explicit snapshot of the older service view for the rollback probe.
     harness
         .session
         .fetch(owner.locator().unwrap())
         .await
         .unwrap()
         .unwrap();
+    let withheld = harness.loopback.previous.lock().unwrap().clone();
     owner.edit(&document("newer")).await.unwrap();
     let highest = Checkpoint {
         generation: owner.head().generation,
@@ -926,6 +1152,7 @@ async fn anchored_repair_rejects_a_withheld_newer_checkpoint_before_signing() {
         witnessed: highest,
     };
 
+    *harness.loopback.previous.lock().unwrap() = withheld;
     harness.loopback.rollback.store(true, Ordering::Relaxed);
     let rejected = Drop::open_for_repair(
         &harness.session,
@@ -1238,7 +1465,20 @@ async fn a_rollback_is_detected_only_against_a_local_checkpoint() {
 
     drop.edit(&document("two")).await.unwrap();
     drop.edit(&document("three")).await.unwrap();
-    shelf.observe_authenticated(&drop, T0).unwrap();
+    assert!(
+        shelf
+            .record(
+                drop.capability(),
+                drop.head(),
+                drop.head_manifest().unwrap(),
+                T0,
+            )
+            .is_err(),
+        "untrusted record/import must not assert forward ancestry"
+    );
+    shelf
+        .record_authenticated(&drop.authenticated_observation().unwrap(), T0)
+        .unwrap();
     let seen = drop.head().generation;
 
     // The service now serves the previous answer instead of the current one.
@@ -1275,6 +1515,571 @@ async fn a_rollback_is_detected_only_against_a_local_checkpoint() {
             "the checkpoint must reject an older generation before open"
         );
     }
+}
+
+/// F10-01: recovery at the exact predecessor resends the persisted canonical
+/// request bytes, rather than reconstructing a merely equivalent mutation.
+#[tokio::test]
+async fn a_predecessor_recovery_replays_the_exact_signed_cas_bytes() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    let predecessor = checkpoint(&created);
+
+    let failed_transport = Arc::new(CasFault::before(Arc::clone(&harness.loopback)));
+    let failed_session = Session::new(Arc::clone(&failed_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut writer = Drop::open(
+        &failed_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    writer.set_mutation_journal(journal.clone());
+    let error = writer.edit(&document("two")).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Transport(TransportError::Unreachable(_))
+        ),
+        "unexpected injected-failure result: {error:?}"
+    );
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+    assert_eq!(
+        failed_transport.canonical_requests(),
+        vec![mutation.canonical_request.clone()]
+    );
+
+    let replay_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+    let replay_session = Session::new(Arc::clone(&replay_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let recovered = Drop::open_reconciling_mutation(
+        &replay_session,
+        capability,
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation.clone()),
+        Some(journal.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.head().generation, mutation.successor.generation);
+    assert_eq!(
+        replay_transport.canonical_requests(),
+        vec![mutation.canonical_request]
+    );
+    assert_eq!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+}
+
+/// F10R-01: the service owns both its state and its reply.  Every syntactically
+/// valid rejection can therefore be returned after commit and must leave the
+/// exact prepared request available for authenticated reconciliation.
+#[tokio::test]
+async fn post_commit_false_rejections_never_discard_the_prepared_journal() {
+    for code in [
+        RejectionCode::Conflict,
+        RejectionCode::Malformed,
+        RejectionCode::TooLarge,
+        RejectionCode::Admission,
+        RejectionCode::RateLimited,
+        RejectionCode::Expiry,
+        RejectionCode::NotApplicable,
+    ] {
+        let harness = harness();
+        let (recovery, secrets, persona) = owner_identity();
+        let scope = secrets.scope;
+        let created = Drop::create(
+            &harness.session,
+            secrets,
+            persona,
+            &document("one"),
+            DropOptions::default(),
+        )
+        .await
+        .unwrap();
+        let capability = created.capability().clone();
+        let predecessor = checkpoint(&created);
+        let hostile_transport = Arc::new(CasFault::false_rejection(
+            Arc::clone(&harness.loopback),
+            code,
+        ));
+        let hostile_session = Session::new(Arc::clone(&hostile_transport) as Arc<dyn Transport>)
+            .with_clock(Clock::Fixed(T0));
+        let journal = Arc::new(RecordingMutationJournal::default());
+        let mut writer = Drop::open(
+            &hostile_session,
+            capability.clone(),
+            recovery.roots().persona(scope),
+        )
+        .await
+        .unwrap();
+        writer.set_mutation_journal(journal.clone());
+
+        let error = writer.edit(&document("two")).await.unwrap_err();
+        match (code, error) {
+            (RejectionCode::Conflict, ClientError::Conflict) => {}
+            (expected, ClientError::Refused(actual)) if expected == actual => {}
+            (_, unexpected) => {
+                panic!(
+                    "unexpected false-rejection result for {code:?}: {unexpected:?}; head CAS frames: {}; prepared: {}",
+                    hostile_transport.canonical_requests().len(),
+                    journal
+                        .prepared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len()
+                )
+            }
+        }
+        let mutation = journal
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .cloned()
+            .expect("the exact request remains journaled");
+        assert!(
+            journal
+                .accepted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        let recovery_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+        let recovery_session = Session::new(Arc::clone(&recovery_transport) as Arc<dyn Transport>)
+            .with_clock(Clock::Fixed(T0));
+        let recovered = Drop::open_reconciling_mutation(
+            &recovery_session,
+            capability,
+            recovery.roots().persona(scope),
+            vec![predecessor],
+            Some(mutation.clone()),
+            Some(journal.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.head().generation, mutation.successor.generation);
+        assert!(
+            recovery_transport.canonical_requests().is_empty(),
+            "the committed successor is authenticated without replay"
+        );
+        assert_eq!(
+            journal
+                .accepted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+    }
+}
+
+/// A positive reply is no more authoritative than a rejection.  If the server
+/// claims success without committing, the follow-up authenticated fetch must
+/// fail the operation while retaining the exact request for predecessor replay.
+#[tokio::test]
+async fn false_acceptance_cannot_anchor_or_clear_an_uncommitted_mutation() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    let predecessor = checkpoint(&created);
+    let hostile_transport = Arc::new(CasFault::false_acceptance(Arc::clone(&harness.loopback)));
+    let hostile_session = Session::new(Arc::clone(&hostile_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut writer = Drop::open(
+        &hostile_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    writer.set_mutation_journal(journal.clone());
+
+    let result = writer.edit(&document("two")).await;
+    assert!(matches!(result, Err(ClientError::Verification(_))));
+    assert!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+
+    let replay_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+    let replay_session = Session::new(Arc::clone(&replay_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let recovered = Drop::open_reconciling_mutation(
+        &replay_session,
+        capability,
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation.clone()),
+        Some(journal.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.head().generation, mutation.successor.generation);
+    assert_eq!(
+        replay_transport.canonical_requests(),
+        vec![mutation.canonical_request]
+    );
+    assert_eq!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+}
+
+/// F10R-02: replay may use the stronger authority sealed into an old journal,
+/// but the newly returned handle remains attenuated to the caller's Read link.
+#[tokio::test]
+async fn reconciliation_replays_with_journal_authority_but_returns_caller_authority() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let owner_capability = created.capability().clone();
+    let caller_capability = owner_capability
+        .to_read_only(created.head().key_epoch)
+        .unwrap();
+    let predecessor = checkpoint(&created);
+    let failed_transport = Arc::new(CasFault::before(Arc::clone(&harness.loopback)));
+    let failed_session = Session::new(Arc::clone(&failed_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut writer = Drop::open(
+        &failed_session,
+        owner_capability,
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    writer.set_mutation_journal(journal.clone());
+    assert!(writer.edit(&document("two")).await.is_err());
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+
+    let replay_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+    let replay_session = Session::new(Arc::clone(&replay_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let recovered = Drop::open_reconciling_mutation(
+        &replay_session,
+        caller_capability.clone(),
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation.clone()),
+        Some(journal),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.capability(), &caller_capability);
+    assert_eq!(recovered.capability().rights, Rights::READER);
+    assert_eq!(
+        replay_transport.canonical_requests(),
+        vec![mutation.canonical_request]
+    );
+}
+
+/// Exact-successor recovery is the crash cut after remote commit and before
+/// local anchoring. Corrupt and unavailable recovery attempts fail closed and
+/// leave the same intent available for a later successful reconciliation.
+#[tokio::test]
+async fn an_exact_successor_finalizes_only_after_valid_available_recovery() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    let predecessor = checkpoint(&created);
+    let failed_transport = Arc::new(CasFault::after(Arc::clone(&harness.loopback)));
+    let failed_session = Session::new(Arc::clone(&failed_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut interrupted = Drop::open(
+        &failed_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    interrupted.set_mutation_journal(journal.clone());
+    assert!(interrupted.edit(&document("two")).await.is_err());
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+
+    let mut corrupt = mutation.clone();
+    corrupt.canonical_request[0] ^= 1;
+    let corrupt_result = Drop::open_reconciling_mutation(
+        &harness.session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+        vec![predecessor.clone()],
+        Some(corrupt),
+        Some(journal.clone()),
+    )
+    .await;
+    assert!(matches!(
+        corrupt_result,
+        Err(ClientError::LocalState(_) | ClientError::Tampered)
+    ));
+    assert!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let unavailable_transport = Arc::new(CasFault::unavailable(Arc::clone(&harness.loopback)));
+    let unavailable_session =
+        Session::new(unavailable_transport as Arc<dyn Transport>).with_clock(Clock::Fixed(T0));
+    let unavailable_result = Drop::open_reconciling_mutation(
+        &unavailable_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+        vec![predecessor.clone()],
+        Some(mutation.clone()),
+        Some(journal.clone()),
+    )
+    .await;
+    assert!(matches!(
+        unavailable_result,
+        Err(ClientError::Transport(TransportError::Unreachable(_)))
+    ));
+    assert!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let recovery_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+    let recovery_session = Session::new(Arc::clone(&recovery_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let recovered = Drop::open_reconciling_mutation(
+        &recovery_session,
+        capability,
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation.clone()),
+        Some(journal.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.head().generation, mutation.successor.generation);
+    assert!(recovery_transport.canonical_requests().is_empty());
+    assert_eq!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+}
+
+/// F10-01/F10-02: a lost acknowledgement may already have committed, and a
+/// later authenticated descendant must finalize the old exact-successor intent
+/// without sending the CAS a second time.
+#[tokio::test]
+async fn a_descendant_finalizes_a_lost_acknowledgement_without_replay() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    let predecessor = checkpoint(&created);
+    let failed_transport = Arc::new(CasFault::after(Arc::clone(&harness.loopback)));
+    let failed_session = Session::new(Arc::clone(&failed_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut interrupted = Drop::open(
+        &failed_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    interrupted.set_mutation_journal(journal.clone());
+    assert!(interrupted.edit(&document("two")).await.is_err());
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+
+    let mut later = Drop::open(
+        &harness.session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    later.edit(&document("three")).await.unwrap();
+    assert!(later.head().generation > mutation.successor.generation);
+
+    let recovery_transport = Arc::new(CasFault::pass(Arc::clone(&harness.loopback)));
+    let recovery_session = Session::new(Arc::clone(&recovery_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let recovered = Drop::open_reconciling_mutation(
+        &recovery_session,
+        capability,
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation),
+        Some(journal.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.head().generation, later.head().generation);
+    assert!(recovery_transport.canonical_requests().is_empty());
+    assert_eq!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+}
+
+/// A different successor of the same predecessor is an authenticated fork, not
+/// evidence that the pending mutation committed. The journal must survive.
+#[tokio::test]
+async fn a_recovery_fork_preserves_the_pending_mutation() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    let predecessor = checkpoint(&created);
+    let failed_transport = Arc::new(CasFault::before(Arc::clone(&harness.loopback)));
+    let failed_session = Session::new(Arc::clone(&failed_transport) as Arc<dyn Transport>)
+        .with_clock(Clock::Fixed(T0));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    let mut interrupted = Drop::open(
+        &failed_session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    interrupted.set_mutation_journal(journal.clone());
+    assert!(interrupted.edit(&document("expected")).await.is_err());
+    let mutation = journal
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+        .clone();
+
+    let mut fork = Drop::open(
+        &harness.session,
+        capability.clone(),
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    fork.edit(&document("different")).await.unwrap();
+
+    let result = Drop::open_reconciling_mutation(
+        &harness.session,
+        capability,
+        recovery.roots().persona(scope),
+        vec![predecessor],
+        Some(mutation),
+        Some(journal.clone()),
+    )
+    .await;
+    assert!(matches!(result, Err(ClientError::Verification(_))));
+    assert!(
+        journal
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
 }
 
 /// §17: deleting uses the authoritative inventory and blocks locator reuse.

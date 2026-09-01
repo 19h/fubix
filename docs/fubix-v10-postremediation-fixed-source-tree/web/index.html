@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>fubix</title>
+    <!--
+      This page is one generic, immutable shell (§10.2). It contains no locator,
+      no key, and no per-object content: everything that identifies a Drop is
+      parsed locally from the URL fragment, which the browser does not send.
+
+      There is no inline script and no inline style anywhere in this file, and
+      there is no third-party origin in any of them. §6.2.27 records what happens
+      when a policy forbids inline styles and the interface emits them anyway:
+      the interface is simply broken in every conforming browser.
+    -->
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow, noarchive" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <noscript>
+      <p class="noscript">
+        fubix decrypts in your browser, so it needs JavaScript. Nothing is
+        readable without it, by design — the service never holds a key. If you
+        run with scripting disabled, use an independently obtained native client instead.
+      </p>
+    </noscript>
+
+    <header class="bar" id="bar" hidden>
+      <a class="wordmark" href="#/new" data-route="new">fubix</a>
+      <nav class="nav">
+        <a class="tab" href="#/new" data-route="new" id="nav-new">[ new ]</a>
+        <a class="tab" href="#/shelf" data-route="shelf" id="nav-shelf">[ shelf ]<span class="count" id="shelf-count"></span></a>
+      </nav>
+      <span class="spacer"></span>
+      <button class="identity" id="identity-button" type="button" hidden></button>
+      <span class="tagline">text only · no account · your Recovery Key is the only identity</span>
+    </header>
+
+    <main id="main"></main>
+
+    <footer class="honesty" id="honesty">
+      <button class="honesty-toggle" id="honesty-toggle" type="button">what this cannot protect you from</button>
+      <p class="honesty-text" id="honesty-text"></p>
+    </footer>
+
+    <div class="overlay" id="overlay" hidden>
+      <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-head">
+          <h2 class="sheet-title" id="sheet-title"></h2>
+          <button class="close" id="sheet-close" type="button" aria-label="close">[ x ]</button>
+        </div>
+        <div class="sheet-body" id="sheet-body"></div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <script src="./app.js" type="module"></script>
+  </body>
+</html>

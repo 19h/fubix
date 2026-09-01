@@ -10,7 +10,10 @@ normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 
 | Invariant | Enforcement | Regression evidence |
 |---|---|---|
-| Reported mutation has a durable exact successor | Native and browser clients persist an encrypted `PendingMutation` with request nonce, predecessor, and exact successor before CAS. Acknowledgement atomically anchors the successor; recoverable catalog publication and post-publish persistence precede user-visible success. Native mutation commands refuse ephemeral mode before any request. | native atomic-anchor test; browser host-ack ordering test; browser end-to-end test; executable and TLA+ correspondence models |
+| Reported mutation has a durable exact request and successor | Native and browser clients persist an encrypted `PendingMutation` containing the complete canonical signed CAS request, nonce, predecessor, and exact successor before any send. No post-send reply—including `Accepted` or a valid rejection—clears it. An apparent acceptance is followed by an authenticated fetch from the retained predecessor. Recovery validates every binding; replays identical bytes only at the exact predecessor; finalizes an exact successor or authenticated descendant; and preserves unavailable, corrupt, or forked intents. Local anchoring is idempotent, one pending Head mutation per Drop is enforced transactionally, and publication/post-publish persistence precede visible success. | exact-byte predecessor replay; commit-then-every-rejection; false acceptance; exact-successor, descendant, fork, unavailable, corrupt-journal, and double-anchor crash regressions; executable and TLA+ models |
+| Recovery never substitutes authority | The journal capability validates and replays its immutable signed request; the caller capability independently opens, refreshes, and remains on the returned `Drop`. | Control journal replayed through a Read link, followed by exact capability equality assertion |
+| Browser acknowledgements cross a real transaction boundary | WASM stages pending/Shelf state, awaits the host, then changes memory. The host persists ciphertext in IndexedDB with a strict-durability request where supported and responds only after transaction completion. A shared fail-fast lease prevents concurrent journal persistence rounds. | injected prepare, Shelf, and clear failures; in-memory non-commit assertions; real-browser test |
+| Shelf advancement requires typed ancestry evidence | Public `record`/import is equality-only for a retained checkpoint. `AuthenticatedObservation` is opaque outside the client and carries the exact manifest map produced by authorization-chain replay; only `record_authenticated` can advance a generation. | untrusted-record rejection plus authenticated-record advancement; checkpoint-fork suite |
 | Child epoch has one authority | `ChildSemantic.key_epoch` is authenticated and the enclosing header must match. Store CAS compares persisted semantics, permit, transition, current manifest, and control state. | pre-v10 substitution decode test; honest-store stale-child-after-rotation test |
 | Selection lineage is exact | Head state/manifest, child semantics/body, permits, inventory, reservations, transition, and authorization intent all carry the lineage. Ordinary operations require equality; Rotation and Repair advance exactly once. | store lineage tests; executable and TLA+ models |
 | Repair/rotation is a linearization barrier | The Head transaction calls `quarantine_prior_lineage_permits`, releases prior reservations/accounting, and marks persisted prior-lineage children quarantined. | `repair_atomically_quarantines_every_prior_lineage_permit` |
@@ -30,6 +33,7 @@ normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 | Storage is resource-bounded | Pending permits expire; committed and pending history are separate; Drop/Grant byte/object/permit ceilings and controller reserves are transactional. Per-Grant class ceilings are signed and fair by default; nested quotas attenuate, and descendants are also charged to their top-level delegation-subtree budget. | quota, nested-budget, expiry, collector, large-history, and model tests |
 | Releases bind immutable source | Staging requires clean committed `HEAD`; manifest v2 binds commit, tree, repository, workflow hash, toolchain, epoch, versions, and assets. Source export allowlists roots from `git archive HEAD` and refuses committed caches/databases. | release-policy and clean-export regressions |
 | Whole-Drop deletion is inventory-driven | Delete freezes creates, consumes authoritative inventory, cancels permits/reservations, fences cross-shard locators, and buries Head only after counters and inventory are empty. | deletion, purge, tombstone, collision, and model tests |
+| Purge cannot finalize Head state | Purge uses its own signed multi-chunk operation and never calls Head mutation completion. Pending Head intents are reconciled while opening, before purge begins. | CLI purge boundary regression; executable model |
 | Populated legacy state is never reinterpreted | Protocol, endpoint, envelope, link, local-state, release-manifest, store-schema, and cryptographic-domain namespaces are v10. | schema, label uniqueness/suffix, envelope/link, and release tests |
 
 ## Protocol and deployment truth
@@ -52,8 +56,9 @@ normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 - Browser code trusts its origin on every load. Native release verification is
   meaningful only with independently distributed policy and offline key
   custody. Same-administration CI rebuild jobs are not independent trust roots.
-- The executable v10 model output is checked byte-for-byte. Checksum-pinned TLC
-  1.8.0 exhausts 312,099 generated / 37,984 distinct states at depth 24 with no
+- The executable v10 and false-rejection model outputs are checked byte-for-byte.
+  Checksum-pinned TLC 1.8.0 exhausts 12,336,121 generated / 894,648 distinct
+  states at depth 23 with no
   error. Checksum-pinned ProVerif 2.05 proves both v10 correspondence queries;
   neither result is inherited from v9.
 

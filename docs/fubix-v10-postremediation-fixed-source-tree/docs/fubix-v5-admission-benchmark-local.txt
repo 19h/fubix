@@ -1,0 +1,17 @@
+Fubix v5 admission benchmark — local, non-portable evidence
+Date: 2026-08-28
+Command: cargo run --locked -p fubix-proto --example admission-benchmark --release
+CPU: 13th Gen Intel(R) Core(TM) i9-13900KF
+OS: Linux 6.18.0-9-generic x86_64
+Rust: rustc 1.90.0 (1159e78c4 2025-09-14)
+
+difficulty,solve_evaluations,solve_ms,solve_mhash_per_s,verify_ns
+8,1746,0.312,5.596,189
+12,760,0.137,5.558,189
+16,38703,6.890,5.617,190
+20,63381,9.777,6.483,151
+
+The solve counts are deterministic for the benchmark seeds; timings are one
+local run and are not phone, browser, GPU, ASIC, or production-fleet evidence.
+The verification column confirms the implemented server path remains one hash
+independent of client solve difficulty.

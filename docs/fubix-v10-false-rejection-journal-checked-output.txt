@@ -1,0 +1,17 @@
+vulnerable reply: REJECTED_CONFLICT
+server committed successor: True
+vulnerable journal retained: False
+successor recoverably anchored: False
+fixed reply: REJECTED_CONFLICT
+fixed journal retained after rejection: True
+fixed reconciliation: anchored-successor
+fixed successor anchored: True
+false acceptance cannot clear or anchor: True
+false acceptance remains exactly replayable: True
+all post-send replies retain prepared journal: True
+predecessor recovery replays exact bytes: True
+proved descendant finalizes without replay: True
+fork, unavailable, and corrupt preserve journal: True
+fixed preserves caller authority: True
+failed browser persistence leaves memory uncommitted: True
+network waits for durable browser acknowledgement: True

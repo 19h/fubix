@@ -1,7 +1,11 @@
 protocol-v10 adversarial remediation model
 reported mutation implies durable exact successor: True
-restart rejects served predecessor after accepted CAS: True
-restart accepts exact retained successor: True
+every post-send reply preserves the prepared journal: True
+predecessor recovery replays exact canonical request: True
+successor/descendant recovery finalizes without replay: True
+fork, unavailable, corrupt, and anchored-predecessor recovery preserve journal: True
+only authenticated Shelf recording may advance generation: True
+purge cannot finalize a Head mutation journal: True
 recovery cannot replace an unproved retained anchor: True
 same-service clean recovery stays unanchored: True
 catalog merge retains all authority and local metadata: True

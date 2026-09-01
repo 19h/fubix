@@ -1,0 +1,5 @@
+protocol-v7 unsigned transition-authority laundering
+latest Head signature valid: True
+vulnerable clean client accepted chain: True
+fabricated REPAIR actor has REPAIR right: False
+corrected clean client accepted chain: False
