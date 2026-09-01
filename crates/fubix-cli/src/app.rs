@@ -29,10 +29,10 @@ pub(crate) struct Context {
     pub style: Style,
     /// The Recovery Key, when one is available.
     recovery: Option<RecoveryKey>,
-    /// Where encrypted local state lives.
-    state_path: PathBuf,
     /// Which Shelf profile is in force.
     profile: ShelfProfile,
+    /// One cross-process writer lease spanning the complete command.
+    journal: Option<Arc<FileMutationJournal>>,
 }
 
 impl Context {
@@ -56,6 +56,17 @@ impl Context {
             ShelfProfile::Ephemeral
         };
 
+        let state_path = options
+            .state
+            .clone()
+            .unwrap_or_else(keyfile::default_state_path);
+        let journal = recovery.as_ref().map(|recovery| {
+            let roots = recovery.roots();
+            let key = PersistenceLevel::RootEnabled.state_key(&roots.device_root);
+            FileMutationJournal::new(state_path.clone(), key, profile, Some(roots)).map(Arc::new)
+        });
+        let journal = journal.transpose()?;
+
         Ok(Self {
             session,
             origin: options.origin.trim_end_matches('/').to_owned(),
@@ -65,11 +76,8 @@ impl Context {
                 Style::detect()
             },
             recovery,
-            state_path: options
-                .state
-                .clone()
-                .unwrap_or_else(keyfile::default_state_path),
             profile,
+            journal,
         })
     }
 
@@ -114,12 +122,11 @@ impl Context {
 
     /// Opens encrypted local state.
     pub(crate) fn local(&self) -> Result<LocalStore> {
-        let roots = self.roots()?;
-        let key = PersistenceLevel::RootEnabled.state_key(&roots.device_root);
-        if let Some(parent) = self.state_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        LocalStore::open(&self.state_path, key).map_err(CliError::from)
+        self.journal
+            .as_ref()
+            .ok_or(CliError::NoRecoveryKey)?
+            .local_store()
+            .map_err(CliError::from)
     }
 
     /// Journal installed on every mutating Drop before it can issue CAS.
@@ -130,14 +137,8 @@ impl Context {
                     .into(),
             ));
         }
-        let roots = self.roots()?;
-        let key = PersistenceLevel::RootEnabled.state_key(&roots.device_root);
-        Ok(Arc::new(FileMutationJournal::new(
-            self.state_path.clone(),
-            key,
-            self.profile,
-            Some(roots),
-        )))
+        let journal = Arc::clone(self.journal.as_ref().ok_or(CliError::NoRecoveryKey)?);
+        Ok(journal)
     }
 
     /// Loads the Shelf, creating an empty one if none is stored.
@@ -159,7 +160,7 @@ impl Context {
     }
 
     /// Saves the Shelf locally and, in the recoverable profile, publishes it.
-    pub(crate) async fn save_shelf(&self, local: &LocalStore, shelf: &mut Shelf) -> Result<()> {
+    pub(crate) async fn save_shelf(&self, local: &mut LocalStore, shelf: &mut Shelf) -> Result<()> {
         local.save_shelf(shelf)?;
         if self.profile == ShelfProfile::Recoverable {
             shelf.publish(&self.session).await?;
@@ -186,7 +187,7 @@ impl Context {
             )));
         }
         let mut shelf = self.load_shelf(&mut local)?;
-        self.save_shelf(&local, &mut shelf).await?;
+        self.save_shelf(&mut local, &mut shelf).await?;
         for nonce in completed {
             local.complete_mutation(nonce)?;
         }

@@ -20,10 +20,10 @@ use fubix_proto::objects::{ObjectKind, SealedObject};
 use fubix_proto::suite::PROTOCOL_VERSION;
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{
-    Admission, CasRequest, CreateRequest, FetchRequest, MAX_PURGE_TARGETS, Operation,
-    PurgeManifest, PurgeRequest, QuotaRequest, QuotaResponse, RejectionCode, RequestContext,
-    ResponseKind, ServerAuthority, StoredObject, authority_set_hash, body_hash, endpoint,
-    purge_body, purge_target_set_hash,
+    Admission, CasRequest, CreateRequest, DestructiveReceipt, FetchRequest, MAX_PURGE_TARGETS,
+    Operation, PurgeManifest, PurgeRequest, QuotaRequest, QuotaResponse, RejectionCode,
+    RequestContext, ResponseKind, ServerAuthority, StoredObject, authority_set_hash, body_hash,
+    destructive_request_commitment, endpoint, purge_body, purge_target_set_hash,
 };
 
 use crate::error::{ClientError, Result};
@@ -378,12 +378,42 @@ impl Session {
         &self,
         operation: Operation,
         locator: Locator,
+        targets: Vec<Locator>,
+        expected_generation: u64,
+        expected_manifest: Digest,
+        absolute_max_expiry: Timestamp,
+        signer: &SigningKey,
+        grant: GrantId,
+    ) -> Result<DestructiveReceipt> {
+        let prepared = self.prepare_destructive(
+            operation,
+            locator,
+            targets,
+            expected_generation,
+            expected_manifest,
+            absolute_max_expiry,
+            signer,
+            grant,
+        )?;
+        self.submit_prepared_destructive(&prepared).await
+    }
+
+    /// Constructs every exact signed purge/delete request without transmitting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the journal binds the complete destructive authorization context"
+    )]
+    pub fn prepare_destructive(
+        &self,
+        operation: Operation,
+        locator: Locator,
         mut targets: Vec<Locator>,
         expected_generation: u64,
         expected_manifest: Digest,
+        absolute_max_expiry: Timestamp,
         signer: &SigningKey,
         grant: GrantId,
-    ) -> Result<Accepted> {
+    ) -> Result<PreparedDestructive> {
         targets.sort_unstable();
         targets.dedup();
         targets.retain(|target| *target != locator);
@@ -404,33 +434,30 @@ impl Session {
             batch_count,
         };
 
-        let mut last = None;
+        let mut requests = Vec::with_capacity(targets.len().div_ceil(MAX_PURGE_TARGETS) + 1);
         for (index, chunk) in targets.chunks(MAX_PURGE_TARGETS).enumerate() {
             let batch_index = u32::try_from(index)
                 .map_err(|_| ClientError::Verification("purge has too many chunks".into()))?;
-            last = Some(
-                self.purge_chunk(
-                    operation,
-                    locator,
-                    expected_generation,
-                    expected_manifest,
-                    manifest,
-                    batch_index,
-                    false,
-                    chunk.to_vec(),
-                    signer,
-                    grant,
-                )
-                .await?,
-            );
+            requests.push(Self::prepare_purge_chunk(
+                operation,
+                locator,
+                expected_generation,
+                expected_manifest,
+                manifest,
+                batch_index,
+                false,
+                chunk.to_vec(),
+                signer,
+                grant,
+            )?);
         }
 
-        if last.is_none() && operation == Operation::Purge {
+        if requests.is_empty() && operation == Operation::Purge {
             return Err(ClientError::Verification(
                 "purge target set is empty".into(),
             ));
         }
-        self.purge_chunk(
+        requests.push(Self::prepare_purge_chunk(
             operation,
             locator,
             expected_generation,
@@ -441,16 +468,27 @@ impl Session {
             Vec::new(),
             signer,
             grant,
-        )
-        .await
+        )?);
+        let finalizer = requests.last().ok_or_else(|| {
+            ClientError::Verification("destructive operation has no finalizer".into())
+        })?;
+        let receipt = DestructiveReceipt {
+            operation,
+            locator,
+            expected_generation,
+            expected_manifest,
+            manifest,
+            request_commitment: destructive_request_commitment(finalizer),
+            absolute_max_expiry,
+        };
+        Ok(PreparedDestructive { requests, receipt })
     }
 
     #[expect(
         clippy::too_many_arguments,
         reason = "a purge chunk binds its full manifest"
     )]
-    async fn purge_chunk(
-        &self,
+    fn prepare_purge_chunk(
         operation: Operation,
         locator: Locator,
         expected_generation: u64,
@@ -461,7 +499,7 @@ impl Session {
         targets: Vec<Locator>,
         signer: &SigningKey,
         grant: GrantId,
-    ) -> Result<Accepted> {
+    ) -> Result<PurgeRequest> {
         let context = RequestContext {
             protocol_version: PROTOCOL_VERSION,
             operation,
@@ -477,14 +515,85 @@ impl Session {
             expected_manifest: Some(expected_manifest),
             object_kind: ObjectKind::Head,
         };
-        let request = PurgeRequest {
+        Ok(PurgeRequest {
             request: context.sign(signer),
             targets,
             manifest,
             batch_index,
             finalize,
-        };
-        accepted(call(self.transport.as_ref(), endpoint::PURGE, &request).await?)
+        })
+    }
+
+    /// Replays the exact prepared bytes and accepts only the exact terminal receipt.
+    pub async fn submit_prepared_destructive(
+        &self,
+        prepared: &PreparedDestructive,
+    ) -> Result<DestructiveReceipt> {
+        for (index, request) in prepared.requests.iter().enumerate() {
+            let response = call_canonical(
+                self.transport.as_ref(),
+                endpoint::PURGE,
+                &request.to_canonical(),
+            )
+            .await?;
+            if index + 1 == prepared.requests.len() {
+                let receipt = match response {
+                    ResponseKind::Terminal(receipt) if receipt == prepared.receipt => receipt,
+                    ResponseKind::Unavailable => return Err(ClientError::Unavailable),
+                    ResponseKind::Rejected(code) => return Err(ClientError::Refused(code)),
+                    other => return Err(unexpected(&other)),
+                };
+                // A single successful response can be the reply that was lost
+                // at the original crash boundary. Re-submit the byte-identical
+                // finalizer and require the server's durable terminal record to
+                // answer it identically before the client anchors completion.
+                let confirmation = call_canonical(
+                    self.transport.as_ref(),
+                    endpoint::PURGE,
+                    &request.to_canonical(),
+                )
+                .await?;
+                return match confirmation {
+                    ResponseKind::Terminal(confirmed) if confirmed == receipt => Ok(receipt),
+                    ResponseKind::Unavailable => Err(ClientError::Unavailable),
+                    ResponseKind::Rejected(code) => Err(ClientError::Refused(code)),
+                    other => Err(unexpected(&other)),
+                };
+            }
+            let accepted = accepted(response)?;
+            if accepted.generation != prepared.receipt.expected_generation
+                || accepted.absolute_max_expiry != prepared.receipt.absolute_max_expiry
+            {
+                return Err(ClientError::Tampered);
+            }
+        }
+        Err(ClientError::Verification(
+            "destructive operation has no terminal request".into(),
+        ))
+    }
+}
+
+/// Fully signed destructive request set prepared before any transmission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDestructive {
+    requests: Vec<PurgeRequest>,
+    receipt: DestructiveReceipt,
+}
+
+impl PreparedDestructive {
+    /// Exact canonical signed requests, ending with the finalizer.
+    pub fn canonical_requests(&self) -> Vec<Vec<u8>> {
+        self.requests.iter().map(Encode::to_canonical).collect()
+    }
+
+    /// Exact terminal receipt these request bytes authorize.
+    pub const fn expected_receipt(&self) -> DestructiveReceipt {
+        self.receipt
+    }
+
+    /// Reconstructs a prepared request set after journal validation.
+    pub(crate) fn from_verified(requests: Vec<PurgeRequest>, receipt: DestructiveReceipt) -> Self {
+        Self { requests, receipt }
     }
 }
 

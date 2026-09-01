@@ -1,0 +1,3 @@
+vulnerable stale writer erased checkpoint 101: True
+fenced stale writer accepted: False
+corrected checkpoint retained: 101

@@ -63,8 +63,10 @@ use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{Operation, ServerAuthority, StoredObject, body_hash};
 
 use crate::error::{ClientError, Result};
-use crate::mutation::{MutationJournal, MutationPhase, PendingMutation};
-use crate::session::Session;
+use crate::mutation::{
+    DestructivePhase, MutationJournal, MutationPhase, PendingDestructiveOperation, PendingMutation,
+};
+use crate::session::{PreparedDestructive, Session};
 
 /// Largest number of revisions a single traversal will visit.
 ///
@@ -189,9 +191,15 @@ pub struct AuthenticatedObservation {
     pub(crate) head: HeadState,
     pub(crate) manifest: Digest,
     pub(crate) authorization_manifests: BTreeMap<u64, (Digest, Digest)>,
+    pub(crate) observed_at: Timestamp,
 }
 
 impl AuthenticatedObservation {
+    /// Exact durable checkpoint represented by this authenticated observation.
+    pub fn checkpoint(&self) -> Checkpoint {
+        checkpoint_for(&self.head, self.manifest, self.observed_at)
+    }
+
     pub(crate) fn authenticates_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
         if checkpoint_matches_authenticated_lineage(
             checkpoint,
@@ -230,6 +238,11 @@ impl DeletionDrop<'_> {
     /// Scope being removed.
     pub const fn scope(&self) -> fubix_proto::ids::DropScope {
         self.drop.capability.scope
+    }
+
+    /// Installs the mandatory durability boundary for whole-Drop deletion.
+    pub fn set_mutation_journal(&mut self, journal: Arc<dyn MutationJournal>) {
+        self.drop.set_mutation_journal(journal);
     }
 
     /// Deletes the Head and the server's complete child inventory.
@@ -670,7 +683,8 @@ impl<'a> Drop<'a> {
             }
 
             drop.authenticates_checkpoint(&mutation.successor)?;
-            journal.accepted(&mutation).await?;
+            let observation = drop.authenticated_observation()?;
+            journal.accepted(&mutation, &observation).await?;
             Ok(drop)
         })
     }
@@ -771,6 +785,7 @@ impl<'a> Drop<'a> {
             head: self.head.clone(),
             manifest: self.head_manifest()?,
             authorization_manifests: self.authorization_manifests.clone(),
+            observed_at: self.session.now(),
         })
     }
 
@@ -1897,22 +1912,7 @@ impl<'a> Drop<'a> {
         if targets.is_empty() {
             return Ok(());
         }
-        self.session
-            .purge(
-                Operation::Purge,
-                self.locator()?,
-                targets,
-                self.head.generation,
-                self.head_sealed
-                    .header
-                    .head_manifest
-                    .ok_or(ClientError::Tampered)?
-                    .commitment(),
-                &self.authority_seed()?.signing_key(),
-                self.grant_id(),
-            )
-            .await
-            .map(|_| ())
+        self.execute_destructive(Operation::Purge, targets).await
     }
 
     /// Removes the ciphertext of every revision and event, leaving the Drop.
@@ -1922,22 +1922,7 @@ impl<'a> Drop<'a> {
         if targets.is_empty() {
             return Ok(());
         }
-        self.session
-            .purge(
-                Operation::Purge,
-                self.locator()?,
-                targets,
-                self.head.generation,
-                self.head_sealed
-                    .header
-                    .head_manifest
-                    .ok_or(ClientError::Tampered)?
-                    .commitment(),
-                &self.authority_seed()?.signing_key(),
-                self.grant_id(),
-            )
-            .await
-            .map(|_| ())
+        self.execute_destructive(Operation::Purge, targets).await
     }
 
     /// Deletes the Drop and every server-inventoried child from active service.
@@ -1947,22 +1932,59 @@ impl<'a> Drop<'a> {
     /// lifetime. Nothing here reaches copies a reader already holds.
     pub async fn delete(&mut self) -> Result<()> {
         self.capability.require(Rights::DELETE)?;
-        self.session
-            .purge(
-                Operation::Delete,
-                self.locator()?,
-                Vec::new(),
-                self.head.generation,
-                self.head_sealed
-                    .header
-                    .head_manifest
-                    .ok_or(ClientError::Tampered)?
-                    .commitment(),
-                &self.authority_seed()?.signing_key(),
-                self.grant_id(),
-            )
+        self.execute_destructive(Operation::Delete, Vec::new())
             .await
-            .map(|_| ())
+    }
+
+    async fn execute_destructive(
+        &mut self,
+        operation: Operation,
+        targets: Vec<Locator>,
+    ) -> Result<()> {
+        let journal = self.mutation_journal.as_ref().ok_or_else(|| {
+            ClientError::LocalState("purge/delete requires a durable exact-request journal".into())
+        })?;
+        let manifest = self.head_manifest()?;
+        let predecessor = checkpoint_for(&self.head, manifest, self.session.now());
+        let prepared = self.session.prepare_destructive(
+            operation,
+            self.locator()?,
+            targets,
+            self.head.generation,
+            manifest,
+            self.head.absolute_max_expiry,
+            &self.authority_seed()?.signing_key(),
+            self.grant_id(),
+        )?;
+        let expected_receipt = prepared.expected_receipt();
+        let pending = PendingDestructiveOperation {
+            operation_id: expected_receipt.manifest.operation_id,
+            operation,
+            scope: self.capability.scope,
+            capability: self.capability.to_fragment(),
+            predecessor,
+            canonical_requests: prepared.canonical_requests(),
+            expected_receipt,
+            phase: DestructivePhase::Prepared,
+        };
+        // Verify the round trip before the first durable write or transmission.
+        pending.prepared_requests()?;
+        journal.prepare_destructive(&pending).await?;
+        let receipt = self.session.submit_prepared_destructive(&prepared).await?;
+        journal.terminal_destructive(&pending, &receipt).await
+    }
+
+    /// Replays a crash-surviving purge/delete request set byte for byte and
+    /// clears it only after the exact terminal receipt is durably anchored.
+    pub async fn reconcile_destructive(
+        session: &Session,
+        pending: &PendingDestructiveOperation,
+        journal: Arc<dyn MutationJournal>,
+    ) -> Result<()> {
+        let requests = pending.prepared_requests()?;
+        let prepared = PreparedDestructive::from_verified(requests, pending.expected_receipt);
+        let receipt = session.submit_prepared_destructive(&prepared).await?;
+        journal.terminal_destructive(pending, &receipt).await
     }
 
     /// Writes a new Head, refreshing on conflict so the caller sees a live error.
@@ -2187,7 +2209,8 @@ impl<'a> Drop<'a> {
             self.refresh().await?;
             self.authenticates_checkpoint(&mutation.successor)?;
             if let Some(journal) = &self.mutation_journal {
-                journal.accepted(&mutation).await?;
+                let observation = self.authenticated_observation()?;
+                journal.accepted(&mutation, &observation).await?;
             }
             Ok(accepted.expiry)
         })

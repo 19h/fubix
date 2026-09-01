@@ -541,7 +541,7 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
         finalize: true,
     };
     let (_, response) = call(&state, endpoint::PURGE, &purge).await;
-    assert!(matches!(response, ResponseKind::Accepted { .. }));
+    assert!(matches!(response, ResponseKind::Terminal(_)));
 
     let (_, response) = call(&state, endpoint::FETCH, &FetchRequest { locator }).await;
     assert_eq!(response, ResponseKind::Unavailable);

@@ -85,7 +85,7 @@ impl Counters {
     fn record(&self, outcome: &Outcome) {
         Self::bump(&self.mutations);
         match outcome {
-            Outcome::Accepted { .. } => {}
+            Outcome::Accepted { .. } | Outcome::Terminal(_) => {}
             Outcome::Unavailable => Self::bump(&self.unavailable),
             Outcome::Rejected(_) => Self::bump(&self.rejected),
         }
@@ -166,7 +166,10 @@ enum Pending {
         oneshot::Sender<Result<Option<ChildPermit>>>,
         Option<Box<ChildPermit>>,
     ),
-    AuthorizedPurge(oneshot::Sender<Result<AuthorizedPurge>>, AuthorizedPurge),
+    AuthorizedPurge(
+        oneshot::Sender<Result<AuthorizedPurge>>,
+        Box<AuthorizedPurge>,
+    ),
     Collect(oneshot::Sender<Result<CollectReport>>, CollectReport),
     Check(
         oneshot::Sender<Result<ConsistencyReport>>,
@@ -183,7 +186,7 @@ impl Pending {
             Self::Outcome(reply, outcome) => drop(reply.send(Ok(outcome))),
             Self::Permit(reply, permit) => drop(reply.send(Ok(permit.map(|permit| *permit)))),
             Self::AuthorizedPurge(reply, authorization) => {
-                drop(reply.send(Ok(authorization)));
+                drop(reply.send(Ok(*authorization)));
             }
             Self::Collect(reply, report) => drop(reply.send(Ok(report))),
             Self::Check(reply, report) => drop(reply.send(Ok(report))),
@@ -488,10 +491,10 @@ fn apply_batch(
                 | Job::Cas(_, reply) => Pending::Outcome(reply, Outcome::Unavailable),
                 Job::AuthorizePurge(_, reply) => Pending::AuthorizedPurge(
                     reply,
-                    AuthorizedPurge {
+                    Box::new(AuthorizedPurge {
                         outcome: Outcome::Unavailable,
                         execution: None,
-                    },
+                    }),
                 ),
                 Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
                 Job::PurgeTargets { reply, .. }
@@ -547,7 +550,7 @@ fn apply_batch(
             Job::AuthorizePurge(command, reply) => {
                 engine::authorize_purge(&txn, &command).map(|authorization| {
                     counters.record(&authorization.outcome);
-                    Pending::AuthorizedPurge(reply, authorization)
+                    Pending::AuthorizedPurge(reply, Box::new(authorization))
                 })
             }
             Job::PurgeTargets {

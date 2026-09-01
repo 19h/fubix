@@ -1,9 +1,0 @@
-post-mutation Head: A11
-persisted Shelf checkpoint: A10
-rollback to pre-mutation Head accepted: True
-successful mutation omitted from accepted ancestry: True
-checkpoint after replayed recovery: A5
-older Head accepted after recovery overwrite: True
-previously trusted A10 retained: False
-corrected rollback accepted: False
-corrected recovery may replace A11 with A5: False

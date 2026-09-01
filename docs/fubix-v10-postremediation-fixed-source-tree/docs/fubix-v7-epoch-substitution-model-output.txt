@@ -1,7 +1,0 @@
-protocol-v7 stale-child epoch substitution
-old child actual epoch: 4
-transition claimed epoch: 5
-vulnerable honest store accepted: True
-clean client accepted selected child: False
-Head advanced: True
-corrected store accepted: False

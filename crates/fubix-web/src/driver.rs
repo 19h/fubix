@@ -42,6 +42,10 @@ pub const DURABLE_SHELF: &str = "fubix-local:durable-shelf";
 pub const DURABLE_MUTATIONS: &str = "fubix-local:durable-mutations";
 /// Remove the encrypted pending-mutation set after the Shelf is durable.
 pub const CLEAR_MUTATIONS: &str = "fubix-local:clear-mutations";
+/// Replace the encrypted pending purge/delete set.
+pub const DURABLE_DESTRUCTIVE: &str = "fubix-local:durable-destructive";
+/// Remove a destructive journal only after its terminal receipt is durable.
+pub const CLEAR_DESTRUCTIVE: &str = "fubix-local:clear-destructive";
 
 /// A request the host must perform.
 #[derive(Debug, Clone, PartialEq, Eq)]

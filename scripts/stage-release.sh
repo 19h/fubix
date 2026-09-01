@@ -52,7 +52,7 @@ FUBIX_REPRO_FLAGS="$remap_flag" \
 
 cp "$target_root/release/fubix" "$output/fubix"
 cp "$target_root/release/fubixd" "$output/fubixd"
-cp web/app.css web/app.js web/favicon.svg web/index.html "$output/web/"
+cp web/app.css web/app.js web/favicon.svg web/index.html web/storage.js "$output/web/"
 cp release/security-headers.txt "$output/web/security-headers.txt"
 
 export FUBIX_PACKAGE_VERSION

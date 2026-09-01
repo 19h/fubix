@@ -1,5 +1,0 @@
-# The browser engine supplies its own randomness backend: a single host import,
-# declared in `fubix-web::random`, rather than a binding generator. See that
-# module for why the boundary is drawn there.
-[target.wasm32-unknown-unknown]
-rustflags = ["--cfg", "getrandom_backend=\"custom\""]

@@ -28,6 +28,7 @@ required = {
     "web/favicon.svg",
     "web/fubix_web.wasm",
     "web/index.html",
+    "web/storage.js",
     "web/security-headers.txt",
 }
 for field in ("rustc", "linker", "source_revision", "source_tree", "source_repository"):

@@ -22,6 +22,7 @@ REQUIRED = (
     "web/favicon.svg",
     "web/fubix_web.wasm",
     "web/index.html",
+    "web/storage.js",
     "web/security-headers.txt",
 )
 

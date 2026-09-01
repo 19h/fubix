@@ -366,6 +366,9 @@ impl Store {
         };
         let authorization = primary.authorize_purge(command).await?;
         let outcome = authorization.outcome;
+        if matches!(outcome, Outcome::Terminal(_)) {
+            return Ok(outcome);
+        }
         if !outcome.is_accepted() {
             return Ok(outcome);
         }
@@ -427,10 +430,13 @@ impl Store {
                 "delete anchor changed before manifest finalization".into(),
             ));
         }
-        if execution.finalize && !primary.finish_purge(execution).await? {
-            return Err(StoreError::Engine(
-                "purge finalizer lost its durable authorization".into(),
-            ));
+        if execution.finalize {
+            if !primary.finish_purge(execution.clone()).await? {
+                return Err(StoreError::Engine(
+                    "purge finalizer lost its durable authorization".into(),
+                ));
+            }
+            return Ok(Outcome::Terminal(execution.receipt()));
         }
         Ok(outcome)
     }

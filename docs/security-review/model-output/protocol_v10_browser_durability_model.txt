@@ -1,0 +1,2 @@
+vulnerable sent before durable commit: True
+corrected durable before send: True

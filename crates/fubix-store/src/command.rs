@@ -10,7 +10,9 @@ use fubix_proto::crypto::{Digest, hash};
 use fubix_proto::ids::{Locator, RequestNonce};
 use fubix_proto::objects::ObjectKind;
 use fubix_proto::time::Timestamp;
-use fubix_proto::wire::{PurgeManifest, ServerAuthority, SignedRequest};
+use fubix_proto::wire::{
+    PurgeManifest, PurgeRequest, ServerAuthority, SignedRequest, destructive_request_commitment,
+};
 
 /// A mutation phase with its own idempotent effect.
 ///
@@ -192,20 +194,16 @@ impl PurgeCommand {
     /// Exact command identity for one purge chunk or finalizer.
     pub(crate) fn idempotency(&self) -> IdempotencyBinding {
         let request_commitment = command_commitment(3, |writer| {
-            let mut map = writer.map(7);
+            let mut map = writer.map(2);
             self.locator.encode(map.key(1));
-            let mut targets = map.key(2).array(self.targets.len());
-            for target in &self.targets {
-                target.encode(targets.item());
+            PurgeRequest {
+                request: self.request,
+                targets: self.targets.clone(),
+                manifest: self.manifest,
+                batch_index: self.batch_index,
+                finalize: self.finalize,
             }
-            targets.finish();
-            self.request.encode(map.key(3));
-            self.manifest.encode(map.key(4));
-            map.key(5).uint(u64::from(self.batch_index));
-            map.key(6).bool(self.finalize);
-            // Domain extension point. Keeping it explicit makes a future field
-            // addition change the commitment shape rather than being omitted.
-            map.key(7).bytes(&[]);
+            .encode(map.key(2));
             map.finish();
         });
         IdempotencyBinding {
@@ -214,6 +212,17 @@ impl PurgeCommand {
             nonce: self.request.context.request_nonce,
             request_commitment,
         }
+    }
+
+    /// Wire-visible exact signed request commitment returned in terminal receipts.
+    pub(crate) fn destructive_request_commitment(&self) -> Digest {
+        destructive_request_commitment(&PurgeRequest {
+            request: self.request,
+            targets: self.targets.clone(),
+            manifest: self.manifest,
+            batch_index: self.batch_index,
+            finalize: self.finalize,
+        })
     }
 }
 

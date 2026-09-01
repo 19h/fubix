@@ -64,8 +64,10 @@ pub use error::{ClientError, Result};
 pub use grants::{Delegate, OfferTerms};
 #[cfg(not(target_family = "wasm"))]
 pub use local::{FileMutationJournal, JournalEntry, LocalStore, Phase};
-pub use mutation::{MutationJournal, MutationPhase, PendingMutation};
-pub use session::{Accepted, Clock, PreparedCas, Session};
+pub use mutation::{
+    DestructivePhase, MutationJournal, MutationPhase, PendingDestructiveOperation, PendingMutation,
+};
+pub use session::{Accepted, Clock, PreparedCas, PreparedDestructive, Session};
 pub use shelf::{Shelf, ShelfProfile};
 pub use status::{ClientIntegrity, SecurityState, StatusRow, WitnessState};
 #[cfg(not(target_family = "wasm"))]

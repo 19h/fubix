@@ -23,11 +23,15 @@ use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
 use fubix_client::transport::{
     BoxFuture, FRAME_PROFILE, NetworkProfile, Transport, TransportError,
 };
-use fubix_client::{ClientError, Drop, MutationJournal, PendingMutation, RepairAnchors, Session};
+use fubix_client::{
+    AuthenticatedObservation, ClientError, DestructivePhase, Drop, FileMutationJournal,
+    MutationJournal, PendingDestructiveOperation, PendingMutation, RepairAnchors, Session,
+    ShelfProfile,
+};
 use fubix_proto::capability::Capability;
-use fubix_proto::codec::Decode as _;
-use fubix_proto::crypto::{SigningKey, SymmetricKey};
-use fubix_proto::ids::InvitationId;
+use fubix_proto::codec::{Decode as _, Encode as _};
+use fubix_proto::crypto::{Digest, SigningKey, SymmetricKey};
+use fubix_proto::ids::{InvitationId, Locator, ROOT_GRANT_ID};
 use fubix_proto::keys::{DropSecrets, PersonaKeys, RecoveryKey};
 use fubix_proto::objects::{
     AttributionMode, Audience, Checkpoint, Document, DocumentFile, HeadTransition, ObjectKind,
@@ -36,7 +40,10 @@ use fubix_proto::objects::{
 use fubix_proto::rights::Rights;
 use fubix_proto::suite::{Suite, Version};
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
-use fubix_proto::wire::{CasRequest, RejectionCode, ResponseKind};
+use fubix_proto::wire::{
+    CasRequest, DestructiveReceipt, Operation, PurgeRequest, RejectionCode, ResponseKind,
+    body_hash, purge_body,
+};
 use fubix_proto::witness::MerkleLog;
 use fubix_server::config::{AdmissionConfig, Config, StorageConfig};
 use fubix_server::{AppState, build_state};
@@ -294,10 +301,87 @@ impl Transport for CasFault {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DestructiveFaultMode {
+    LoseCommittedReply,
+    FalsifyCommittedReply,
+}
+
+#[derive(Debug)]
+struct DestructiveFault {
+    inner: Arc<Loopback>,
+    mode: Mutex<Option<DestructiveFaultMode>>,
+    frames: Mutex<Vec<Vec<u8>>>,
+}
+
+impl DestructiveFault {
+    fn new(inner: Arc<Loopback>, mode: DestructiveFaultMode) -> Self {
+        Self {
+            inner,
+            mode: Mutex::new(Some(mode)),
+            frames: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn canonical_requests(&self) -> Vec<Vec<u8>> {
+        self.frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|frame| fubix_proto::padding::unpad(frame).unwrap().to_vec())
+            .collect()
+    }
+}
+
+impl Transport for DestructiveFault {
+    fn send<'a>(
+        &'a self,
+        path: &'a str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        Box::pin(async move {
+            if path != fubix_proto::wire::endpoint::PURGE {
+                return self.inner.send(path, body).await;
+            }
+            self.frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(body.clone());
+            let response = self.inner.send(path, body).await?;
+            match self
+                .mode
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                Some(DestructiveFaultMode::LoseCommittedReply) => Err(TransportError::Unreachable(
+                    "injected loss after Delete commit".into(),
+                )),
+                Some(DestructiveFaultMode::FalsifyCommittedReply) => fubix_proto::wire::frame(
+                    FRAME_PROFILE,
+                    &ResponseKind::Rejected(RejectionCode::Conflict),
+                )
+                .map_err(|_| TransportError::TooLarge),
+                None => Ok(response),
+            }
+        })
+    }
+
+    fn profile(&self) -> NetworkProfile {
+        NetworkProfile::InProcess
+    }
+
+    fn origin(&self) -> &'static str {
+        "in-process"
+    }
+}
+
 #[derive(Debug, Default)]
 struct RecordingMutationJournal {
     prepared: Mutex<Vec<PendingMutation>>,
-    accepted: Mutex<Vec<PendingMutation>>,
+    accepted: Mutex<Vec<(PendingMutation, Checkpoint)>>,
+    destructive: Mutex<Vec<PendingDestructiveOperation>>,
+    terminal: Mutex<Vec<DestructiveReceipt>>,
 }
 
 impl MutationJournal for RecordingMutationJournal {
@@ -317,12 +401,44 @@ impl MutationJournal for RecordingMutationJournal {
     fn accepted<'a>(
         &'a self,
         mutation: &'a PendingMutation,
+        observation: &'a AuthenticatedObservation,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
         Box::pin(async move {
             self.accepted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(mutation.clone());
+                .push((mutation.clone(), observation.checkpoint()));
+            Ok(())
+        })
+    }
+
+    fn prepare_destructive<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            operation.prepared_requests()?;
+            self.destructive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(operation.clone());
+            Ok(())
+        })
+    }
+
+    fn terminal_destructive<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+        receipt: &'a DestructiveReceipt,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            if receipt != &operation.expected_receipt {
+                return Err(ClientError::Tampered);
+            }
+            self.terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(*receipt);
             Ok(())
         })
     }
@@ -1307,6 +1423,7 @@ async fn controller_can_repair_when_normal_history_opening_fails() {
     owner.edit(&document("two")).await.unwrap();
     let missing = owner.head().heads[0];
     let capability = owner.capability().clone();
+    owner.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     owner.purge(&[missing]).await.unwrap();
 
     assert!(matches!(
@@ -2007,14 +2124,13 @@ async fn a_descendant_finalizes_a_lost_acknowledgement_without_replay() {
     .unwrap();
     assert_eq!(recovered.head().generation, later.head().generation);
     assert!(recovery_transport.canonical_requests().is_empty());
-    assert_eq!(
-        journal
-            .accepted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len(),
-        1
-    );
+    let accepted = journal
+        .accepted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].1, checkpoint(&later));
+    assert!(accepted[0].1.generation > accepted[0].0.successor.generation);
 }
 
 /// A different successor of the same predecessor is an authenticated fork, not
@@ -2105,6 +2221,7 @@ async fn deleting_removes_every_inventoried_object() {
     let latest_transition = drop.head().transition.unwrap().locator;
     assert!(reachable.len() >= 2);
 
+    drop.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     drop.delete().await.unwrap();
 
     // The Head is gone.
@@ -2150,6 +2267,211 @@ async fn deleting_removes_every_inventoried_object() {
         recreated.is_err(),
         "a deleted locator must not be recreatable"
     );
+}
+
+/// F10.1-03: neither a lost terminal reply nor a forged rejection can erase
+/// the exact Delete request. Restart reconciliation replays the identical bytes
+/// and accepts only the durable terminal receipt bound into the tombstone.
+#[tokio::test]
+async fn delete_commit_with_lost_or_falsified_reply_reconciles_exactly() {
+    for mode in [
+        DestructiveFaultMode::LoseCommittedReply,
+        DestructiveFaultMode::FalsifyCommittedReply,
+    ] {
+        let harness = harness();
+        let (recovery, secrets, persona) = owner_identity();
+        let scope = secrets.scope;
+        let created = Drop::create(
+            &harness.session,
+            secrets,
+            persona,
+            &document("terminal"),
+            DropOptions::default(),
+        )
+        .await
+        .unwrap();
+        let capability = created.capability().clone();
+        let locator = created.locator().unwrap();
+        drop(created);
+
+        let fault = Arc::new(DestructiveFault::new(Arc::clone(&harness.loopback), mode));
+        let session =
+            Session::new(Arc::clone(&fault) as Arc<dyn Transport>).with_clock(Clock::Fixed(T0));
+        let journal = Arc::new(RecordingMutationJournal::default());
+        let mut deletion = Drop::open_for_deletion(
+            &session,
+            capability,
+            recovery.roots().persona(scope),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        deletion.set_mutation_journal(journal.clone());
+        assert!(deletion.delete().await.is_err());
+
+        let pending = journal
+            .destructive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .clone();
+        assert_eq!(fault.canonical_requests(), pending.canonical_requests);
+        assert!(
+            journal
+                .terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        Drop::reconcile_destructive(&harness.session, &pending, journal.clone())
+            .await
+            .unwrap();
+        {
+            let terminal = journal
+                .terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(terminal.as_slice(), &[pending.expected_receipt]);
+        }
+        assert!(harness.session.fetch(locator).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn native_delete_terminal_receipt_is_durable_before_journal_retirement() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let created = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("durable terminal"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = created.capability().clone();
+    drop(created);
+
+    let local_directory = tempfile::tempdir().unwrap();
+    let key = SymmetricKey::new([0xD7; 32]);
+    let journal = Arc::new(
+        FileMutationJournal::new(
+            local_directory.path().join("state.redb"),
+            key,
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap(),
+    );
+    {
+        let mut local = journal.local_store().unwrap();
+        assert!(
+            local
+                .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+                .unwrap()
+                .is_none()
+        );
+        local.save_shelf(&Shelf::local_only(&recovery)).unwrap();
+    }
+
+    let mut deletion = Drop::open_for_deletion(
+        &harness.session,
+        capability,
+        recovery.roots().persona(scope),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    deletion.set_mutation_journal(journal.clone());
+    deletion.delete().await.unwrap();
+
+    let mut local = journal.local_store().unwrap();
+    assert!(local.pending_destructive().unwrap().is_empty());
+    let shelf = local
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap();
+    let receipt = shelf.destructive_receipt(scope).unwrap();
+    assert_eq!(receipt.operation, fubix_proto::wire::Operation::Delete);
+}
+
+#[test]
+fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
+    let harness = harness();
+    let (_, secrets, _) = owner_identity();
+    let capability = Capability::owner(
+        Version::CURRENT,
+        secrets.scope,
+        secrets.root,
+        secrets.authority,
+    );
+    let signer = capability.signing_key().unwrap();
+    let predecessor = Checkpoint {
+        generation: 7,
+        manifest_digest: Digest::from_bytes([0x81; 32]),
+        authority_commitment: Digest::from_bytes([0x82; 32]),
+        absolute_max_expiry: T0.saturating_add(MAX_LIFETIME),
+        observed_at: T0,
+        witness_tree_heads: Vec::new(),
+    };
+    let prepared = harness
+        .session
+        .prepare_destructive(
+            Operation::Purge,
+            capability.head_locator().unwrap(),
+            vec![Locator::from_bytes([0x83; 32])],
+            predecessor.generation,
+            predecessor.manifest_digest,
+            predecessor.absolute_max_expiry,
+            &signer,
+            ROOT_GRANT_ID,
+        )
+        .unwrap();
+    let operation = PendingDestructiveOperation {
+        operation_id: prepared.expected_receipt().manifest.operation_id,
+        operation: Operation::Purge,
+        scope: capability.scope,
+        capability: capability.to_fragment(),
+        predecessor,
+        canonical_requests: prepared.canonical_requests(),
+        expected_receipt: prepared.expected_receipt(),
+        phase: DestructivePhase::Prepared,
+    };
+    assert!(operation.prepared_requests().is_ok());
+
+    let mut corrupt = operation.clone();
+    corrupt.canonical_requests[0][0] ^= 0x80;
+    assert!(corrupt.prepared_requests().is_err());
+
+    let mut reordered = operation.clone();
+    reordered.canonical_requests.swap(0, 1);
+    assert!(reordered.prepared_requests().is_err());
+
+    let mut retargeted = operation.clone();
+    let mut chunk = PurgeRequest::from_canonical(&retargeted.canonical_requests[0]).unwrap();
+    chunk.targets[0] = Locator::from_bytes([0x84; 32]);
+    let mut context = chunk.request.context;
+    context.body_hash = body_hash(&purge_body(
+        &chunk.manifest,
+        chunk.batch_index,
+        chunk.finalize,
+        &chunk.targets,
+    ));
+    chunk.request = context.sign(&signer);
+    retargeted.canonical_requests[0] = chunk.to_canonical();
+    assert!(retargeted.prepared_requests().is_err());
+
+    let mut duplicate_nonce = operation.clone();
+    let chunk = PurgeRequest::from_canonical(&duplicate_nonce.canonical_requests[0]).unwrap();
+    let mut finalizer =
+        PurgeRequest::from_canonical(&duplicate_nonce.canonical_requests[1]).unwrap();
+    let mut context = finalizer.request.context;
+    context.request_nonce = chunk.request.context.request_nonce;
+    finalizer.request = context.sign(&signer);
+    duplicate_nonce.canonical_requests[1] = finalizer.to_canonical();
+    assert!(duplicate_nonce.prepared_requests().is_err());
 }
 
 /// The security-state panel reflects the session that produced it.
@@ -2386,6 +2708,7 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     let history = drop.reachable_locators().unwrap();
     assert!(history.len() >= 2);
 
+    drop.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     drop.purge_history().await.unwrap();
 
     // The Drop still exists: its Head is intact and its address is still live.
@@ -2420,6 +2743,7 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
         Drop::open_for_deletion(&harness.session, capability, deletion_persona, Vec::new())
             .await
             .unwrap();
+    deletion.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     deletion.delete().await.unwrap();
     assert!(harness.session.fetch(locator).await.unwrap().is_none());
 }
@@ -2448,6 +2772,7 @@ async fn purge_manifests_span_more_than_256_history_objects() {
     let targets = drop.reachable_locators().unwrap();
     assert!(targets.len() > fubix_proto::wire::MAX_PURGE_TARGETS);
 
+    drop.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     drop.purge_history().await.unwrap();
     let mut removed = 0;
     let mut retained = 0;

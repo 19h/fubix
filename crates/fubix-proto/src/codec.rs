@@ -648,6 +648,12 @@ pub struct MapReader<'a, 'r> {
 }
 
 impl<'a> MapReader<'a, '_> {
+    /// Number of encoded fields not yet consumed. This permits an explicit,
+    /// bounded migration tail while preserving strict key ordering.
+    pub const fn remaining(&self) -> usize {
+        self.remaining
+    }
+
     /// Consumes the next key, which must equal `expected`, and returns the
     /// decoder positioned at its value.
     ///

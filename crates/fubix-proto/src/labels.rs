@@ -159,6 +159,10 @@ pub const AUTHORITY_SET: &[u8] = b"fubix/authority-set-v10";
 pub const BODY_HASH: &[u8] = b"fubix/body-hash-v10";
 /// Commitment to the complete target set of a multi-part purge.
 pub const PURGE_TARGET_SET: &[u8] = b"fubix/purge-target-set-v10";
+/// Commitment to one complete signed destructive request.
+pub const DESTRUCTIVE_REQUEST: &[u8] = b"fubix/destructive-request-v10";
+/// Commitment to a durable terminal purge/delete receipt.
+pub const DESTRUCTIVE_TERMINAL: &[u8] = b"fubix/destructive-terminal-v10";
 /// Exact command binding for durable idempotency records.
 pub const IDEMPOTENCY: &[u8] = b"fubix/idempotency-v10";
 /// Hash of a complete authenticated Head plaintext for local rollback checkpoints.
@@ -205,6 +209,8 @@ pub const SHELF_EXPORT_AAD: &[u8] = b"fubix/shelf-export-aad-v10";
 pub const LOCAL_JOURNAL_AAD: &[u8] = b"fubix/local-journal-aad-v10";
 /// Encrypted exact-successor mutation journal records.
 pub const LOCAL_MUTATION_AAD: &[u8] = b"fubix/local-mutation-aad-v10";
+/// Seals exact purge/delete crash-recovery journals at rest.
+pub const LOCAL_DESTRUCTIVE_AAD: &[u8] = b"fubix/local-destructive-aad-v10";
 /// Checksum domain for CLI transfer envelopes.
 pub const CLI_ENVELOPE_HASH: &[u8] = b"fubix/cli-envelope-hash-v10";
 /// Associated-data domain for an encrypted Recovery-Key file.
@@ -277,6 +283,8 @@ mod tests {
         super::AUTHORITY_SET,
         super::BODY_HASH,
         super::PURGE_TARGET_SET,
+        super::DESTRUCTIVE_REQUEST,
+        super::DESTRUCTIVE_TERMINAL,
         super::IDEMPOTENCY,
         super::HEAD_CHECKPOINT,
         super::HEAD_GENERATION,
@@ -299,6 +307,7 @@ mod tests {
         super::SHELF_EXPORT_AAD,
         super::LOCAL_JOURNAL_AAD,
         super::LOCAL_MUTATION_AAD,
+        super::LOCAL_DESTRUCTIVE_AAD,
         super::CLI_ENVELOPE_HASH,
         super::RECOVERY_KEYFILE_AAD,
     ];

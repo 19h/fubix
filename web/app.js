@@ -22,11 +22,17 @@
  *     Recovery Keys are session-memory only.
  */
 
+import {
+  STORAGE_DESTRUCTIVE,
+  STORAGE_MUTATIONS,
+  STORAGE_SHELF,
+  durableLoad,
+  durableRemove,
+  durableStore,
+  withExclusiveWriter,
+} from "./storage.js";
+
 const WASM_URL = "./fubix_web.wasm";
-const STORAGE_SHELF = "fubix.shelf.v10";
-const STORAGE_MUTATIONS = "fubix.mutations.v10";
-const STORAGE_DATABASE = "fubix-state-v10";
-const STORAGE_OBJECT_STORE = "sealed-state";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
 const FRAGMENT_PREFIX = "v10/";
 
@@ -120,6 +126,8 @@ const state = {
   ttlDays: 30,
 };
 
+let activeWriter = null;
+
 const now = () => Math.floor(Date.now() / 1000);
 
 function syncClock() {
@@ -149,6 +157,12 @@ async function run(startOperation) {
       if (reply.state === "done") return reply;
       if (reply.state === "error") throw new Error(reply.message);
 
+      // Renew the fence immediately before any local or remote transmission.
+      // The periodic heartbeat prevents long network waits from expiring it;
+      // this explicit check prevents a writer already fenced out from sending.
+      if (!activeWriter) throw new Error("protocol operation has no durable writer lease");
+      await activeWriter.assertActive();
+
       /*
        * The engine hands out a batch of independent requests. Performing them
        * together is what makes a Shelf recovery — thousands of probes — finish
@@ -157,17 +171,27 @@ async function run(startOperation) {
       await Promise.all(
         reply.requests.map(async (item) => {
           if (item.path === "fubix-local:durable-shelf") {
-            await durableStore(STORAGE_SHELF, item.body);
+            await durableStore(STORAGE_SHELF, item.body, activeWriter);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
           if (item.path === "fubix-local:durable-mutations") {
-            await durableStore(STORAGE_MUTATIONS, item.body);
+            await durableStore(STORAGE_MUTATIONS, item.body, activeWriter);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
           if (item.path === "fubix-local:clear-mutations") {
-            await durableRemove(STORAGE_MUTATIONS);
+            await durableRemove(STORAGE_MUTATIONS, activeWriter);
+            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
+            return;
+          }
+          if (item.path === "fubix-local:durable-destructive") {
+            await durableStore(STORAGE_DESTRUCTIVE, item.body, activeWriter);
+            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
+            return;
+          }
+          if (item.path === "fubix-local:clear-destructive") {
+            await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
             wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
             return;
           }
@@ -230,88 +254,17 @@ function base64urlEncode(bytes) {
  * code this origin serves — §5.1.3 — and is still worth doing for every other
  * way a browser leaks.
  */
-let stateDatabasePromise = null;
-
-function stateDatabase() {
-  if (stateDatabasePromise) return stateDatabasePromise;
-  stateDatabasePromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(STORAGE_DATABASE, 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORAGE_OBJECT_STORE)) {
-        request.result.createObjectStore(STORAGE_OBJECT_STORE);
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"));
-    request.onblocked = () => reject(new Error("IndexedDB upgrade was blocked"));
-  });
-  return stateDatabasePromise;
-}
-
-function durableTransaction(database, mutate) {
-  return new Promise((resolve, reject) => {
-    let transaction;
-    try {
-      transaction = database.transaction(STORAGE_OBJECT_STORE, "readwrite", {
-        durability: "strict",
-      });
-    } catch {
-      transaction = database.transaction(STORAGE_OBJECT_STORE, "readwrite");
-    }
-    transaction.oncomplete = () => resolve();
-    transaction.onabort = () =>
-      reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
-    transaction.onerror = () => {
-      /* `abort` is the terminal event and carries the authoritative outcome. */
-    };
-    try {
-      mutate(transaction.objectStore(STORAGE_OBJECT_STORE));
-    } catch (error) {
-      transaction.abort();
-      reject(error);
-    }
-  });
-}
-
-async function durableStore(key, value) {
-  const database = await stateDatabase();
-  await durableTransaction(database, (store) => store.put(value, key));
-}
-
-async function durableRemove(key) {
-  const database = await stateDatabase();
-  await durableTransaction(database, (store) => store.delete(key));
-}
-
-async function durableLoad(key) {
-  const database = await stateDatabase();
-  return new Promise((resolve, reject) => {
-    const transaction = database.transaction(STORAGE_OBJECT_STORE, "readonly");
-    const request = transaction.objectStore(STORAGE_OBJECT_STORE).get(key);
-    let value = null;
-    request.onsuccess = () => {
-      value = request.result ?? null;
-    };
-    transaction.oncomplete = () => resolve(value);
-    transaction.onabort = () =>
-      reject(transaction.error ?? new Error("IndexedDB read transaction aborted"));
-    transaction.onerror = () => {
-      /* `abort` reports the terminal failure. */
-    };
-  });
-}
-
 async function loadWithLegacyFallback(key) {
   const stored = await durableLoad(key);
   if (stored !== null) return stored;
   const legacy = localStorage.getItem(key);
-  if (legacy !== null) await durableStore(key, legacy);
+  if (legacy !== null) await durableStore(key, legacy, activeWriter);
   return legacy;
 }
 
 async function persistShelf() {
   const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
-  if (sealed) await durableStore(STORAGE_SHELF, base64urlEncode(sealed));
+  if (sealed) await durableStore(STORAGE_SHELF, base64urlEncode(sealed), activeWriter);
 }
 
 async function restoreShelf() {
@@ -322,8 +275,8 @@ async function restoreShelf() {
       takeJson(wasm.fubix_shelf_import(state.engine, pointer, length)),
     );
     if (result && result.state === "error") {
-      /* §6.2.19: fail closed. The stored ciphertext is left exactly where it is. */
-      toast("Stored Shelf state did not decrypt. It has been left untouched.", "warn");
+      /* §6.2.19: abort the writer so later code cannot replace the ciphertext. */
+      throw new Error("Stored Shelf state did not decrypt. It has been left untouched.");
     }
   }
   const pending = await loadWithLegacyFallback(STORAGE_MUTATIONS);
@@ -333,7 +286,21 @@ async function restoreShelf() {
       takeJson(wasm.fubix_mutations_import(state.engine, pointer, length)),
     );
     if (mutationResult && mutationResult.state === "error") {
-      toast("Stored mutation recovery state did not decrypt. It has been left untouched.", "warn");
+      throw new Error(
+        "Stored mutation recovery state did not decrypt. It has been left untouched.",
+      );
+    }
+  }
+  const destructive = await durableLoad(STORAGE_DESTRUCTIVE);
+  if (destructive) {
+    const destructiveBytes = base64urlDecode(destructive);
+    const result = withBytes(destructiveBytes, (pointer, length) =>
+      takeJson(wasm.fubix_destructive_import(state.engine, pointer, length)),
+    );
+    if (result && result.state === "error") {
+      throw new Error(
+        "Stored destructive recovery state did not decrypt. It has been left untouched.",
+      );
     }
   }
 }
@@ -963,6 +930,11 @@ function removeSheet(drop) {
         closeSheet();
         await guard(async () => {
           await run(() => withText(drop.link, (p, l) => wasm.fubix_op_remove(state.engine, p, l)));
+          if (wasm.fubix_persistent_state_reset(state.engine) !== 1) {
+            throw new Error("the engine could not reload its terminal receipt");
+          }
+          await restoreShelf();
+          refreshShelf();
           await publish();
           state.route = "shelf";
           state.drop = null;
@@ -1068,7 +1040,21 @@ async function guard(action) {
   state.busy = true;
   paint();
   try {
-    await action();
+    await withExclusiveWriter(async (writer) => {
+      activeWriter = writer;
+      try {
+        if (state.identity && state.identity.present) {
+          if (wasm.fubix_persistent_state_reset(state.engine) !== 1) {
+            throw new Error("the engine could not reset persistent state");
+          }
+          await restoreShelf();
+          refreshShelf();
+        }
+        await action();
+      } finally {
+        activeWriter = null;
+      }
+    });
   } catch (error) {
     toast(String(error.message ?? error), "error");
   } finally {

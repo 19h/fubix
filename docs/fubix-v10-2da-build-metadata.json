@@ -1,0 +1,122 @@
+{
+  "submitted_archive": "2da.tar.xz",
+  "submitted_sha256": "dde08c6c9ae2a494ee261f89d14ad924c4da1056592327af90cfc13db8a72dbb",
+  "original_root": "/mnt/data/2da_audit",
+  "fixed_root": "/mnt/data/2da_fixed_work",
+  "files": 311,
+  "changes": [
+    {
+      "path": "docs/security-review/2da-auto-patch-status.json",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "0a27aac20064ba6478aae273b354217c41199422a8d7b4831f3b85e8a5ef7614",
+        "size": 164,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/2da-transaction-static-evidence.md",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "cd625cd61492a9226b2a9596190fa36473a53f5f106adcc47aa595eeff241f73",
+        "size": 80619,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/FUBIX-v10.1-TRANSACTION-REVIEW.md",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "475b3065466dd2fe82542b8c232463c47e8c22bd3a9af39844c940d11dd38b0d",
+        "size": 10204,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/reference/browser_transaction.js",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "f4357b52ad4e83959dd6254a2b6b660bc2df57bf81e8db63322735d017618219",
+        "size": 1896,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/reference/delete_reconciliation.rs",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "91a43c54c7c05797302e481c58292947105201d9913076fe614aabfa5b7de7c6",
+        "size": 1175,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/reference/fenced_local_transaction.rs",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "c7c000189c2372aec2f3ca3c6cddcfb86bf0761962ff1ad0c97da5e9f299b93c",
+        "size": 1175,
+        "mode": 420
+      }
+    },
+    {
+      "path": "docs/security-review/reference/prepared_mutation_reconciliation.rs",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "988c06c5d089bc7984acbf549ce519651652ca96ea084a3af3b5b034817ef2c4",
+        "size": 3618,
+        "mode": 420
+      }
+    },
+    {
+      "path": "formal/executable/protocol_v10_browser_durability_model.py",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "8efa4defc4e8cb1ca71cf3549d9b9e0449fe70cac0b06016fca0df7765a8a6d8",
+        "size": 969,
+        "mode": 420
+      }
+    },
+    {
+      "path": "formal/executable/protocol_v10_delete_journal_model.py",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "7a29e246616acf12e4c94d1c464156069327fc491cd548dd1f4bae7cf970e6c0",
+        "size": 1398,
+        "mode": 420
+      }
+    },
+    {
+      "path": "formal/executable/protocol_v10_descendant_anchor.py",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "3d7cf282a06a9647bd8a343ed2a8316391739dc9b3387bbca48dd0fe9657aebe",
+        "size": 2219,
+        "mode": 420
+      }
+    },
+    {
+      "path": "formal/executable/protocol_v10_local_writer_model.py",
+      "kind": "added",
+      "before": null,
+      "after": {
+        "sha256": "5019c12bf373ee198b2473444e19bcbc6e18f9f58176ce951847f04c72384c8b",
+        "size": 1436,
+        "mode": 420
+      }
+    }
+  ],
+  "fixed_zip_sha256": "53af3f9b71b281e42ec20547f67a3bd6f1888c95ad909c60498e6f6fd8ed61b4",
+  "modified_zip_sha256": "347b34a241ee3c9f542584718782e18f65aebc547adc99bd0e7880ca3a105f8f",
+  "patch_sha256": "4b8d4d8f15b7645fd530cca6d5e2a1efa4b02de46d074499b42ba9e1865f9439"
+}

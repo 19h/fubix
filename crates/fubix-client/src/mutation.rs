@@ -8,6 +8,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
+use std::collections::BTreeSet;
 
 use fubix_proto::capability::Capability;
 use fubix_proto::codec::{Decode, Encode, Reader, Writer};
@@ -15,7 +16,11 @@ use fubix_proto::crypto::{SymmetricKey, aead};
 use fubix_proto::ids::{DropScope, RequestNonce};
 use fubix_proto::objects::{Checkpoint, ObjectKind, open_head};
 use fubix_proto::time::Timestamp;
-use fubix_proto::wire::{Operation, authority_set_hash, body_hash, canonical_authority_set_hash};
+use fubix_proto::wire::{
+    DestructiveReceipt, MAX_PURGE_BATCHES, Operation, PurgeRequest, authority_set_hash, body_hash,
+    canonical_authority_set_hash, destructive_request_commitment, purge_body,
+    purge_target_set_hash,
+};
 
 use crate::session::PreparedCas;
 use crate::{ClientError, Result};
@@ -212,6 +217,194 @@ impl Decode for PendingMutation {
     }
 }
 
+/// Durable phase of an irreversible purge/delete operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DestructivePhase {
+    /// Every exact signed request is durable; no terminal receipt is anchored.
+    Prepared = 1,
+    /// The exact matching terminal receipt is durable in the Shelf.
+    TerminalAnchored = 2,
+}
+
+impl DestructivePhase {
+    const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Prepared),
+            2 => Some(Self::TerminalAnchored),
+            _ => None,
+        }
+    }
+}
+
+/// Crash-surviving exact request set for one purge or whole-Drop Delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDestructiveOperation {
+    /// Stable multi-batch operation identity.
+    pub operation_id: RequestNonce,
+    /// Purge or Delete.
+    pub operation: Operation,
+    /// Drop whose authenticated Head authorized the operation.
+    pub scope: DropScope,
+    /// Capability that verifies every exact signed request.
+    pub capability: String,
+    /// Exact authenticated predecessor.
+    pub predecessor: Checkpoint,
+    /// Canonical signed chunks followed by the canonical signed finalizer.
+    pub canonical_requests: Vec<Vec<u8>>,
+    /// Exact terminal receipt expected from finalizer reconciliation.
+    pub expected_receipt: DestructiveReceipt,
+    /// Current durable phase.
+    pub phase: DestructivePhase,
+}
+
+impl PendingDestructiveOperation {
+    /// Reconstructs and verifies every signed request byte before replay.
+    pub fn prepared_requests(&self) -> Result<Vec<PurgeRequest>> {
+        let capability = Capability::parse(&self.capability)?;
+        capability.require(self.operation.required_rights())?;
+        if capability.scope != self.scope
+            || self.operation_id != self.expected_receipt.manifest.operation_id
+            || self.operation != self.expected_receipt.operation
+            || self.predecessor.generation != self.expected_receipt.expected_generation
+            || self.predecessor.manifest_digest != self.expected_receipt.expected_manifest
+            || self.predecessor.absolute_max_expiry != self.expected_receipt.absolute_max_expiry
+            || capability.head_locator()? != self.expected_receipt.locator
+        {
+            return Err(ClientError::LocalState(
+                "destructive journal identity is inconsistent".into(),
+            ));
+        }
+        let expected_count = usize::try_from(self.expected_receipt.manifest.batch_count)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(|| ClientError::LocalState("destructive journal is too large".into()))?;
+        if self.canonical_requests.len() != expected_count {
+            return Err(ClientError::LocalState(
+                "destructive journal request count is inconsistent".into(),
+            ));
+        }
+        let signing_key = capability.signing_key()?;
+        let mut requests = Vec::with_capacity(expected_count);
+        let mut request_nonces = BTreeSet::new();
+        let mut targets = Vec::with_capacity(
+            usize::try_from(self.expected_receipt.manifest.total_targets).unwrap_or(0),
+        );
+        for (index, canonical) in self.canonical_requests.iter().enumerate() {
+            let request = PurgeRequest::from_canonical(canonical).map_err(|_| {
+                ClientError::LocalState("destructive journal request is malformed".into())
+            })?;
+            let context = request.request.context;
+            let finalizer = index + 1 == expected_count;
+            if context.operation != self.operation
+                || context.locator != self.expected_receipt.locator
+                || context.expected_generation != self.predecessor.generation
+                || context.expected_manifest != Some(self.predecessor.manifest_digest)
+                || context.object_kind != ObjectKind::Head
+                || context.body_hash
+                    != body_hash(&purge_body(
+                        &request.manifest,
+                        request.batch_index,
+                        request.finalize,
+                        &request.targets,
+                    ))
+                || request.manifest != self.expected_receipt.manifest
+                || request.batch_index != u32::try_from(index).unwrap_or(u32::MAX)
+                || request.finalize != finalizer
+                || (finalizer && !request.targets.is_empty())
+                || (!finalizer && request.targets.is_empty())
+                || !request_nonces.insert(context.request_nonce)
+                || !request.request.verify(signing_key.verifying_key())
+            {
+                return Err(ClientError::LocalState(
+                    "destructive journal does not match its exact signed request".into(),
+                ));
+            }
+            if !finalizer {
+                targets.extend_from_slice(&request.targets);
+            }
+            requests.push(request);
+        }
+        let finalizer = requests.last().ok_or_else(|| {
+            ClientError::LocalState("destructive journal has no finalizer".into())
+        })?;
+        if destructive_request_commitment(finalizer) != self.expected_receipt.request_commitment {
+            return Err(ClientError::LocalState(
+                "destructive finalizer commitment does not match its receipt".into(),
+            ));
+        }
+        let manifest = self.expected_receipt.manifest;
+        if targets.len() != manifest.total_targets as usize
+            || targets.windows(2).any(|pair| pair[0] >= pair[1])
+            || purge_target_set_hash(&targets) != manifest.target_set_hash
+            || (self.operation == Operation::Delete
+                && (!targets.is_empty() || manifest.batch_count != 0))
+            || (self.operation == Operation::Purge && targets.is_empty())
+        {
+            return Err(ClientError::LocalState(
+                "destructive journal target manifest is inconsistent".into(),
+            ));
+        }
+        Ok(requests)
+    }
+}
+
+impl Encode for PendingDestructiveOperation {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(8);
+        self.operation_id.encode(map.key(1));
+        map.key(2).text(self.operation.name());
+        self.scope.encode(map.key(3));
+        map.key(4).text(&self.capability);
+        self.predecessor.encode(map.key(5));
+        let mut requests = map.key(6).array(self.canonical_requests.len());
+        for request in &self.canonical_requests {
+            requests.item().bytes(request);
+        }
+        requests.finish();
+        self.expected_receipt.encode(map.key(7));
+        map.key(8).uint(self.phase as u64);
+        map.finish();
+    }
+}
+
+impl Decode for PendingDestructiveOperation {
+    fn decode(reader: &mut Reader<'_>) -> fubix_proto::codec::Result<Self> {
+        let mut map = reader.map()?;
+        let operation_id = RequestNonce::decode(map.key(1)?)?;
+        let operation = match map.key(2)?.text_max(16)? {
+            "purge" => Operation::Purge,
+            "delete" => Operation::Delete,
+            _ => {
+                return Err(fubix_proto::codec::CodecError::Invalid(
+                    "invalid destructive operation",
+                ));
+            }
+        };
+        let scope = DropScope::decode(map.key(3)?)?;
+        let capability = map.key(4)?.text_max(8192)?.to_owned();
+        let predecessor = Checkpoint::decode(map.key(5)?)?;
+        let canonical_requests = map
+            .key(6)?
+            .array(MAX_PURGE_BATCHES as usize + 1)?
+            .collect(|reader| Ok(reader.bytes_max(fubix_proto::wire::MAX_FRAME)?.to_vec()))?;
+        let expected_receipt = DestructiveReceipt::decode(map.key(7)?)?;
+        let phase = DestructivePhase::from_code(map.key(8)?.uint()?).ok_or(
+            fubix_proto::codec::CodecError::Invalid("unknown destructive journal phase"),
+        )?;
+        map.end()?;
+        Ok(Self {
+            operation_id,
+            operation,
+            scope,
+            capability,
+            predecessor,
+            canonical_requests,
+            expected_receipt,
+            phase,
+        })
+    }
+}
+
 /// Durability boundary invoked by [`crate::Drop`] around its exact CAS.
 pub trait MutationJournal: core::fmt::Debug {
     /// Persists the complete canonical request and exact expected successor
@@ -221,11 +414,40 @@ pub trait MutationJournal: core::fmt::Debug {
         mutation: &'a PendingMutation,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-    /// Atomically anchors the accepted successor before success is returned.
+    /// Atomically anchors the highest authenticated remote state observed while
+    /// reconciling this mutation before success is returned. A descendant is
+    /// evidence that the exact successor committed, but must never be replaced
+    /// locally by that older successor.
     fn accepted<'a>(
         &'a self,
         mutation: &'a PendingMutation,
+        observation: &'a crate::AuthenticatedObservation,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+
+    /// Persists every exact signed destructive request before the first send.
+    fn prepare_destructive<'a>(
+        &'a self,
+        _operation: &'a PendingDestructiveOperation,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        Box::pin(async {
+            Err(ClientError::LocalState(
+                "destructive operation has no durable journal".into(),
+            ))
+        })
+    }
+
+    /// Atomically anchors an exact terminal receipt before journal retirement.
+    fn terminal_destructive<'a>(
+        &'a self,
+        _operation: &'a PendingDestructiveOperation,
+        _receipt: &'a DestructiveReceipt,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        Box::pin(async {
+            Err(ClientError::LocalState(
+                "destructive operation has no durable terminal anchor".into(),
+            ))
+        })
+    }
 }
 
 /// Seals a browser's pending mutation set for opaque host persistence.
@@ -257,4 +479,43 @@ pub fn import_pending(sealed: &[u8], key: &SymmetricKey) -> Result<Vec<PendingMu
         .finish()
         .map_err(|_| crate::ClientError::LocalState("mutation journal is malformed".into()))?;
     Ok(mutations)
+}
+
+/// Seals browser destructive journals for opaque host persistence.
+pub fn export_pending_destructive(
+    operations: &[PendingDestructiveOperation],
+    key: &SymmetricKey,
+) -> Result<Vec<u8>> {
+    let mut writer = Writer::with_capacity(2048);
+    let mut array = writer.array(operations.len());
+    for operation in operations {
+        operation.encode(array.item());
+    }
+    array.finish();
+    Ok(aead::seal(
+        key,
+        fubix_proto::labels::LOCAL_DESTRUCTIVE_AAD,
+        &writer.into_vec(),
+    )?)
+}
+
+/// Opens browser destructive journals, failing closed on corruption.
+pub fn import_pending_destructive(
+    sealed: &[u8],
+    key: &SymmetricKey,
+) -> Result<Vec<PendingDestructiveOperation>> {
+    let plaintext = aead::open(key, fubix_proto::labels::LOCAL_DESTRUCTIVE_AAD, sealed)
+        .map_err(|_| ClientError::LocalState("destructive journal did not decrypt".into()))?;
+    let mut reader = Reader::new(&plaintext);
+    let operations = reader
+        .array(1024)
+        .and_then(|array| array.collect(PendingDestructiveOperation::decode))
+        .map_err(|_| ClientError::LocalState("destructive journal is malformed".into()))?;
+    reader
+        .finish()
+        .map_err(|_| ClientError::LocalState("destructive journal is malformed".into()))?;
+    for operation in &operations {
+        operation.prepared_requests()?;
+    }
+    Ok(operations)
 }

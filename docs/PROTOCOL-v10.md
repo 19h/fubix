@@ -50,6 +50,18 @@ before its operation may return `done`. The engine stages mutations without
 changing in-memory state, and the host acknowledges only the `complete` event of
 an IndexedDB read-write transaction (requesting strict durability where
 supported); ordinary end-of-handler storage calls are not the mutation boundary.
+The `fubix.writer.v10` Web Lock serializes participating tabs where supported.
+In every browser, an IndexedDB fence is authoritative: acquisition increments a
+monotonic revision, a bounded lease is renewed while work is active, and every
+durable store/removal validates the exact owner and revision in the same
+transaction. A stale or superseded tab cannot acknowledge persistence or send a
+later protocol batch.
+
+Native commands hold one operating-system lock on the local-state writer file
+from their first read until the command finishes. Each Shelf write compares and
+increments a monotonic redb revision in the same transaction. This is a fence in
+addition to the lock: a stale handle cannot replace an intervening Shelf, remove
+an anchored checkpoint in place, or substitute an equal-generation fork.
 
 The capability stored in the journal authenticates and replays only the already
 signed request. Reconciliation opens, refreshes, and returns the live Drop using
@@ -176,8 +188,32 @@ opens become unreadable. A separate controller-only deletion open authenticates
 the current Head, service ACL, authorization ancestry, and every retained
 checkpoint without traversing semantic history, so a purged Drop can still be
 removed cleanly. Purge has no Head CAS and therefore never invokes Head mutation
-journal completion; its own authenticated purge response is its completion
-boundary.
+journal completion.
+
+Purge and Delete use a distinct encrypted `PendingDestructiveOperation`. Before
+the first transmission it contains the operation and Drop identity, exact
+predecessor generation/manifest/lifetime, capability, globally ordered target
+manifest, every canonical signed chunk and finalizer, unique request nonces, and
+the exact expected terminal receipt. The client validates the complete target
+set and every signature again before replay. A Head mutation and a destructive
+operation cannot be prepared concurrently for one Drop.
+
+The store retains every authorized chunk through the Drop's immutable
+`absolute_max_expiry`, rather than the shorter generic nonce window. After all
+targets are accounted, Delete atomically commits the Head tombstone's terminal
+commitment and the finalizer's terminal record. Purge commits the terminal record
+without burying the Head. The exact finalizer is idempotent and returns a receipt
+binding operation, locator, predecessor, full manifest, finalizer request, and
+immutable lifetime. The client replays that same finalizer and requires the same
+terminal receipt a second time, then persists the receipt-bearing Shelf before
+retiring the request journal. A crash before retirement therefore leaves an
+exactly replayable journal; a retained Delete receipt rejects resurrection of a
+live descriptor until the immutable boundary.
+
+This terminal receipt is request-bound evidence about the honest active store,
+not a server-signed external attestation. A Byzantine service can lie about its
+own storage, and neither the protocol nor absence on fetch proves erasure from
+replicas, backups, logs, recipients, or other copies.
 
 ## Release provenance and source exports
 

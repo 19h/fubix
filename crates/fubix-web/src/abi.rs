@@ -305,6 +305,17 @@ pub extern "C" fn fubix_shelf_json(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| into_json(&engine.shelf_json()))
 }
 
+/// Clears in-memory durable state before a fenced IndexedDB reload.
+#[unsafe(no_mangle)]
+pub extern "C" fn fubix_persistent_state_reset(engine: u32) -> u32 {
+    ENGINES.with_borrow_mut(|engines| {
+        engines.get_mut(engine).map_or(0, |engine| {
+            engine.reset_persistent_state();
+            1
+        })
+    })
+}
+
 /// The sealed Shelf, for the host to persist.
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_shelf_export(engine: u32) -> *mut u8 {
@@ -351,6 +362,30 @@ pub unsafe extern "C" fn fubix_mutations_import(
     };
     with_engine(engine, |engine| {
         match engine.import_pending_mutations(bytes) {
+            Ok(()) => into_json("{\"state\":\"ok\"}"),
+            Err(error) => into_json(&render_error(&error)),
+        }
+    })
+}
+
+/// Restores encrypted exact purge/delete journals after a browser crash.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialized bytes
+/// and remain valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_destructive_import(
+    engine: u32,
+    bytes: *const u8,
+    len: usize,
+) -> *mut u8 {
+    // SAFETY: delegated to this function's own safety contract.
+    let Some(bytes) = (unsafe { input(bytes, len) }) else {
+        return into_json(&render_error(&ClientError::ShelfCorrupt));
+    };
+    with_engine(engine, |engine| {
+        match engine.import_pending_destructive(bytes) {
             Ok(()) => into_json("{\"state\":\"ok\"}"),
             Err(error) => into_json(&render_error(&error)),
         }

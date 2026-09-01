@@ -940,32 +940,37 @@ async fn a_tombstone_blocks_locator_reuse_until_the_original_boundary() {
 
     // Delete it outright on day zero.
     let manifest = manifest(&[]);
-    let deleted = store
-        .purge(PurgeCommand {
+    let command = PurgeCommand {
+        locator,
+        targets: Vec::new(),
+        request: request_for_current_head(
+            &store,
+            &owner,
+            Operation::Delete,
             locator,
-            targets: Vec::new(),
-            request: request_for_current_head(
-                &store,
-                &owner,
-                Operation::Delete,
-                locator,
-                1,
-                2,
-                at(Duration::from_days(1)),
-                ROOT_GRANT_ID,
-                &fubix_proto::wire::purge_body(&manifest, 0, true, &[]),
-                T0,
-            )
-            .await,
-            now: T0,
-            manifest,
-            batch_index: 0,
-            finalize: true,
-        })
-        .await
-        .unwrap();
+            1,
+            2,
+            at(Duration::from_days(1)),
+            ROOT_GRANT_ID,
+            &fubix_proto::wire::purge_body(&manifest, 0, true, &[]),
+            T0,
+        )
+        .await,
+        now: T0,
+        manifest,
+        batch_index: 0,
+        finalize: true,
+    };
+    let deleted = store.purge(command.clone()).await.unwrap();
     assert!(deleted.is_accepted());
     assert!(store.fetch(locator, T0).await.unwrap().is_none());
+
+    // The exact signed finalizer remains reconcilable after the generic
+    // 24-hour nonce cache has expired, through the immutable Drop boundary.
+    let mut late_replay = command;
+    late_replay.now = T0.saturating_add(Duration::from_days(2));
+    let replayed = store.purge(late_replay).await.unwrap();
+    assert_eq!(replayed, deleted);
 
     // One second before the original boundary, the locator is still guarded.
     let just_before = Timestamp::from_secs(boundary.as_secs() - 1);

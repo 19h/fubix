@@ -45,8 +45,8 @@ use fubix_proto::objects::{
 use fubix_proto::rights::Rights;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{
-    Operation, PurgeManifest, RejectionCode, ServerAuthority, SignedRequest, authority_set_hash,
-    body_hash, purge_target_set_hash,
+    DestructiveReceipt, Operation, PurgeManifest, RejectionCode, ServerAuthority, SignedRequest,
+    authority_set_hash, body_hash, purge_target_set_hash,
 };
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 
@@ -467,12 +467,13 @@ struct PurgeBatchRecord {
     authorized_at: Timestamp,
     absolute_max_expiry: Timestamp,
     completed: bool,
+    terminal: bool,
     expires_at: Timestamp,
 }
 
 impl Encode for PurgeBatchRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(12);
+        let mut map = writer.map(13);
         map.key(1).uint(match self.operation {
             Operation::Purge => 1,
             Operation::Delete => 2,
@@ -493,6 +494,7 @@ impl Encode for PurgeBatchRecord {
         map.key(10).bool(self.completed);
         self.expires_at.encode(map.key(11));
         self.absolute_max_expiry.encode(map.key(12));
+        map.key(13).bool(self.terminal);
         map.finish();
     }
 }
@@ -519,6 +521,11 @@ impl Decode for PurgeBatchRecord {
         let completed = map.key(10)?.bool()?;
         let expires_at = Timestamp::decode(map.key(11)?)?;
         let absolute_max_expiry = Timestamp::decode(map.key(12)?)?;
+        let terminal = if map.remaining() == 0 {
+            false
+        } else {
+            map.key(13)?.bool()?
+        };
         map.end()?;
         Ok(Self {
             operation,
@@ -532,6 +539,7 @@ impl Decode for PurgeBatchRecord {
             authorized_at,
             absolute_max_expiry,
             completed,
+            terminal,
             expires_at,
         })
     }
@@ -552,6 +560,20 @@ pub(crate) struct PurgeExecution {
     pub(crate) request_commitment: Digest,
     pub(crate) authorized_at: Timestamp,
     pub(crate) absolute_max_expiry: Timestamp,
+}
+
+impl PurgeExecution {
+    pub(crate) fn receipt(&self) -> DestructiveReceipt {
+        DestructiveReceipt {
+            operation: self.operation,
+            locator: self.anchor,
+            expected_generation: self.expected_generation,
+            expected_manifest: self.expected_manifest,
+            manifest: self.manifest,
+            request_commitment: self.request_commitment,
+            absolute_max_expiry: self.absolute_max_expiry,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,6 +602,52 @@ impl PurgeBatchRecord {
     fn matches_execution(&self, execution: &PurgeExecution) -> bool {
         self.execution(execution.anchor) == *execution
     }
+
+    fn receipt(&self, anchor: Locator) -> DestructiveReceipt {
+        DestructiveReceipt {
+            operation: self.operation,
+            locator: anchor,
+            expected_generation: self.expected_generation,
+            expected_manifest: self.expected_manifest,
+            manifest: self.manifest,
+            request_commitment: self.request_commitment,
+            absolute_max_expiry: self.absolute_max_expiry,
+        }
+    }
+}
+
+fn terminal_purge_receipt(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    manifest: PurgeManifest,
+    batch_index: u32,
+    request_commitment: Digest,
+) -> Result<Option<DestructiveReceipt>> {
+    let Some(record) = load_purge_record(txn, anchor, manifest, batch_index)? else {
+        return Ok(None);
+    };
+    if !record.terminal || record.request_commitment != request_commitment {
+        return Ok(None);
+    }
+    let receipt = record.receipt(anchor);
+    if record.operation == Operation::Delete {
+        let tombstones = txn.open_table(TOMB)?;
+        let Some(stored) = tombstones.get(anchor.as_bytes())? else {
+            return Err(StoreError::Corrupt {
+                context: "terminal Delete has no Head tombstone",
+            });
+        };
+        let tombstone: Tombstone = decode(stored.value(), "terminal Delete tombstone")?;
+        if tombstone.cause != Burial::Deleted
+            || tombstone.absolute_max_expiry != receipt.absolute_max_expiry
+            || tombstone.terminal_commitment != Some(receipt.commitment())
+        {
+            return Err(StoreError::Corrupt {
+                context: "terminal Delete tombstone does not match its receipt",
+            });
+        }
+    }
+    Ok(Some(receipt))
 }
 
 fn purge_batch_key(anchor: Locator, operation_id: RequestNonce, batch_index: u32) -> [u8; 52] {
@@ -1888,6 +1956,7 @@ fn bury(
         buried_at: now.coarse(),
         cause,
         control_anchor: record.control_anchor,
+        terminal_commitment: None,
     };
     txn.open_table(TOMB)?
         .insert(locator.as_bytes(), tombstone.to_canonical().as_slice())?;
@@ -2324,7 +2393,8 @@ pub(crate) fn authorize_child(
         Replay::Exact(Outcome::Accepted { .. }) => {
             return load_child_permit(txn, command, idempotency.request_commitment);
         }
-        Replay::Exact(Outcome::Unavailable | Outcome::Rejected(_)) | Replay::Mismatch => {
+        Replay::Exact(Outcome::Unavailable | Outcome::Rejected(_) | Outcome::Terminal(_))
+        | Replay::Mismatch => {
             return Ok(None);
         }
         Replay::Miss => {}
@@ -3147,11 +3217,24 @@ pub(crate) fn authorize_purge(
     let now = command.now;
     let context = &command.request.context;
     let idempotency = command.idempotency();
+    let request_commitment = command.destructive_request_commitment();
+    if let Some(receipt) = terminal_purge_receipt(
+        txn,
+        command.locator,
+        command.manifest,
+        command.batch_index,
+        request_commitment,
+    )? {
+        return Ok(AuthorizedPurge {
+            outcome: Outcome::Terminal(receipt),
+            execution: None,
+        });
+    }
     match replay(txn, &idempotency, now)? {
         Replay::Exact(outcome) => {
             let execution = if outcome.is_accepted() {
                 load_purge_record(txn, command.locator, command.manifest, command.batch_index)?
-                    .filter(|record| record.request_commitment == idempotency.request_commitment)
+                    .filter(|record| record.request_commitment == request_commitment)
                     .map(|record| record.execution(command.locator))
             } else {
                 None
@@ -3236,7 +3319,7 @@ pub(crate) fn authorize_purge(
             register_purge_record(
                 txn,
                 command,
-                idempotency.request_commitment,
+                request_commitment,
                 record.absolute_max_expiry,
                 true,
             )?
@@ -3245,7 +3328,7 @@ pub(crate) fn authorize_purge(
                 register_purge_record(
                     txn,
                     command,
-                    idempotency.request_commitment,
+                    request_commitment,
                     record.absolute_max_expiry,
                     true,
                 )?
@@ -3256,7 +3339,7 @@ pub(crate) fn authorize_purge(
             register_purge_record(
                 txn,
                 command,
-                idempotency.request_commitment,
+                request_commitment,
                 record.absolute_max_expiry,
                 false,
             )?
@@ -3348,7 +3431,10 @@ fn register_purge_record(
         authorized_at: command.now,
         absolute_max_expiry,
         completed,
-        expires_at: command.now.saturating_add(NONCE_RETENTION),
+        terminal: false,
+        // Exact destructive resumptions must outlive any client journal. The
+        // immutable Drop lifetime is the finite upper bound for both.
+        expires_at: absolute_max_expiry,
     };
     let mut table = txn.open_table(PURGE_BATCH)?;
     if let Some(stored) = table.get(&key)? {
@@ -3425,20 +3511,54 @@ pub(crate) fn complete_purge_batch(
     Ok(true)
 }
 
-/// Confirms that the exact durable finalizer is still present. Records remain
-/// until the nonce replay window closes so every accepted retry can reconstruct
-/// the same trusted execution without consulting caller-supplied fields.
+/// Marks the exact finalizer terminal only after all destructive effects have
+/// committed. Records survive through the Drop's immutable lifetime so a local
+/// crash journal can always replay the exact signed request.
 pub(crate) fn finish_purge(txn: &WriteTransaction, execution: &PurgeExecution) -> Result<bool> {
     if !execution.finalize {
         return Ok(false);
     }
-    Ok(load_purge_record(
-        txn,
+    let key = purge_batch_key(
         execution.anchor,
-        execution.manifest,
+        execution.manifest.operation_id,
         execution.batch_index,
-    )?
-    .is_some_and(|record| record.completed && record.matches_execution(execution)))
+    );
+    let mut table = txn.open_table(PURGE_BATCH)?;
+    let mut record: PurgeBatchRecord = {
+        let Some(stored) = table.get(&key)? else {
+            return Ok(false);
+        };
+        decode(stored.value(), "purge finalizer")?
+    };
+    if !record.completed || !record.matches_execution(execution) {
+        return Ok(false);
+    }
+    let receipt = record.receipt(execution.anchor);
+    if execution.operation == Operation::Delete {
+        let mut tombstones = txn.open_table(TOMB)?;
+        let mut tombstone: Tombstone = {
+            let Some(stored) = tombstones.get(execution.anchor.as_bytes())? else {
+                return Ok(false);
+            };
+            decode(stored.value(), "delete tombstone")?
+        };
+        if tombstone.cause != Burial::Deleted
+            || tombstone.absolute_max_expiry != execution.absolute_max_expiry
+            || tombstone
+                .terminal_commitment
+                .is_some_and(|commitment| commitment != receipt.commitment())
+        {
+            return Ok(false);
+        }
+        tombstone.terminal_commitment = Some(receipt.commitment());
+        tombstones.insert(
+            execution.anchor.as_bytes(),
+            tombstone.to_canonical().as_slice(),
+        )?;
+    }
+    record.terminal = true;
+    table.insert(&key, record.to_canonical().as_slice())?;
+    Ok(true)
 }
 
 /// Removes an already-authorized chunk, accepting only objects cryptographically
@@ -3515,6 +3635,7 @@ pub(crate) fn purge_targets(
             buried_at: now.coarse(),
             cause,
             control_anchor: Some(anchor),
+            terminal_commitment: None,
         };
         txn.open_table(TOMB)?
             .insert(locator.as_bytes(), tombstone.to_canonical().as_slice())?;

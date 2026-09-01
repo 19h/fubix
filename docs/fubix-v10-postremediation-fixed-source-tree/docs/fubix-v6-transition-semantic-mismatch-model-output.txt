@@ -1,8 +1,0 @@
-v6 vulnerable semantic-binding model
-server accepted certificate: True
-clean reader accepted decrypted child: False
-Head advanced: True
-ordinary clients can reopen Drop: False
-
-corrected authoritative-semantic-envelope model
-mismatched certificate accepted: False

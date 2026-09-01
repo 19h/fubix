@@ -1,0 +1,7 @@
+remote authenticated descendant: D
+vulnerable durable anchor: S
+vulnerable journal cleared: True
+vulnerable replay to S accepted: True
+corrected durable anchor: D
+corrected journal cleared: True
+corrected replay to S rejected: True

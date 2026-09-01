@@ -12,7 +12,7 @@ use fubix_proto::ids::{Locator, RequestNonce};
 use fubix_proto::objects::ObjectKind;
 use fubix_proto::objects::catalog::EPOCH_SECS;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
-use fubix_proto::wire::{MAX_AUTHORITIES, RejectionCode, ServerAuthority};
+use fubix_proto::wire::{DestructiveReceipt, MAX_AUTHORITIES, RejectionCode, ServerAuthority};
 
 use crate::command::IdempotencyNamespace;
 
@@ -181,6 +181,8 @@ pub struct Tombstone {
     pub cause: Burial,
     /// The former object's management anchor, retained for idempotent purge accounting.
     pub control_anchor: Option<fubix_proto::ids::Locator>,
+    /// Exact terminal Delete receipt commitment, present only on the Head tombstone.
+    pub terminal_commitment: Option<Digest>,
 }
 
 /// Why an object was removed.
@@ -224,13 +226,17 @@ impl Burial {
 
 impl Encode for Tombstone {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(4);
+        let mut map = writer.map(5);
         self.absolute_max_expiry.encode(map.key(1));
         self.buried_at.encode(map.key(2));
         map.key(3).uint(self.cause.code());
         match self.control_anchor {
             None => map.key(4).null(),
             Some(locator) => locator.encode(map.key(4)),
+        }
+        match self.terminal_commitment {
+            None => map.key(5).null(),
+            Some(commitment) => commitment.encode(map.key(5)),
         }
         map.finish();
     }
@@ -244,12 +250,18 @@ impl Decode for Tombstone {
         let cause = Burial::from_code(map.key(3)?.uint()?)
             .ok_or(codec::CodecError::Invalid("unknown burial cause"))?;
         let control_anchor = map.key(4)?.option(fubix_proto::ids::Locator::decode)?;
+        let terminal_commitment = if map.remaining() == 0 {
+            None
+        } else {
+            map.key(5)?.option(Digest::decode)?
+        };
         map.end()?;
         Ok(Self {
             absolute_max_expiry,
             buried_at,
             cause,
             control_anchor,
+            terminal_commitment,
         })
     }
 }
@@ -275,12 +287,14 @@ pub enum Outcome {
     Unavailable,
     /// A rejection an authorized client may act on.
     Rejected(RejectionCode),
+    /// A destructive finalizer reached durable terminal state.
+    Terminal(DestructiveReceipt),
 }
 
 impl Outcome {
     /// Whether the mutation changed stored state.
     pub const fn is_accepted(&self) -> bool {
-        matches!(self, Self::Accepted { .. })
+        matches!(self, Self::Accepted { .. } | Self::Terminal(_))
     }
 
     const fn tag(&self) -> u64 {
@@ -288,6 +302,7 @@ impl Outcome {
             Self::Accepted { .. } => 1,
             Self::Unavailable => 2,
             Self::Rejected(_) => 3,
+            Self::Terminal(_) => 4,
         }
     }
 }
@@ -306,6 +321,7 @@ impl From<Outcome> for fubix_proto::wire::ResponseKind {
             },
             Outcome::Unavailable => Self::Unavailable,
             Outcome::Rejected(code) => Self::Rejected(code),
+            Outcome::Terminal(receipt) => Self::Terminal(receipt),
         }
     }
 }
@@ -329,6 +345,7 @@ impl Encode for Outcome {
             }
             Self::Unavailable => value.uint(0),
             Self::Rejected(code) => value.uint(*code as u64),
+            Self::Terminal(receipt) => receipt.encode(value),
         }
         map.finish();
     }
@@ -362,6 +379,7 @@ impl Decode for Outcome {
                 }
             }
             3 => Self::Rejected(rejection_from_code(value.uint()?)?),
+            4 => Self::Terminal(DestructiveReceipt::decode(value)?),
             _ => return Err(codec::CodecError::Invalid("unknown outcome kind")),
         };
         map.end()?;
@@ -561,6 +579,7 @@ mod tests {
                 buried_at: CREATED,
                 cause,
                 control_anchor: None,
+                terminal_commitment: None,
             };
             assert_eq!(
                 Tombstone::from_canonical(&tombstone.to_canonical()).unwrap(),

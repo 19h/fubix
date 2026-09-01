@@ -45,6 +45,7 @@ use fubix_proto::rights::Rights;
 use fubix_proto::suite::Version;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::ServerAuthority;
+use fubix_proto::wire::{DestructiveReceipt, Operation};
 
 use crate::error::{ClientError, Result};
 use crate::mutation::PendingMutation;
@@ -119,6 +120,7 @@ pub struct Shelf {
     version: Version,
     padding: Profile,
     entries: BTreeMap<DropScope, CatalogDescriptor>,
+    destructive_receipts: BTreeMap<DropScope, DestructiveReceipt>,
     // Exact catalog locations that must be reconciled. Keeping the address,
     // rather than only the scope, is what lets deletion and epoch migration
     // remove a descriptor from its old slot after the local entry is gone.
@@ -148,6 +150,7 @@ impl Shelf {
             version: Version::CURRENT,
             padding: Profile::PowerOfTwo,
             entries: BTreeMap::new(),
+            destructive_receipts: BTreeMap::new(),
             dirty: BTreeMap::new(),
         }
     }
@@ -219,6 +222,18 @@ impl Shelf {
         manifest: Digest,
         now: Timestamp,
     ) -> Result<()> {
+        if self
+            .destructive_receipts
+            .get(&capability.scope)
+            .is_some_and(|receipt| {
+                receipt.operation == Operation::Delete
+                    && !now.is_at_or_after(receipt.absolute_max_expiry)
+            })
+        {
+            return Err(ClientError::Verification(
+                "Drop contradicts a locally anchored terminal Delete receipt".into(),
+            ));
+        }
         let head_locator = capability.head_locator()?;
         let checkpoint = Some(Self::checkpoint(head, manifest, now));
         let authority = catalog_authority(capability);
@@ -720,6 +735,67 @@ impl Shelf {
         Ok(())
     }
 
+    /// Anchors the exact authenticated state used to reconcile a pending
+    /// mutation. The journal capability is merged only as authority; it cannot
+    /// replace a newer authenticated descendant with the expected successor.
+    pub fn anchor_reconciled_mutation(
+        &mut self,
+        mutation: &PendingMutation,
+        observation: &crate::drop::AuthenticatedObservation,
+    ) -> Result<()> {
+        let capability = Capability::parse(&mutation.capability)?;
+        if capability.scope != mutation.scope
+            || observation.capability.scope != mutation.scope
+            || capability.head_locator()? != observation.capability.head_locator()?
+        {
+            return Err(ClientError::Tampered);
+        }
+        observation.authenticates_checkpoint(&mutation.successor)?;
+        self.record_authenticated(observation, observation.observed_at)?;
+        self.anchor_mutation(mutation)
+    }
+
+    /// Durably records an exact destructive terminal receipt. A Delete receipt
+    /// is a rollback anchor: live state for the same locator is rejected through
+    /// the immutable lifetime boundary. Purge receipts coexist with the Head.
+    pub fn anchor_destructive_receipt(
+        &mut self,
+        scope: DropScope,
+        capability: &Capability,
+        receipt: DestructiveReceipt,
+    ) -> Result<()> {
+        if capability.scope != scope
+            || capability.head_locator()? != receipt.locator
+            || !matches!(receipt.operation, Operation::Purge | Operation::Delete)
+        {
+            return Err(ClientError::Tampered);
+        }
+        if let Some(existing) = self.entries.get(&scope)
+            && (existing.head_locator != receipt.locator
+                || existing.absolute_max_expiry != receipt.absolute_max_expiry)
+        {
+            return Err(ClientError::Tampered);
+        }
+        if let Some(previous) = self.destructive_receipts.get(&scope)
+            && previous != &receipt
+            && previous.operation == Operation::Delete
+        {
+            return Err(ClientError::Verification(
+                "terminal Delete receipt conflicts with retained local state".into(),
+            ));
+        }
+        self.destructive_receipts.insert(scope, receipt);
+        if receipt.operation == Operation::Delete {
+            self.forget(scope);
+        }
+        Ok(())
+    }
+
+    /// Exact retained destructive receipt for a Drop, if any.
+    pub fn destructive_receipt(&self, scope: DropScope) -> Option<&DestructiveReceipt> {
+        self.destructive_receipts.get(&scope)
+    }
+
     /// Forgets a Drop locally. Does not touch the service.
     pub fn forget(&mut self, scope: DropScope) {
         if let Some(removed) = self.entries.remove(&scope) {
@@ -740,6 +816,8 @@ impl Shelf {
                 self.mark_dirty(*scope, removed.created_at);
             }
         }
+        self.destructive_receipts
+            .retain(|_, receipt| !now.is_at_or_after(receipt.absolute_max_expiry));
         expired.len()
     }
 
@@ -1038,6 +1116,20 @@ impl Shelf {
     fn absorb(&mut self, slot: CatalogSlot, now: Timestamp, source: SlotAddress) -> Result<()> {
         for mut descriptor in slot.descriptors {
             if descriptor.is_live(now) {
+                if self
+                    .destructive_receipts
+                    .get(&descriptor.scope)
+                    .is_some_and(|receipt| {
+                        receipt.operation == Operation::Delete
+                            && !now.is_at_or_after(receipt.absolute_max_expiry)
+                    })
+                {
+                    self.dirty
+                        .entry(source)
+                        .or_default()
+                        .insert(descriptor.scope);
+                    continue;
+                }
                 validate_descriptor_authorities(&descriptor)?;
                 descriptor
                     .recovery_checkpoints
@@ -1241,7 +1333,7 @@ fn slot_authority(roots: &RootKeys, address: SlotAddress) -> AuthoritySeed {
 /// Seals a Shelf for export (Profile L's recovery path).
 pub fn export(shelf: &Shelf, key: &SymmetricKey) -> Result<Vec<u8>> {
     let mut writer = fubix_proto::codec::Writer::with_capacity(4096);
-    let mut export = writer.map(2);
+    let mut export = writer.map(3);
     {
         let mut list = export.key(1).array(shelf.entries.len());
         for descriptor in shelf.entries.values() {
@@ -1263,6 +1355,16 @@ pub fn export(shelf: &Shelf, key: &SymmetricKey) -> Result<Vec<u8>> {
             slot.finish();
         }
         slots.finish();
+    }
+    {
+        let mut receipts = export.key(3).array(shelf.destructive_receipts.len());
+        for (scope, receipt) in &shelf.destructive_receipts {
+            let mut item = receipts.item().map(2);
+            fubix_proto::codec::Encode::encode(scope, item.key(1));
+            fubix_proto::codec::Encode::encode(receipt, item.key(2));
+            item.finish();
+        }
+        receipts.finish();
     }
     export.finish();
     let framed = fubix_proto::compress::compress(&writer.into_vec());
@@ -1290,9 +1392,28 @@ pub fn import(
     let plaintext =
         fubix_proto::compress::decompress(framed).map_err(|_| ClientError::ShelfCorrupt)?;
 
-    let mut reader = fubix_proto::codec::Reader::new(&plaintext);
+    let (descriptors, dirty, destructive_receipts) = decode_shelf_plaintext(&plaintext, true)
+        .or_else(|_| decode_shelf_plaintext(&plaintext, false))?;
+
+    let mut shelf = Shelf::with(profile, roots);
+    for descriptor in descriptors {
+        shelf.entries.insert(descriptor.scope, descriptor);
+    }
+    shelf.dirty = dirty;
+    shelf.destructive_receipts = destructive_receipts;
+    Ok(shelf)
+}
+
+type DecodedShelf = (
+    Vec<CatalogDescriptor>,
+    BTreeMap<SlotAddress, BTreeSet<DropScope>>,
+    BTreeMap<DropScope, DestructiveReceipt>,
+);
+
+fn decode_shelf_plaintext(plaintext: &[u8], with_receipts: bool) -> Result<DecodedShelf> {
+    let mut reader = fubix_proto::codec::Reader::new(plaintext);
     let mut export = reader.map().map_err(|_| ClientError::ShelfCorrupt)?;
-    let descriptors = export
+    let descriptors: Vec<CatalogDescriptor> = export
         .key(1)
         .and_then(|value| value.array(4096))
         .and_then(|array| array.collect(fubix_proto::codec::Decode::decode))
@@ -1323,24 +1444,40 @@ pub fn import(
     for (address, scopes) in encoded_dirty {
         dirty.insert(address, scopes.into_iter().collect());
     }
+    let mut destructive_receipts = BTreeMap::new();
+    if with_receipts {
+        let encoded = export
+            .key(3)
+            .and_then(|value| value.array(4096))
+            .and_then(|array| {
+                array.collect(|value| {
+                    let mut item = value.map()?;
+                    let scope = fubix_proto::codec::Decode::decode(item.key(1)?)?;
+                    let receipt = fubix_proto::codec::Decode::decode(item.key(2)?)?;
+                    item.end()?;
+                    Ok((scope, receipt))
+                })
+            })
+            .map_err(|_| ClientError::ShelfCorrupt)?;
+        for (scope, receipt) in encoded {
+            if destructive_receipts.insert(scope, receipt).is_some() {
+                return Err(ClientError::ShelfCorrupt);
+            }
+        }
+    }
     export.end().map_err(|_| ClientError::ShelfCorrupt)?;
     reader.finish().map_err(|_| ClientError::ShelfCorrupt)?;
-
-    let mut shelf = Shelf::with(profile, roots);
-    for descriptor in descriptors {
-        let descriptor: CatalogDescriptor = descriptor;
-        shelf.entries.insert(descriptor.scope, descriptor);
-    }
-    shelf.dirty = dirty;
-    Ok(shelf)
+    Ok((descriptors, dirty, destructive_receipts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fubix_proto::ids::RequestNonce;
     use fubix_proto::keys::DropSecrets;
     use fubix_proto::objects::{AttributionMode, GrantRecord};
     use fubix_proto::time::{Duration, Lifetime};
+    use fubix_proto::wire::{PurgeManifest, purge_target_set_hash};
 
     const NOW: Timestamp = Timestamp::from_secs(1_700_000_000 - 1_700_000_000 % 3600);
 
@@ -1378,6 +1515,49 @@ mod tests {
         assert!(shelf.is_empty());
         assert_eq!(shelf.profile(), ShelfProfile::Ephemeral);
         assert!(!shelf.profile().recovers_from_root());
+    }
+
+    #[test]
+    fn terminal_delete_receipt_survives_export_and_blocks_resurrection() {
+        let recovery = RecoveryKey::generate().unwrap();
+        let mut shelf = Shelf::local_only(&recovery);
+        let (capability, head) = recorded(&mut shelf);
+        let receipt = DestructiveReceipt {
+            operation: Operation::Delete,
+            locator: capability.head_locator().unwrap(),
+            expected_generation: head.generation,
+            expected_manifest: head.checkpoint_digest(),
+            manifest: PurgeManifest {
+                operation_id: RequestNonce::from_bytes([0xA1; 16]),
+                target_set_hash: purge_target_set_hash(&[]),
+                total_targets: 0,
+                batch_count: 0,
+            },
+            request_commitment: Digest::from_bytes([0xA2; 32]),
+            absolute_max_expiry: head.absolute_max_expiry,
+        };
+        shelf
+            .anchor_destructive_receipt(capability.scope, &capability, receipt)
+            .unwrap();
+        assert!(shelf.get(capability.scope).is_none());
+
+        let key = SymmetricKey::new([0xA3; 32]);
+        let sealed = export(&shelf, &key).unwrap();
+        let mut restored = import(
+            &sealed,
+            &key,
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap();
+        assert_eq!(
+            restored.destructive_receipt(capability.scope),
+            Some(&receipt)
+        );
+        assert!(matches!(
+            restored.record(&capability, &head, head.checkpoint_digest(), NOW),
+            Err(ClientError::Verification(_))
+        ));
     }
 
     /// §6.2.30: a read-only capability must be a first-class Shelf entry.

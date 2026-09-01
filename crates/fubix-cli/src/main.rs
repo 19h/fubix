@@ -646,7 +646,7 @@ async fn new(
     let mut shelf = context.load_shelf(&mut local)?;
     shelf.observe_authenticated(&drop, context.now())?;
     shelf.annotate(scope, document.title.clone(), Vec::new());
-    context.save_shelf(&local, &mut shelf).await?;
+    context.save_shelf(&mut local, &mut shelf).await?;
     local.complete(&entry)?;
     std::mem::drop(local);
     context.finish_mutations().await?;
@@ -849,9 +849,12 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
     context.mutation_journal()?;
     let capability = app::capability(link)?;
     let scope = capability.scope;
-    let persona = context.persona(scope)?;
     let mut local = context.local()?;
     let shelf = context.load_shelf(&mut local)?;
+    let already_deleted = shelf.destructive_receipt(scope).is_some_and(|receipt| {
+        receipt.operation == fubix_proto::wire::Operation::Delete
+            && !context.now().is_at_or_after(receipt.absolute_max_expiry)
+    });
     let pending: Vec<_> = local
         .pending_mutations()?
         .into_iter()
@@ -863,36 +866,63 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
         )
         .into());
     }
+    let destructive: Vec<_> = local
+        .pending_destructive()?
+        .into_iter()
+        .filter(|operation| operation.scope == scope)
+        .collect();
+    if destructive.len() > 1 {
+        return Err(fubix_client::ClientError::LocalState(
+            "multiple destructive operations exist for one Drop".into(),
+        )
+        .into());
+    }
+    if !pending.is_empty() && !destructive.is_empty() {
+        return Err(fubix_client::ClientError::LocalState(
+            "Head and destructive journals coexist for one Drop".into(),
+        )
+        .into());
+    }
     let checkpoints: Vec<_> = shelf
         .get(scope)
         .and_then(|entry| entry.checkpoint.clone())
         .into_iter()
         .collect();
     std::mem::drop(local);
-    if let Some(mutation) = pending.first().cloned() {
+    let journal = context.mutation_journal()?;
+    let mut terminal_delete = already_deleted;
+    if let Some(operation) = destructive.first() {
+        Drop::reconcile_destructive(&context.session, operation, journal.clone()).await?;
+        terminal_delete = operation.operation == fubix_proto::wire::Operation::Delete;
+    }
+    if !terminal_delete && let Some(mutation) = pending.first().cloned() {
         let mut drop = Drop::open_reconciling_mutation(
             &context.session,
-            capability,
-            persona,
-            checkpoints,
+            capability.clone(),
+            context.persona(scope)?,
+            checkpoints.clone(),
             Some(mutation),
-            Some(context.mutation_journal()?),
+            Some(journal.clone()),
         )
         .await?;
+        context.finish_mutations().await?;
+        drop.set_mutation_journal(journal.clone());
         drop.delete().await?;
-    } else {
-        let mut deletion =
-            Drop::open_for_deletion(&context.session, capability, persona, checkpoints).await?;
+    } else if !terminal_delete {
+        let mut deletion = Drop::open_for_deletion(
+            &context.session,
+            capability,
+            context.persona(scope)?,
+            checkpoints,
+        )
+        .await?;
+        deletion.set_mutation_journal(journal);
         deletion.delete().await?;
     }
     let mut local = context.local()?;
     let mut shelf = context.load_shelf(&mut local)?;
     shelf.forget(scope);
-    context.save_shelf(&local, &mut shelf).await?;
-    for mutation in pending {
-        local.complete_mutation(mutation.request_nonce)?;
-    }
-
+    context.save_shelf(&mut local, &mut shelf).await?;
     println!("Removed from the service.");
     println!("{}", context.style.dim(residual_removal_statement()));
     Ok(())
@@ -1004,7 +1034,7 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
             shelf
                 .merge_recovered(&context.session, &recovered, recovery, context.now())
                 .await?;
-            context.save_shelf(&local, &mut shelf).await?;
+            context.save_shelf(&mut local, &mut shelf).await?;
             print!("{}", render::shelf(&shelf, context.now(), context.style));
             Ok(())
         }
@@ -1012,7 +1042,7 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
             let mut local = context.local()?;
             let mut shelf = context.load_shelf(&mut local)?;
             let removed = shelf.prune(context.now());
-            context.save_shelf(&local, &mut shelf).await?;
+            context.save_shelf(&mut local, &mut shelf).await?;
             println!("Forgot {removed} Drop(s) that can no longer exist.");
             Ok(())
         }
@@ -1286,11 +1316,29 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
 
     let mut local = context.local()?;
     let mut shelf = context.load_shelf(&mut local)?;
-    let checkpoints: Vec<_> = shelf
-        .get(capability.scope)
-        .and_then(|entry| entry.checkpoint.clone())
+    if shelf
+        .destructive_receipt(capability.scope)
+        .is_some_and(|receipt| {
+            receipt.operation == fubix_proto::wire::Operation::Delete
+                && !context.now().is_at_or_after(receipt.absolute_max_expiry)
+        })
+    {
+        return Err(fubix_client::ClientError::Verification(
+            "Drop contradicts a locally anchored terminal Delete receipt".into(),
+        )
+        .into());
+    }
+    let destructive: Vec<_> = local
+        .pending_destructive()?
         .into_iter()
+        .filter(|operation| operation.scope == capability.scope)
         .collect();
+    if destructive.len() > 1 {
+        return Err(fubix_client::ClientError::LocalState(
+            "multiple destructive operations exist for one Drop".into(),
+        )
+        .into());
+    }
     let pending: Vec<_> = local
         .pending_mutations()?
         .into_iter()
@@ -1302,8 +1350,28 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
         )
         .into());
     }
+    if !pending.is_empty() && !destructive.is_empty() {
+        return Err(fubix_client::ClientError::LocalState(
+            "Head and destructive journals coexist for one Drop".into(),
+        )
+        .into());
+    }
     let has_pending = !pending.is_empty();
     std::mem::drop(local);
+    if let Some(operation) = destructive.first() {
+        Drop::reconcile_destructive(&context.session, operation, context.mutation_journal()?)
+            .await?;
+        if operation.operation == fubix_proto::wire::Operation::Delete {
+            return Err(fubix_client::ClientError::Unavailable.into());
+        }
+        let mut refreshed = context.local()?;
+        shelf = context.load_shelf(&mut refreshed)?;
+    }
+    let checkpoints: Vec<_> = shelf
+        .get(capability.scope)
+        .and_then(|entry| entry.checkpoint.clone())
+        .into_iter()
+        .collect();
     let mut drop = Drop::open_reconciling_mutation(
         &context.session,
         capability,

@@ -1,9 +1,0 @@
-protocol-v8 higher-generation checkpoint bypass model
-local checkpoint: generation 10, manifest A10
-served alternate fork: generation 11, manifest B11
-v8 checkpoint comparison accepts: True
-alternate chain valid to pinned genesis: True
-alternate chain contains checkpointed manifest: False
-history after the fork point silently excluded: ['A6', 'A7', 'A8', 'A9', 'A10']
-revocation on observed branch bypassed by alternate fork: True
-corrected ancestry-aware verifier accepts: False

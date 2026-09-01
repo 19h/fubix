@@ -963,6 +963,84 @@ impl Decode for PurgeRequest {
     }
 }
 
+/// Commitment to every canonical field of one signed destructive request.
+pub fn destructive_request_commitment(request: &PurgeRequest) -> Digest {
+    hash::tagged(labels::DESTRUCTIVE_REQUEST, &[&request.to_canonical()])
+}
+
+/// Request-bound record of one exact purge/delete finalizer's terminal state.
+///
+/// The receipt is bound to the client's already authenticated signed request;
+/// a client accepts it only when every field and request commitment equals its
+/// crash-surviving journal. For Delete, its commitment is also stored in the
+/// active store's locator tombstone through the original lifetime boundary. It
+/// is not a server-signed third-party erasure attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestructiveReceipt {
+    /// Destructive operation that reached its terminal state.
+    pub operation: Operation,
+    /// Head anchor against which it was authorized.
+    pub locator: Locator,
+    /// Exact predecessor generation.
+    pub expected_generation: u64,
+    /// Exact predecessor Head manifest.
+    pub expected_manifest: Digest,
+    /// Complete multi-batch identity and target-set commitment.
+    pub manifest: PurgeManifest,
+    /// Commitment to the exact signed finalizer request.
+    pub request_commitment: Digest,
+    /// Immutable lifetime through which the terminal proof is retained.
+    pub absolute_max_expiry: Timestamp,
+}
+
+impl DestructiveReceipt {
+    /// Canonical commitment stored in a Delete tombstone and local terminal anchor.
+    pub fn commitment(&self) -> Digest {
+        hash::tagged(labels::DESTRUCTIVE_TERMINAL, &[&self.to_canonical()])
+    }
+}
+
+impl Encode for DestructiveReceipt {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(7);
+        map.key(1).uint(self.operation.code());
+        self.locator.encode(map.key(2));
+        map.key(3).uint(self.expected_generation);
+        self.expected_manifest.encode(map.key(4));
+        self.manifest.encode(map.key(5));
+        self.request_commitment.encode(map.key(6));
+        self.absolute_max_expiry.encode(map.key(7));
+        map.finish();
+    }
+}
+
+impl Decode for DestructiveReceipt {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let operation = Operation::from_code(map.key(1)?.uint()?)
+            .filter(|operation| matches!(operation, Operation::Purge | Operation::Delete))
+            .ok_or(codec::CodecError::Invalid(
+                "invalid destructive receipt operation",
+            ))?;
+        let locator = Locator::decode(map.key(2)?)?;
+        let expected_generation = map.key(3)?.uint()?;
+        let expected_manifest = Digest::decode(map.key(4)?)?;
+        let manifest = PurgeManifest::decode(map.key(5)?)?;
+        let request_commitment = Digest::decode(map.key(6)?)?;
+        let absolute_max_expiry = Timestamp::decode(map.key(7)?)?;
+        map.end()?;
+        Ok(Self {
+            operation,
+            locator,
+            expected_generation,
+            expected_manifest,
+            manifest,
+            request_commitment,
+            absolute_max_expiry,
+        })
+    }
+}
+
 /// An object as the server holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredObject {
@@ -1099,6 +1177,8 @@ pub enum ResponseKind {
     Rejected(RejectionCode),
     /// Admission material is required; here is a challenge.
     Challenge(pow::Challenge),
+    /// Exact destructive finalizer reached durable terminal state.
+    Terminal(DestructiveReceipt),
 }
 
 impl ResponseKind {
@@ -1109,12 +1189,16 @@ impl ResponseKind {
             Self::Unavailable => 3,
             Self::Rejected(_) => 4,
             Self::Challenge(_) => 5,
+            Self::Terminal(_) => 6,
         }
     }
 
     /// Whether this response reports success.
     pub const fn is_ok(&self) -> bool {
-        matches!(self, Self::Object(_) | Self::Accepted { .. })
+        matches!(
+            self,
+            Self::Object(_) | Self::Accepted { .. } | Self::Terminal(_)
+        )
     }
 }
 
@@ -1139,6 +1223,7 @@ impl Encode for ResponseKind {
             Self::Unavailable => value.bytes(&[]),
             Self::Rejected(code) => value.uint(code.code()),
             Self::Challenge(challenge) => challenge.encode(value),
+            Self::Terminal(receipt) => receipt.encode(value),
         }
         map.finish();
     }
@@ -1177,6 +1262,7 @@ impl Decode for ResponseKind {
                     .ok_or(codec::CodecError::Invalid("unknown rejection code"))?,
             ),
             5 => Self::Challenge(pow::Challenge::decode(value)?),
+            6 => Self::Terminal(DestructiveReceipt::decode(value)?),
             _ => return Err(codec::CodecError::Invalid("unknown response kind")),
         };
         map.end()?;
@@ -1448,6 +1534,15 @@ mod tests {
                 absolute_max_expiry: Timestamp::MAX,
             },
             ResponseKind::Challenge(pow::Challenge::new([1; 32], 4)),
+            ResponseKind::Terminal(DestructiveReceipt {
+                operation: Operation::Delete,
+                locator: Locator::from_bytes([8; 32]),
+                expected_generation: 4,
+                expected_manifest: Digest::from_bytes([9; 32]),
+                manifest: purge.manifest,
+                request_commitment: destructive_request_commitment(&purge),
+                absolute_max_expiry: Timestamp::MAX,
+            }),
         ] {
             assert_eq!(
                 ResponseKind::from_canonical(&response.to_canonical()).unwrap(),

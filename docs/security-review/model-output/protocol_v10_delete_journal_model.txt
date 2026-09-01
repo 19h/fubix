@@ -1,0 +1,5 @@
+vulnerable store deleted: True
+vulnerable terminal state anchored: False
+corrected store deleted: True
+corrected terminal state anchored: True
+corrected journal cleared after anchor: True

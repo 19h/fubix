@@ -21,7 +21,8 @@ use fubix_client::shelf::Shelf;
 use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
 use fubix_client::transport::Transport;
 use fubix_client::{
-    ClientError, Drop, MutationJournal, PendingMutation, RevisionView, Session, ShelfProfile,
+    ClientError, Drop, MutationJournal, PendingDestructiveOperation, PendingMutation, RevisionView,
+    Session, ShelfProfile,
 };
 use fubix_proto::capability::Capability;
 use fubix_proto::codec::Decode;
@@ -33,7 +34,10 @@ use fubix_proto::recovery;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 
-use crate::driver::{CLEAR_MUTATIONS, DURABLE_MUTATIONS, DURABLE_SHELF, Operation, StepTransport};
+use crate::driver::{
+    CLEAR_DESTRUCTIVE, CLEAR_MUTATIONS, DURABLE_DESTRUCTIVE, DURABLE_MUTATIONS, DURABLE_SHELF,
+    Operation, StepTransport,
+};
 use crate::json::Json;
 
 /// A protocol operation, as this engine runs it.
@@ -75,6 +79,10 @@ pub struct DropSnapshot {
     pub history: Vec<RevisionView>,
     /// Opaque authorization-lineage proof for advancing a retained checkpoint.
     pub authenticated: fubix_client::AuthenticatedObservation,
+    /// Exact Shelf state already committed by a recovery journal. This is not
+    /// rendered; applying the operation must not overwrite it with a stale
+    /// pre-reconciliation clone.
+    durable_shelf: Option<Shelf>,
 }
 
 /// The browser engine.
@@ -84,6 +92,7 @@ pub struct Engine {
     recovery: Option<RecoveryKey>,
     shelf: Shelf,
     pending_mutations: Arc<Mutex<Vec<PendingMutation>>>,
+    pending_destructive: Arc<Mutex<Vec<PendingDestructiveOperation>>>,
     mutation_persistence_busy: Arc<AtomicBool>,
     now: Timestamp,
 }
@@ -108,6 +117,7 @@ impl Engine {
             recovery: None,
             shelf: Shelf::ephemeral(),
             pending_mutations: Arc::new(Mutex::new(Vec::new())),
+            pending_destructive: Arc::new(Mutex::new(Vec::new())),
             mutation_persistence_busy: Arc::new(AtomicBool::new(false)),
             now,
         }
@@ -166,7 +176,29 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.recovery = Some(key);
+    }
+
+    /// Clears the in-memory copies of durable state while retaining the
+    /// session-only Recovery Key. A tab calls this after acquiring the
+    /// cross-tab writer lease, then reloads the authoritative IndexedDB state.
+    pub fn reset_persistent_state(&mut self) {
+        self.shelf = self
+            .recovery
+            .as_ref()
+            .map_or_else(Shelf::ephemeral, Shelf::recoverable);
+        self.pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Forgets the Recovery Key and everything derived from it.
@@ -174,6 +206,10 @@ impl Engine {
         self.recovery = None;
         self.shelf = Shelf::ephemeral();
         self.pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_destructive
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -226,6 +262,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Restores crash-surviving exact purge/delete requests.
+    pub fn import_pending_destructive(&mut self, sealed: &[u8]) -> Result<(), ClientError> {
+        let key = self.state_key().ok_or(ClientError::Unauthorized)?;
+        let pending = fubix_client::mutation::import_pending_destructive(sealed, &key)?;
+        *self
+            .pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pending;
+        Ok(())
+    }
+
     fn mutation_journal(&self) -> Result<Arc<dyn MutationJournal>, ClientError> {
         Ok(self.browser_mutation_journal()?)
     }
@@ -240,6 +287,7 @@ impl Engine {
             transport: Arc::clone(&self.transport),
             shelf: Mutex::new(self.shelf.clone()),
             pending: Arc::clone(&self.pending_mutations),
+            pending_destructive: Arc::clone(&self.pending_destructive),
             persistence_busy: Arc::clone(&self.mutation_persistence_busy),
             key,
         }))
@@ -304,21 +352,68 @@ impl Engine {
                 "multiple pending Head mutations exist for one Drop".into(),
             ));
         }
-        let journal = (!pending.is_empty())
-            .then(|| self.mutation_journal())
+        let destructive: Vec<_> = self
+            .pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|operation| operation.scope == capability.scope)
+            .cloned()
+            .collect();
+        if destructive.len() > 1 {
+            return Err(ClientError::LocalState(
+                "multiple destructive operations exist for one Drop".into(),
+            ));
+        }
+        if !pending.is_empty() && !destructive.is_empty() {
+            return Err(ClientError::LocalState(
+                "Head and destructive journals coexist for one Drop".into(),
+            ));
+        }
+        let journal = (!pending.is_empty() || !destructive.is_empty())
+            .then(|| self.browser_mutation_journal())
             .transpose()?;
         let session = self.session();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
+            if let Some(operation) = destructive.first() {
+                let recovery = Arc::clone(journal.as_ref().ok_or_else(|| {
+                    ClientError::LocalState(
+                        "destructive operation has no durability journal".into(),
+                    )
+                })?);
+                Drop::reconcile_destructive(
+                    &session,
+                    operation,
+                    recovery as Arc<dyn MutationJournal>,
+                )
+                .await?;
+                if operation.operation == fubix_proto::wire::Operation::Delete {
+                    return Err(ClientError::Unavailable);
+                }
+            }
+            let mutation_journal = journal
+                .as_ref()
+                .map(|journal| Arc::clone(journal) as Arc<dyn MutationJournal>);
             let drop = Drop::open_reconciling_mutation(
                 &session,
                 capability,
                 persona,
                 checkpoints,
                 pending.into_iter().next(),
-                journal,
+                mutation_journal,
             )
             .await?;
-            Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
+            let mut snapshot = snapshot(&drop)?;
+            if let Some(journal) = journal {
+                snapshot.durable_shelf = Some(
+                    journal
+                        .shelf
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone(),
+                );
+            }
+            Ok(OpOutput::Drop(Box::new(snapshot)))
         }))
     }
 
@@ -429,9 +524,33 @@ impl Engine {
                 "multiple pending Head mutations exist for one Drop".into(),
             ));
         }
+        let destructive: Vec<_> = self
+            .pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|operation| operation.scope == scope)
+            .cloned()
+            .collect();
+        if destructive.len() > 1 {
+            return Err(ClientError::LocalState(
+                "multiple destructive operations exist for one Drop".into(),
+            ));
+        }
+        if !pending.is_empty() && !destructive.is_empty() {
+            return Err(ClientError::LocalState(
+                "Head and destructive journals coexist for one Drop".into(),
+            ));
+        }
         let journal = self.browser_mutation_journal()?;
         let session = self.session();
         Ok(Operation::new(Arc::clone(&self.transport), async move {
+            if let Some(operation) = destructive.first() {
+                Drop::reconcile_destructive(&session, operation, journal.clone()).await?;
+                if operation.operation == fubix_proto::wire::Operation::Delete {
+                    return Ok(OpOutput::Removed { scope });
+                }
+            }
             if let Some(mutation) = pending.into_iter().next() {
                 let mut drop = Drop::open_reconciling_mutation(
                     &session,
@@ -442,10 +561,12 @@ impl Engine {
                     Some(journal.clone()),
                 )
                 .await?;
+                drop.set_mutation_journal(journal.clone());
                 drop.delete().await?;
             } else {
                 let mut drop =
                     Drop::open_for_deletion(&session, capability, persona, checkpoints).await?;
+                drop.set_mutation_journal(journal.clone());
                 drop.delete().await?;
             }
             journal.remove(scope).await?;
@@ -501,6 +622,9 @@ impl Engine {
     pub fn apply(&mut self, output: &OpOutput) -> Result<(), ClientError> {
         match output {
             OpOutput::Drop(snapshot) => {
+                if let Some(shelf) = &snapshot.durable_shelf {
+                    self.shelf = shelf.clone();
+                }
                 self.shelf
                     .record_authenticated(&snapshot.authenticated, self.now)?;
             }
@@ -700,6 +824,7 @@ struct BrowserMutationJournal {
     transport: Arc<StepTransport>,
     shelf: Mutex<Shelf>,
     pending: Arc<Mutex<Vec<PendingMutation>>>,
+    pending_destructive: Arc<Mutex<Vec<PendingDestructiveOperation>>>,
     persistence_busy: Arc<AtomicBool>,
     key: SymmetricKey,
 }
@@ -734,6 +859,17 @@ impl MutationJournal for BrowserMutationJournal {
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
         Box::pin(async move {
             let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
+            if self
+                .pending_destructive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|operation| operation.scope == mutation.scope)
+            {
+                return Err(ClientError::LocalState(
+                    "a destructive operation is pending for this Drop".into(),
+                ));
+            }
             let (before, next, sealed) = {
                 let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
                 if pending.iter().any(|entry| {
@@ -767,13 +903,150 @@ impl MutationJournal for BrowserMutationJournal {
     fn accepted<'a>(
         &'a self,
         mutation: &'a PendingMutation,
+        observation: &'a fubix_client::AuthenticatedObservation,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        self.accept_with(mutation, move |shelf| {
+            shelf.anchor_reconciled_mutation(mutation, observation)
+        })
+    }
+
+    fn prepare_destructive<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
+            operation.prepared_requests()?;
+            if self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|mutation| mutation.scope == operation.scope)
+            {
+                return Err(ClientError::LocalState(
+                    "a Head mutation is pending for this Drop".into(),
+                ));
+            }
+            let (before, next, sealed) = {
+                let pending = self
+                    .pending_destructive
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if pending.iter().any(|entry| {
+                    entry.scope == operation.scope && entry.operation_id != operation.operation_id
+                }) {
+                    return Err(ClientError::LocalState(
+                        "another destructive operation is already pending for this Drop".into(),
+                    ));
+                }
+                let before = pending.clone();
+                let mut next = before.clone();
+                next.retain(|entry| entry.operation_id != operation.operation_id);
+                next.push(operation.clone());
+                let sealed = fubix_client::mutation::export_pending_destructive(&next, &self.key)?;
+                (before, next, sealed)
+            };
+            self.transport
+                .durable_write(DURABLE_DESTRUCTIVE, sealed)
+                .await?;
+            let mut pending = self
+                .pending_destructive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *pending != before {
+                return Err(ClientError::LocalState(
+                    "browser destructive state changed during durable preparation".into(),
+                ));
+            }
+            *pending = next;
+            Ok(())
+        })
+    }
+
+    fn terminal_destructive<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+        receipt: &'a fubix_proto::wire::DestructiveReceipt,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        Box::pin(async move {
+            let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
+            operation.prepared_requests()?;
+            if receipt != &operation.expected_receipt {
+                return Err(ClientError::Tampered);
+            }
+            let capability = Capability::parse(&operation.capability)?;
+            let (next_shelf, sealed_shelf) = {
+                let shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut next = shelf.clone();
+                next.anchor_destructive_receipt(operation.scope, &capability, *receipt)?;
+                let sealed = fubix_client::shelf::export(&next, &self.key)?;
+                (next, sealed)
+            };
+            self.transport
+                .durable_write(DURABLE_SHELF, sealed_shelf)
+                .await?;
+            *self.shelf.lock().unwrap_or_else(PoisonError::into_inner) = next_shelf;
+
+            let (before, remaining, sealed) = {
+                let pending = self
+                    .pending_destructive
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let before = pending.clone();
+                let mut remaining = before.clone();
+                remaining.retain(|entry| entry.operation_id != operation.operation_id);
+                let sealed = if remaining.is_empty() {
+                    None
+                } else {
+                    Some(fubix_client::mutation::export_pending_destructive(
+                        &remaining, &self.key,
+                    )?)
+                };
+                (before, remaining, sealed)
+            };
+            match sealed {
+                Some(sealed) => {
+                    self.transport
+                        .durable_write(DURABLE_DESTRUCTIVE, sealed)
+                        .await?;
+                }
+                None => {
+                    self.transport
+                        .durable_write(CLEAR_DESTRUCTIVE, Vec::new())
+                        .await?;
+                }
+            }
+            let mut pending = self
+                .pending_destructive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *pending != before {
+                return Err(ClientError::LocalState(
+                    "browser destructive state changed during terminal anchoring".into(),
+                ));
+            }
+            *pending = remaining;
+            Ok(())
+        })
+    }
+}
+
+impl BrowserMutationJournal {
+    fn accept_with<'a, F>(
+        &'a self,
+        mutation: &'a PendingMutation,
+        anchor: F,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>>
+    where
+        F: FnOnce(&mut Shelf) -> fubix_client::Result<()> + 'a,
+    {
         Box::pin(async move {
             let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
             let (next_shelf, sealed_shelf) = {
                 let shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut next = shelf.clone();
-                next.anchor_mutation(mutation)?;
+                anchor(&mut next)?;
                 let sealed = fubix_client::shelf::export(&next, &self.key)?;
                 (next, sealed)
             };
@@ -821,9 +1094,15 @@ impl MutationJournal for BrowserMutationJournal {
             Ok(())
         })
     }
-}
 
-impl BrowserMutationJournal {
+    #[cfg(test)]
+    fn accept_expected_successor<'a>(
+        &'a self,
+        mutation: &'a PendingMutation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        self.accept_with(mutation, move |shelf| shelf.anchor_mutation(mutation))
+    }
+
     async fn remove(&self, scope: DropScope) -> fubix_client::Result<()> {
         let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
         let (next_shelf, sealed_shelf) = {
@@ -919,6 +1198,7 @@ fn snapshot(drop: &Drop<'_>) -> Result<DropSnapshot, ClientError> {
         document: drop.document().ok(),
         history: drop.history(),
         authenticated: drop.authenticated_observation()?,
+        durable_shelf: None,
     })
 }
 
@@ -1009,8 +1289,8 @@ pub fn render_error(error: &ClientError) -> String {
 mod tests {
     use super::*;
     use core::task::{Context, Poll, Waker};
-    use fubix_client::MutationPhase;
     use fubix_client::transport::TransportError;
+    use fubix_client::{DestructivePhase, MutationPhase};
     use fubix_proto::capability::Capability;
     use fubix_proto::crypto::{Digest, SigningKey, SymmetricKey};
     use fubix_proto::ids::{DropScope, ROOT_GRANT_ID, RequestNonce, RevisionId};
@@ -1081,6 +1361,7 @@ mod tests {
             transport: Arc::clone(&transport),
             shelf: Mutex::new(Shelf::local_only(&recovery)),
             pending: Arc::clone(&pending),
+            pending_destructive: Arc::new(Mutex::new(Vec::new())),
             persistence_busy: Arc::new(AtomicBool::new(false)),
             key,
         };
@@ -1132,7 +1413,7 @@ mod tests {
         drop(prepare);
         assert_eq!(pending.lock().unwrap().len(), 1);
 
-        let mut accepted = journal.accepted(&mutation);
+        let mut accepted = journal.accept_expected_successor(&mutation);
         assert!(matches!(
             accepted.as_mut().poll(&mut context),
             Poll::Pending
@@ -1185,6 +1466,7 @@ mod tests {
             transport: Arc::clone(&transport),
             shelf: Mutex::new(Shelf::local_only(&recovery)),
             pending: Arc::clone(&pending),
+            pending_destructive: Arc::new(Mutex::new(Vec::new())),
             persistence_busy: Arc::new(AtomicBool::new(false)),
             key,
         };
@@ -1250,7 +1532,7 @@ mod tests {
             core::slice::from_ref(&mutation)
         );
 
-        let mut failed_anchor = journal.accepted(&mutation);
+        let mut failed_anchor = journal.accept_expected_successor(&mutation);
         assert!(matches!(
             failed_anchor.as_mut().poll(&mut context),
             Poll::Pending
@@ -1289,7 +1571,7 @@ mod tests {
             core::slice::from_ref(&mutation)
         );
 
-        let mut failed_clear = journal.accepted(&mutation);
+        let mut failed_clear = journal.accept_expected_successor(&mutation);
         assert!(matches!(
             failed_clear.as_mut().poll(&mut context),
             Poll::Pending
@@ -1333,7 +1615,7 @@ mod tests {
             core::slice::from_ref(&mutation)
         );
 
-        let mut accepted = journal.accepted(&mutation);
+        let mut accepted = journal.accept_expected_successor(&mutation);
         assert!(matches!(
             accepted.as_mut().poll(&mut context),
             Poll::Pending
@@ -1351,5 +1633,151 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    /// F10.1-03/F10.1-04: the browser acknowledges a terminal destructive
+    /// operation only after the receipt-bearing Shelf is durable and the exact
+    /// request journal is retired. A failed retirement leaves the journal
+    /// replayable without losing the terminal rollback anchor.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the crash-boundary regression drives each host acknowledgement separately"
+    )]
+    fn browser_delete_anchors_terminal_receipt_before_retiring_its_journal() {
+        let transport = Arc::new(StepTransport::new("https://drop.example"));
+        let pending_destructive = Arc::new(Mutex::new(Vec::new()));
+        let recovery = RecoveryKey::generate().unwrap();
+        let key = SymmetricKey::new([0x71; 32]);
+        let journal = BrowserMutationJournal {
+            transport: Arc::clone(&transport),
+            shelf: Mutex::new(Shelf::local_only(&recovery)),
+            pending: Arc::new(Mutex::new(Vec::new())),
+            pending_destructive: Arc::clone(&pending_destructive),
+            persistence_busy: Arc::new(AtomicBool::new(false)),
+            key,
+        };
+        let secrets = DropSecrets::generate().unwrap();
+        let capability = Capability::owner(
+            Version::CURRENT,
+            secrets.scope,
+            secrets.root,
+            secrets.authority,
+        );
+        let predecessor = Checkpoint {
+            generation: 4,
+            manifest_digest: Digest::from_bytes([0x72; 32]),
+            authority_commitment: Digest::from_bytes([0x73; 32]),
+            absolute_max_expiry: Timestamp::from_secs(20_000_000),
+            observed_at: Timestamp::from_secs(10_000_000),
+            witness_tree_heads: Vec::new(),
+        };
+        let session = Session::new(Arc::clone(&transport) as Arc<dyn Transport>);
+        let prepared = session
+            .prepare_destructive(
+                fubix_proto::wire::Operation::Delete,
+                capability.head_locator().unwrap(),
+                Vec::new(),
+                predecessor.generation,
+                predecessor.manifest_digest,
+                predecessor.absolute_max_expiry,
+                &capability.signing_key().unwrap(),
+                ROOT_GRANT_ID,
+            )
+            .unwrap();
+        let operation = PendingDestructiveOperation {
+            operation_id: prepared.expected_receipt().manifest.operation_id,
+            operation: fubix_proto::wire::Operation::Delete,
+            scope: capability.scope,
+            capability: capability.to_fragment(),
+            predecessor,
+            canonical_requests: prepared.canonical_requests(),
+            expected_receipt: prepared.expected_receipt(),
+            phase: DestructivePhase::Prepared,
+        };
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+
+        let mut prepare = journal.prepare_destructive(&operation);
+        assert!(matches!(prepare.as_mut().poll(&mut context), Poll::Pending));
+        let write = transport.take_requests().pop().unwrap();
+        assert_eq!(write.path, DURABLE_DESTRUCTIVE);
+        assert!(pending_destructive.lock().unwrap().is_empty());
+        transport.deliver(write.id, Ok(Vec::new()));
+        assert!(matches!(
+            prepare.as_mut().poll(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        drop(prepare);
+        assert_eq!(
+            pending_destructive.lock().unwrap().as_slice(),
+            core::slice::from_ref(&operation)
+        );
+
+        let mut failed_terminal =
+            journal.terminal_destructive(&operation, &operation.expected_receipt);
+        assert!(matches!(
+            failed_terminal.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let shelf_write = transport.take_requests().pop().unwrap();
+        assert_eq!(shelf_write.path, DURABLE_SHELF);
+        assert!(
+            journal
+                .shelf
+                .lock()
+                .unwrap()
+                .destructive_receipt(capability.scope)
+                .is_none()
+        );
+        transport.deliver(shelf_write.id, Ok(Vec::new()));
+        assert!(matches!(
+            failed_terminal.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let clear = transport.take_requests().pop().unwrap();
+        assert_eq!(clear.path, CLEAR_DESTRUCTIVE);
+        assert_eq!(
+            journal
+                .shelf
+                .lock()
+                .unwrap()
+                .destructive_receipt(capability.scope),
+            Some(&operation.expected_receipt)
+        );
+        transport.deliver(
+            clear.id,
+            Err(TransportError::Unreachable(
+                "injected destructive-journal retirement failure".into(),
+            )),
+        );
+        assert!(matches!(
+            failed_terminal.as_mut().poll(&mut context),
+            Poll::Ready(Err(ClientError::Transport(_)))
+        ));
+        drop(failed_terminal);
+        assert_eq!(
+            pending_destructive.lock().unwrap().as_slice(),
+            core::slice::from_ref(&operation)
+        );
+
+        let mut terminal = journal.terminal_destructive(&operation, &operation.expected_receipt);
+        assert!(matches!(
+            terminal.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let shelf_write = transport.take_requests().pop().unwrap();
+        transport.deliver(shelf_write.id, Ok(Vec::new()));
+        assert!(matches!(
+            terminal.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        let clear = transport.take_requests().pop().unwrap();
+        transport.deliver(clear.id, Ok(Vec::new()));
+        assert!(matches!(
+            terminal.as_mut().poll(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(pending_destructive.lock().unwrap().is_empty());
     }
 }

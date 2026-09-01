@@ -144,6 +144,9 @@ report.recoveryGate = await evaluate("document.getElementById('sheet-title').tex
 report.recoveryKeyPresent = await evaluate(
   "document.querySelector('#sheet-body .field-value')?.textContent.startsWith('fbxrk1') ?? false",
 );
+const recoveryKey = await evaluate(
+  "document.querySelector('#sheet-body .field-value')?.textContent ?? ''",
+);
 await evaluate(`
   [...document.querySelectorAll('#sheet-body .action')]
     .find((button) => button.textContent.includes('written it down')).click()
@@ -200,15 +203,102 @@ report.persistence = await evaluate(`
       const store = transaction.objectStore('sealed-state');
       const shelf = store.get('fubix.shelf.v10');
       const mutations = store.get('fubix.mutations.v10');
+      const destructive = store.get('fubix.destructive.v10');
+      const fence = store.get('fubix.writer-fence.v10');
       transaction.oncomplete = () => resolve({
         shelf: typeof shelf.result === 'string' && shelf.result.length > 0,
         mutations: mutations.result ?? null,
+        destructive: destructive.result ?? null,
+        fence: fence.result ?? null,
         legacyShelf: localStorage.getItem('fubix.shelf.v10'),
         legacyMutations: localStorage.getItem('fubix.mutations.v10'),
       });
       transaction.onabort = () => reject(transaction.error);
     };
   })
+`);
+
+/* F10.1-04: exclusive writers serialize and a superseded fence cannot write. */
+report.writerSerialization = await evaluate(`
+  (async () => {
+    const storage = await import('./storage.js');
+    const order = [];
+    let releaseFirst;
+    let markStarted;
+    const started = new Promise((resolve) => { markStarted = resolve; });
+    const first = storage.withExclusiveWriter(async () => {
+      order.push('first-start');
+      markStarted();
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      order.push('first-end');
+    });
+    await started;
+    const second = storage.withExclusiveWriter(async () => { order.push('second'); });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const blocked = !order.includes('second');
+    releaseFirst();
+    await Promise.all([first, second]);
+    return blocked && order.join(',') === 'first-start,first-end,second';
+  })()
+`);
+report.malformedFenceRejected = await evaluate(`
+  (async () => {
+    const storage = await import('./storage.js');
+    const open = indexedDB.open(storage.STORAGE_DATABASE, 1);
+    const database = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const writeFence = (value) => new Promise((resolve, reject) => {
+      const transaction = database.transaction(storage.STORAGE_OBJECT_STORE, 'readwrite');
+      transaction.objectStore(storage.STORAGE_OBJECT_STORE).put(value, storage.STORAGE_FENCE);
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error);
+    });
+    const original = await new Promise((resolve, reject) => {
+      const transaction = database.transaction(storage.STORAGE_OBJECT_STORE, 'readonly');
+      const request = transaction.objectStore(storage.STORAGE_OBJECT_STORE).get(storage.STORAGE_FENCE);
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+    await writeFence({ revision: 'corrupt', owner: null, expiresAt: 0 });
+    let rejected = false;
+    try {
+      await storage.withExclusiveWriter(async () => {});
+    } catch (error) {
+      rejected = String(error.message ?? error).includes('malformed');
+    } finally {
+      await writeFence(original);
+    }
+    return rejected;
+  })()
+`);
+report.staleWriterRejected = await evaluate(`
+  (async () => {
+    const storage = await import('./storage.js');
+    return storage.withExclusiveWriter(async (lease) => {
+      const open = indexedDB.open(storage.STORAGE_DATABASE, 1);
+      const database = await new Promise((resolve, reject) => {
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      await new Promise((resolve, reject) => {
+        const transaction = database.transaction(storage.STORAGE_OBJECT_STORE, 'readwrite');
+        transaction.objectStore(storage.STORAGE_OBJECT_STORE).put(
+          { revision: lease.revision + 1, owner: 'replacement', expiresAt: 0 },
+          storage.STORAGE_FENCE,
+        );
+        transaction.oncomplete = resolve;
+        transaction.onabort = () => reject(transaction.error);
+      });
+      try {
+        await storage.durableStore('fubix.test.stale-writer', 'forbidden', lease);
+        return false;
+      } catch (error) {
+        return String(error.message ?? error).includes('fenced out');
+      }
+    });
+  })()
 `);
 
 /* R-URL-01, §10.3: opening a capability link must scrub the fragment at once. */
@@ -234,6 +324,64 @@ report.openedTier = await evaluate(
 report.afterOpenBody = await evaluate("document.body.innerText.slice(0, 200)");
 report.afterOpenErrors = await evaluate("JSON.stringify(window.__errors ?? [])");
 
+/* F10.1-03: a real Delete persists and retires its typed exact-request journal. */
+await evaluate("document.getElementById('identity-button').click()");
+await evaluate(`
+  [...document.querySelectorAll('#sheet-body .action')]
+    .find((button) => button.textContent.includes('already have one')).click()
+`);
+await evaluate(`
+  (() => {
+    const input = document.querySelector('#sheet-body input[aria-label="Recovery Key"]');
+    input.value = ${JSON.stringify(recoveryKey)};
+    input.dispatchEvent(new Event('input'));
+    [...document.querySelectorAll('#sheet-body .action')]
+      .find((button) => button.textContent.includes('use it')).click();
+  })()
+`);
+for (let attempt = 0; attempt < 120; attempt += 1) {
+  const closed = await evaluate("document.getElementById('overlay').hidden").catch(() => false);
+  if (closed) break;
+  await sleep(250);
+}
+await evaluate(`
+  [...document.querySelectorAll('.frame-foot .action')]
+    .find((button) => button.textContent.includes('remove from service')).click()
+`);
+await evaluate(`
+  [...document.querySelectorAll('#sheet-body .action')]
+    .find((button) => button.textContent.includes('remove it')).click()
+`);
+for (let attempt = 0; attempt < 240; attempt += 1) {
+  const removed = await evaluate(
+    "location.hash === '#/shelf' && document.getElementById('shelf-count').textContent === '0'",
+  ).catch(() => false);
+  if (removed) break;
+  await sleep(250);
+}
+report.deletedShelfCount = await evaluate("document.getElementById('shelf-count').textContent");
+report.afterDeletePersistence = await evaluate(`
+  new Promise((resolve, reject) => {
+    const open = indexedDB.open('fubix-state-v10', 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const transaction = open.result.transaction('sealed-state', 'readonly');
+      const store = transaction.objectStore('sealed-state');
+      const shelf = store.get('fubix.shelf.v10');
+      const mutations = store.get('fubix.mutations.v10');
+      const destructive = store.get('fubix.destructive.v10');
+      const fence = store.get('fubix.writer-fence.v10');
+      transaction.oncomplete = () => resolve({
+        shelf: typeof shelf.result === 'string' && shelf.result.length > 0,
+        mutations: mutations.result ?? null,
+        destructive: destructive.result ?? null,
+        fence: fence.result ?? null,
+      });
+      transaction.onabort = () => reject(transaction.error);
+    };
+  })
+`);
+
 const consoleErrors = events
   .filter((event) => event.method === "Log.entryAdded" && event.params.entry.level === "error")
   .map((event) => event.params.entry.text)
@@ -258,6 +406,17 @@ if (!report.link.startsWith(`${ORIGIN}/#v10/`)) failures.push("no capability lin
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
 if (!report.persistence.shelf) failures.push("the Shelf did not commit to IndexedDB");
 if (report.persistence.mutations !== null) failures.push("the completed mutation journal remains");
+if (report.persistence.destructive !== null) failures.push("an unexpected destructive journal exists");
+if (
+  !Number.isSafeInteger(report.persistence.fence?.revision) ||
+  report.persistence.fence.revision < 1 ||
+  report.persistence.fence.owner !== null
+) {
+  failures.push("the browser writer fence was not durably released");
+}
+if (!report.writerSerialization) failures.push("browser writers did not serialize");
+if (!report.malformedFenceRejected) failures.push("a malformed browser fence was not rejected");
+if (!report.staleWriterRejected) failures.push("a stale browser writer was not fenced out");
 if (report.persistence.legacyShelf !== null || report.persistence.legacyMutations !== null) {
   failures.push("new state was written to legacy localStorage");
 }
@@ -266,6 +425,17 @@ if (consoleErrors.length > 0) failures.push("console errors");
 if (report.fragmentAfterOpen !== "#/drop") failures.push("the fragment was not scrubbed");
 if (report.fragmentCarriesKey) failures.push("the capability is still in the visible URL");
 if (!report.openedContent.includes("from a real browser")) failures.push("the link did not open");
+if (report.deletedShelfCount !== "0") failures.push("the deleted Drop remains on the Shelf");
+if (!report.afterDeletePersistence?.shelf) failures.push("the terminal Shelf was not durable");
+if (report.afterDeletePersistence?.mutations !== null) {
+  failures.push("a Head mutation journal remains after Delete");
+}
+if (report.afterDeletePersistence?.destructive !== null) {
+  failures.push("the completed Delete journal remains");
+}
+if (report.afterDeletePersistence?.fence?.owner !== null) {
+  failures.push("the browser writer fence remained owned after Delete");
+}
 if (failures.length > 0) {
   console.error("FAILURES:", failures);
   process.exit(1);
