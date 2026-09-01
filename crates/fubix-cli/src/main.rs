@@ -153,7 +153,7 @@ enum Command {
     },
     /// Remove revision ciphertext from the service, keeping the Drop.
     Purge {
-        /// A fubix link carrying purge authority.
+        /// A fubix controller link.
         link: String,
         /// Confirm; this cannot be undone.
         #[arg(long)]
@@ -828,11 +828,12 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
     }
     let mut drop = open_mutating_drop(context, link).await?;
     drop.purge_history().await?;
-    println!("Revision history cryptographically shredded on this service.");
+    context.finish_mutations().await?;
+    println!("Prior revision history removed from this service.");
     println!(
         "{}",
         context.style.warn(
-            "Normal opens can no longer reconstruct this Drop. A controller link can still remove the remaining Head with `fubix remove`."
+            "The current document was re-snapshotted first, so clean opens still work. Removed revisions cannot be reconstructed from this service."
         )
     );
     println!("{}", context.style.dim(residual_removal_statement()));
@@ -855,7 +856,7 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
         receipt.operation == fubix_proto::wire::Operation::Delete
             && !context.now().is_at_or_after(receipt.absolute_max_expiry)
     });
-    let pending: Vec<_> = local
+    let mut pending: Vec<_> = local
         .pending_mutations()?
         .into_iter()
         .filter(|mutation| mutation.scope == scope)
@@ -877,18 +878,26 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
         )
         .into());
     }
-    if !pending.is_empty() && !destructive.is_empty() {
-        return Err(fubix_client::ClientError::LocalState(
-            "Head and destructive journals coexist for one Drop".into(),
-        )
-        .into());
-    }
+    let snapshot_handoff = match (pending.as_slice(), destructive.as_slice()) {
+        ([], _) | (_, []) => false,
+        ([mutation], [operation]) if operation.follows_locally_anchored_snapshot(mutation)? => true,
+        _ => {
+            return Err(fubix_client::ClientError::LocalState(
+                "incompatible Head and destructive journals coexist for one Drop".into(),
+            )
+            .into());
+        }
+    };
     let checkpoints: Vec<_> = shelf
         .get(scope)
         .and_then(|entry| entry.checkpoint.clone())
         .into_iter()
         .collect();
     std::mem::drop(local);
+    if snapshot_handoff {
+        context.finish_mutations().await?;
+        pending.clear();
+    }
     let journal = context.mutation_journal()?;
     let mut terminal_delete = already_deleted;
     if let Some(operation) = destructive.first() {
@@ -1339,7 +1348,7 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
         )
         .into());
     }
-    let pending: Vec<_> = local
+    let mut pending: Vec<_> = local
         .pending_mutations()?
         .into_iter()
         .filter(|mutation| mutation.scope == capability.scope)
@@ -1350,14 +1359,22 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
         )
         .into());
     }
-    if !pending.is_empty() && !destructive.is_empty() {
-        return Err(fubix_client::ClientError::LocalState(
-            "Head and destructive journals coexist for one Drop".into(),
-        )
-        .into());
+    let snapshot_handoff = match (pending.as_slice(), destructive.as_slice()) {
+        ([], _) | (_, []) => false,
+        ([mutation], [operation]) if operation.follows_locally_anchored_snapshot(mutation)? => true,
+        _ => {
+            return Err(fubix_client::ClientError::LocalState(
+                "incompatible Head and destructive journals coexist for one Drop".into(),
+            )
+            .into());
+        }
+    };
+    std::mem::drop(local);
+    if snapshot_handoff {
+        context.finish_mutations().await?;
+        pending.clear();
     }
     let has_pending = !pending.is_empty();
-    std::mem::drop(local);
     if let Some(operation) = destructive.first() {
         Drop::reconcile_destructive(&context.session, operation, context.mutation_journal()?)
             .await?;
@@ -1544,17 +1561,16 @@ mod tests {
         assert!(statement.contains("backups"));
     }
 
-    /// F10-04: purge has no Head CAS and therefore must never finalize the Head
-    /// mutation journal. Its service acknowledgement is its own completion
-    /// boundary.
+    /// v10.1: purge first commits a safe parentless snapshot, so the CLI must
+    /// finish that Head mutation as well as the destructive receipt journal.
     #[test]
-    fn purge_does_not_finalize_a_head_mutation() {
+    fn purge_finishes_its_snapshot_head_mutation() {
         let source = include_str!("main.rs");
         let body = source
             .split_once("async fn purge(")
             .and_then(|(_, rest)| rest.split_once("async fn remove(").map(|(body, _)| body))
             .expect("purge and remove functions must remain auditable");
-        assert!(!body.contains("finish_mutations"));
+        assert!(body.contains("finish_mutations"));
     }
 
     #[test]

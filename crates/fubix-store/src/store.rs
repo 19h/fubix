@@ -11,10 +11,12 @@ use fubix_proto::crypto::hash;
 use fubix_proto::ids::Locator;
 use fubix_proto::objects::SealedObject;
 use fubix_proto::time::Timestamp;
-use fubix_proto::wire::StoredObject;
+use fubix_proto::wire::{DestructiveReceipt, MAX_PURGE_TARGETS, StoredObject};
 
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
-use crate::engine::{CollectReport, ConsistencyReport, InvitationClaim};
+use crate::engine::{
+    CollectReport, ConsistencyReport, InvitationClaim, PurgeExecution, PurgeTargetReport,
+};
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, ObjectRecord, Outcome};
 use crate::shard::{Counters, Shard, ShardConfig};
@@ -376,73 +378,173 @@ impl Store {
             context: "accepted purge without durable execution state",
         })?;
 
-        let mut grouped = std::collections::BTreeMap::<usize, Vec<Locator>>::new();
-        for target in &execution.targets {
-            grouped
-                .entry(self.shard_index(*target))
-                .or_default()
-                .push(*target);
+        Ok(Outcome::Terminal(self.drive_purge(execution).await?))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the driver keeps batch dispatch, durable progress, race reconciliation, and receipt checks visible in one state-machine loop"
+    )]
+    async fn drive_purge(&self, mut execution: PurgeExecution) -> Result<DestructiveReceipt> {
+        let primary_index = self.shard_index(execution.anchor);
+        let primary = self
+            .shards
+            .get(primary_index)
+            .ok_or(StoreError::Config("primary shard is unavailable"))?;
+        // Every dispatch starts from a fully validated durable record. This is
+        // both restart recovery and the fail-closed boundary for corrupted
+        // operation bytes; no target side effect may precede it.
+        let current = primary
+            .purge_execution(execution.anchor, execution.manifest.operation_id)
+            .await?
+            .ok_or(StoreError::Corrupt {
+                context: "purge operation disappeared before execution",
+            })?;
+        if !current.same_operation(&execution) {
+            return Err(StoreError::Corrupt {
+                context: "purge operation identity changed before execution",
+            });
         }
-        let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
-            Burial::Deleted
-        } else {
-            Burial::Purged
-        };
-        for (index, targets) in grouped {
-            let Some(shard) = self.shards.get(index) else {
-                return Err(StoreError::Config("target shard is unavailable"));
+        execution = current;
+        if execution.terminal {
+            let receipt = execution.receipt();
+            if !receipt.accounting_valid() {
+                return Err(StoreError::Corrupt {
+                    context: "terminal purge receipt has invalid accounting",
+                });
+            }
+            return Ok(receipt);
+        }
+        loop {
+            let start = execution.next_index as usize;
+            if start > execution.targets.len() {
+                return Err(StoreError::Corrupt {
+                    context: "purge cursor exceeds target inventory",
+                });
+            }
+            let end = start
+                .saturating_add(MAX_PURGE_TARGETS)
+                .min(execution.targets.len());
+            let batch = execution.targets[start..end].to_vec();
+            let mut grouped = std::collections::BTreeMap::<usize, Vec<Locator>>::new();
+            for target in &batch {
+                grouped
+                    .entry(self.shard_index(*target))
+                    .or_default()
+                    .push(*target);
+            }
+            let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
+                Burial::Deleted
+            } else {
+                Burial::Purged
             };
-            if !shard
-                .purge_targets(
-                    execution.anchor,
-                    targets,
-                    execution.authorized_at,
-                    cause,
-                    execution.absolute_max_expiry,
+            let mut report = PurgeTargetReport::default();
+            for (index, targets) in grouped {
+                let shard = self
+                    .shards
+                    .get(index)
+                    .ok_or(StoreError::Config("target shard is unavailable"))?;
+                report.merge(
+                    shard
+                        .purge_operation_targets(
+                            execution.anchor,
+                            execution.manifest.operation_id,
+                            targets,
+                            execution.authorized_at,
+                            cause,
+                            execution.absolute_max_expiry,
+                        )
+                        .await?,
+                )?;
+            }
+            if !primary
+                .complete_purge_batch(
+                    execution.clone(),
+                    batch.clone(),
+                    report.removed_count,
+                    report.missing_count,
                 )
                 .await?
             {
-                return Err(StoreError::Engine(
-                    "purge manifest contains a target not bound to its control anchor".into(),
-                ));
+                let current = primary
+                    .purge_execution(execution.anchor, execution.manifest.operation_id)
+                    .await?
+                    .ok_or(StoreError::Corrupt {
+                        context: "purge operation disappeared during execution",
+                    })?;
+                if !current.same_operation(&execution) {
+                    return Err(StoreError::Corrupt {
+                        context: "purge operation identity changed during execution",
+                    });
+                }
+                if current.terminal {
+                    let receipt = current.receipt();
+                    if !receipt.accounting_valid() {
+                        return Err(StoreError::Corrupt {
+                            context: "terminal purge receipt has invalid accounting",
+                        });
+                    }
+                    return Ok(receipt);
+                }
+                execution = current;
+                continue;
+            }
+            execution.next_index = u32::try_from(end).map_err(|_| StoreError::Corrupt {
+                context: "purge cursor exceeds u32",
+            })?;
+            execution.removed_count = execution
+                .removed_count
+                .checked_add(report.removed_count)
+                .ok_or(StoreError::Corrupt {
+                    context: "purge removed count overflow",
+                })?;
+            execution.missing_count = execution
+                .missing_count
+                .checked_add(report.missing_count)
+                .ok_or(StoreError::Corrupt {
+                    context: "purge missing count overflow",
+                })?;
+            if end == execution.targets.len() {
+                execution.terminal = true;
+                let receipt = execution.receipt();
+                if !receipt.accounting_valid() {
+                    return Err(StoreError::Corrupt {
+                        context: "terminal purge receipt has invalid accounting",
+                    });
+                }
+                return Ok(receipt);
             }
         }
-        if !primary
-            .account_purged_children(execution.anchor, execution.targets.clone())
-            .await?
-        {
-            return Err(StoreError::Engine(
-                "purged children could not be removed from the authoritative inventory".into(),
-            ));
-        }
+    }
 
-        if !execution.finalize && !primary.complete_purge_batch(execution.clone()).await? {
-            return Err(StoreError::Engine(
-                "purge chunk could not be recorded as complete".into(),
-            ));
-        }
-
-        if execution.finalize
-            && execution.operation == fubix_proto::wire::Operation::Delete
-            && !primary.finalize_delete(execution.clone()).await?
-        {
-            return Err(StoreError::Engine(
-                "delete anchor changed before manifest finalization".into(),
-            ));
-        }
-        if execution.finalize {
-            if !primary.finish_purge(execution.clone()).await? {
-                return Err(StoreError::Engine(
-                    "purge finalizer lost its durable authorization".into(),
-                ));
+    /// Resumes every durable nonterminal destructive operation without its
+    /// initiating client, grant, or original request process.
+    pub async fn resume_pending_purges(&self, budget_per_shard: usize) -> Result<usize> {
+        let mut resumed = 0usize;
+        for shard in &self.shards {
+            for execution in shard.pending_purges(budget_per_shard).await? {
+                self.drive_purge(execution).await?;
+                resumed = resumed.saturating_add(1);
             }
-            return Ok(Outcome::Terminal(execution.receipt()));
         }
-        Ok(outcome)
+        Ok(resumed)
     }
 
     /// Runs one bounded collection pass across every shard.
     pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
+        self.resume_pending_purges(budget_per_shard).await?;
+        // Target-shard disposition indexes do not carry a second copy of the
+        // anchor's terminal bit. If the operation budget left any work, defer
+        // every ordinary expiry pass so no target shard can reclaim a cursor-
+        // lag disposition belonging to a still-frozen operation.
+        for shard in &self.shards {
+            if !shard.pending_purges(1).await?.is_empty() {
+                return Ok(CollectReport {
+                    more_work: true,
+                    ..CollectReport::default()
+                });
+            }
+        }
         let mut report = CollectReport::default();
         for shard in &self.shards {
             let mut partial = shard.collect(now, budget_per_shard).await?;

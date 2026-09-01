@@ -24,7 +24,8 @@ for name in \
     protocol_v10_browser_durability_model \
     protocol_v10_delete_journal_model \
     protocol_v10_descendant_anchor \
-    protocol_v10_local_writer_model
+    protocol_v10_local_writer_model \
+    protocol_v10_purge_transaction_model
 do
     verify_model \
         "formal/executable/$name.py" \

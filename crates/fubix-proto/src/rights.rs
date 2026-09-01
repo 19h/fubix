@@ -61,6 +61,10 @@ rights! {
     /// Rotate content or authorization epochs.
     ROTATE = 8, "rotate";
     /// Request removal of selected ciphertext.
+    ///
+    /// The retained-Drop safety cutover is controller-only in v10.1, so this
+    /// bit remains part of the canonical policy identity but is not sufficient
+    /// by itself to execute [`crate::wire::Operation::Purge`].
     PURGE = 9, "purge";
     /// Delete the entire Drop from the active service.
     DELETE = 10, "delete";

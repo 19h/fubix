@@ -14,7 +14,7 @@ incompatible remediation boundary.
 | F9-07 | Closed: signed fair per-Grant/class quotas, nested-quota attenuation and shared subtree budgets, controller reserves, no-op coalescing, revoked-subtree compaction, expired failed-CAS child reclamation. |
 | F9-08 | Closed as an assurance claim: UI and protocol state the honest-store clock limitation and make no cryptographic real-time claim. |
 | F9-09 | Closed: prune on every catalog write, live-boundary retention, short empty tombstones, durable published removal. |
-| F9-10 | Closed: purge is named as shredding and controller deletion authenticates without traversing purged semantic history. |
+| F9-10 | Closed: purge first commits a parentless current-state snapshot and verification floor, so a clean client can open the retained Drop without any removed history. |
 | F9-11 | Closed: releases use the allowlisted clean committed `git archive` export; operational databases are prohibited. |
 | F9-12 | Closed: recovery-share output describes the fail-closed threshold, set, index, and key-commitment checks. |
 
@@ -30,13 +30,16 @@ implemented source changes and locally executed regressions below.
 | F10-01 | Closed: the journal stores the complete canonical signed CAS request before send. Recovery validates its signature and all request/predecessor/successor bindings and replays those identical bytes only when the authenticated service state is the exact predecessor. Exact successor and descendant states finalize without reconstruction or replay; unavailable, malformed, corrupt, and forked states preserve the journal. |
 | F10-02 | Closed: successor anchoring is idempotent. An already anchored exact successor or newer proven descendant is preserved, the mutation phase can advance again safely, and an anchored-predecessor contradiction fails closed. |
 | F10-03 | Closed: equality-only untrusted `Shelf::record` remains strict. Forward advancement uses `AuthenticatedObservation`, an opaque value carrying the exact authorization-manifest lineage produced during authenticated open. CLI, browser, and recovery paths use that API. |
-| F10-04 | Closed: CLI purge no longer calls Head mutation finalization. Purge completion is confined to its signed purge state machine; any prior Head intent is reconciled during open. |
+| F10-04 | Closed by the stronger v10.1 transaction: purge deliberately creates a parentless snapshot Head mutation, the CLI durably finishes that mutation, and only then does the separate destructive journal authorize physical removal. |
 
 Residual limits remain explicit: same-service recovery is not independent
 freshness evidence; transport ambiguity permits at-least-once delivery but the
 full-command idempotency commitment makes repeated identical requests one
 logical effect while retained; browser-origin compromise remains in scope; and
 purge cannot erase reader copies, operator backups, or other replicas.
+
+The later multi-batch purge review is dispositioned separately in
+[`security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md`](security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md).
 
 ## Disposition of the supplied post-remediation review
 

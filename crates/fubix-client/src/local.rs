@@ -52,7 +52,7 @@ const JOURNAL: TableDefinition<'static, &[u8; 16], &[u8]> = TableDefinition::new
 /// Exact signed CAS requests and expected successors, keyed by request nonce.
 const MUTATIONS: TableDefinition<'static, &[u8; 16], &[u8]> =
     TableDefinition::new("pending_mutations");
-/// Exact signed purge/delete request sets, keyed by their operation identity.
+/// Exact signed purge/delete begin commands, keyed by their operation identity.
 const DESTRUCTIVE: TableDefinition<'static, &[u8; 16], &[u8]> =
     TableDefinition::new("pending_destructive");
 
@@ -481,20 +481,28 @@ impl LocalStore {
 
     /// Persists an exact expected successor before its CAS is sent.
     pub fn prepare_mutation(&self, mutation: &PendingMutation) -> Result<()> {
-        if self
-            .pending_destructive()?
-            .iter()
-            .any(|operation| operation.scope == mutation.scope)
-        {
-            return Err(ClientError::LocalState(
-                "a destructive operation is pending for this Drop".into(),
-            ));
-        }
         let sealed = seal_mutation(&self.key, mutation)?;
         let txn = self
             .database
             .begin_write()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        {
+            let table = txn
+                .open_table(DESTRUCTIVE)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            for row in table
+                .iter()
+                .map_err(|error| ClientError::LocalState(error.to_string()))?
+            {
+                let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+                let operation = open_destructive(&self.key, value.value())?;
+                if operation.scope == mutation.scope {
+                    return Err(ClientError::LocalState(
+                        "a destructive operation is pending for this Drop".into(),
+                    ));
+                }
+            }
+        }
         {
             let mut table = txn
                 .open_table(MUTATIONS)
@@ -640,23 +648,41 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Persists every exact signed destructive request before transmission.
+    /// Persists the exact signed destructive begin command before transmission.
     pub fn prepare_destructive(&self, operation: &PendingDestructiveOperation) -> Result<()> {
         operation.prepared_requests()?;
-        if self
-            .pending_mutations()?
-            .iter()
-            .any(|mutation| mutation.scope == operation.scope)
-        {
-            return Err(ClientError::LocalState(
-                "a Head mutation is pending for this Drop".into(),
-            ));
-        }
         let sealed = seal_destructive(&self.key, operation)?;
         let txn = self
             .database
             .begin_write()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let pending = {
+            let table = txn
+                .open_table(MUTATIONS)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            let mut pending = Vec::new();
+            for row in table
+                .iter()
+                .map_err(|error| ClientError::LocalState(error.to_string()))?
+            {
+                let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+                let mutation = open_mutation(&self.key, value.value())?;
+                if mutation.scope == operation.scope {
+                    pending.push(mutation);
+                }
+            }
+            pending
+        };
+        let valid_snapshot_handoff = match pending.as_slice() {
+            [] => true,
+            [mutation] => operation.follows_locally_anchored_snapshot(mutation)?,
+            _ => false,
+        };
+        if !valid_snapshot_handoff {
+            return Err(ClientError::LocalState(
+                "a nonterminal Head mutation conflicts with this destructive operation".into(),
+            ));
+        }
         {
             let mut table = txn
                 .open_table(DESTRUCTIVE)
@@ -694,7 +720,7 @@ impl LocalStore {
         roots: Option<RootKeys>,
     ) -> Result<()> {
         operation.prepared_requests()?;
-        if receipt != &operation.expected_receipt {
+        if !receipt.matches_expected(&operation.expected_receipt) {
             return Err(ClientError::Tampered);
         }
         let capability = fubix_proto::capability::Capability::parse(&operation.capability)?;

@@ -950,7 +950,7 @@ async fn a_tombstone_blocks_locator_reuse_until_the_original_boundary() {
             locator,
             1,
             2,
-            at(Duration::from_days(1)),
+            Timestamp::EPOCH,
             ROOT_GRANT_ID,
             &fubix_proto::wire::purge_body(&manifest, 0, true, &[]),
             T0,
@@ -965,7 +965,7 @@ async fn a_tombstone_blocks_locator_reuse_until_the_original_boundary() {
     assert!(deleted.is_accepted());
     assert!(store.fetch(locator, T0).await.unwrap().is_none());
 
-    // The exact signed finalizer remains reconcilable after the generic
+    // The exact signed begin command remains reconcilable after the generic
     // 24-hour nonce cache has expired, through the immutable Drop boundary.
     let mut late_replay = command;
     late_replay.now = T0.saturating_add(Duration::from_days(2));
@@ -1159,7 +1159,7 @@ async fn every_denial_is_the_same_answer() {
                 deleted,
                 1,
                 44,
-                expiry,
+                Timestamp::EPOCH,
                 ROOT_GRANT_ID,
                 &fubix_proto::wire::purge_body(&manifest, 0, true, &[]),
                 T0,
@@ -1409,7 +1409,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
                 alice_head,
                 1,
                 nonce,
-                expiry,
+                Timestamp::EPOCH,
                 ROOT_GRANT_ID,
                 &fubix_proto::wire::purge_body(&empty, 0, true, &[]),
                 T0,
@@ -1422,7 +1422,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
         })
         .await
         .unwrap();
-    assert!(also_rejected.is_accepted());
+    assert_eq!(also_rejected, Outcome::Unavailable);
 
     let mut forged_manifest = empty;
     forged_manifest.operation_id = RequestNonce::from_bytes([0xD0; 16]);
@@ -1437,7 +1437,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
                 bob_head,
                 1,
                 nonce,
-                expiry,
+                Timestamp::EPOCH,
                 ROOT_GRANT_ID,
                 &fubix_proto::wire::purge_body(&forged_manifest, 0, true, &[]),
                 T0,
@@ -1600,7 +1600,7 @@ async fn genesis_rejects_preseeded_editor_and_reader_authorities() {
                 locator,
                 2,
                 74,
-                expiry,
+                Timestamp::EPOCH,
                 reader_grant,
                 &fubix_proto::wire::purge_body(&manifest, 0, true, &[]),
                 T0,
@@ -2543,7 +2543,7 @@ async fn genesis_rejects_a_preseeded_purge_authority() {
                 head,
                 2,
                 103,
-                expiry,
+                Timestamp::EPOCH,
                 former_grant,
                 &fubix_proto::wire::purge_body(&old_manifest, 0, false, &targets),
                 T0,
@@ -2610,7 +2610,7 @@ async fn genesis_rejects_a_preseeded_purge_authority() {
                     head,
                     3,
                     105,
-                    expiry,
+                    Timestamp::EPOCH,
                     newcomer_grant,
                     &fubix_proto::wire::purge_body(&new_manifest, 0, false, &targets),
                     T0,
@@ -2786,20 +2786,27 @@ async fn purge_removes_only_authorized_targets_across_shards() {
                 head,
                 1,
                 140,
-                expiry,
+                Timestamp::EPOCH,
                 ROOT_GRANT_ID,
-                &fubix_proto::wire::purge_body(&purge_manifest, 0, false, &targets),
+                &fubix_proto::wire::purge_body(&purge_manifest, 0, true, &targets),
                 T0,
             )
             .await,
             now: T0,
             manifest: purge_manifest,
             batch_index: 0,
-            finalize: false,
+            finalize: true,
         })
         .await
         .unwrap();
-    assert!(outcome.is_accepted());
+    let Outcome::Terminal(receipt) = outcome else {
+        panic!("complete signed purge plan did not terminalize: {outcome:?}");
+    };
+    let target_count = u32::try_from(targets.len()).unwrap();
+    assert_eq!(receipt.target_count, target_count);
+    assert_eq!(receipt.removed_count, target_count);
+    assert_eq!(receipt.missing_count, 0);
+    assert!(receipt.accounting_valid());
 
     assert!(store.fetch(head, T0).await.unwrap().is_some());
     for locator in revisions {
@@ -2835,22 +2842,20 @@ async fn purge_removes_only_authorized_targets_across_shards() {
                 head,
                 1,
                 141,
-                expiry,
+                Timestamp::EPOCH,
                 ROOT_GRANT_ID,
-                &fubix_proto::wire::purge_body(&foreign_manifest, 0, false, &foreign_targets),
+                &fubix_proto::wire::purge_body(&foreign_manifest, 0, true, &foreign_targets),
                 T0,
             )
             .await,
             now: T0,
             manifest: foreign_manifest,
             batch_index: 0,
-            finalize: false,
+            finalize: true,
         })
-        .await;
-    assert!(
-        refused.is_err(),
-        "an unbound target must make completion fail closed"
-    );
+        .await
+        .unwrap();
+    assert_eq!(refused, Outcome::Unavailable);
 }
 
 /// Collection reclaims expired objects and leaves a tombstone in their place.

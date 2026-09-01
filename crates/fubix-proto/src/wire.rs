@@ -71,12 +71,12 @@ pub const MAX_FRAME: usize = padding::MAX_PAYLOAD;
 /// Largest number of authorities registered against one object.
 pub const MAX_AUTHORITIES: usize = 256;
 
-/// Largest number of locators one purge request may name.
+/// Largest number of locators one server-owned purge batch processes.
 pub const MAX_PURGE_TARGETS: usize = 256;
-/// Largest number of chunks one purge operation may register.
-pub const MAX_PURGE_BATCHES: u32 = 256;
+/// Largest number of internal batches one purge operation may require.
+pub const MAX_PURGE_BATCHES: u32 = 16;
 /// Largest complete target set one purge operation may register.
-pub const MAX_PURGE_TOTAL_TARGETS: u32 = 65_536;
+pub const MAX_PURGE_TOTAL_TARGETS: u32 = 4_096;
 
 /// The endpoint paths of §16.1.
 pub mod endpoint {
@@ -149,7 +149,6 @@ impl Operation {
         match self {
             Self::Create => Rights::NONE,
             Self::HeadEdit => Rights::EDIT,
-            Self::Purge => Rights::PURGE,
             Self::Delete => Rights::DELETE,
             Self::HeadMerge => Rights::MERGE,
             Self::HeadVisibility => Rights::HIDE,
@@ -157,7 +156,12 @@ impl Operation {
             Self::HeadRotate => Rights::ROTATE,
             Self::HeadDelegate => Rights::DELEGATE,
             Self::HeadRevoke => Rights::REVOKE,
-            Self::HeadWitness | Self::HeadRepair | Self::HeadHistoricalImport => Rights::CONTROLLER,
+            // A retained Drop must commit a parentless snapshot/floor before
+            // Purge. That is controller-only, so PURGE alone cannot safely
+            // authorize destructive history removal.
+            Self::Purge | Self::HeadWitness | Self::HeadRepair | Self::HeadHistoricalImport => {
+                Rights::CONTROLLER
+            }
             Self::CatalogCas => Rights::APPEND,
         }
     }
@@ -412,16 +416,16 @@ pub fn purge_target_set_hash(targets: &[Locator]) -> Digest {
     hash::tagged(labels::PURGE_TARGET_SET, &[&writer.into_vec()])
 }
 
-/// Signed identity and full-set commitment shared by every purge chunk.
+/// Signed identity and full-set commitment for one destructive operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PurgeManifest {
     /// Random identity used for operator logs and idempotent resumptions.
     pub operation_id: RequestNonce,
     /// Commitment to the complete, canonical target set.
     pub target_set_hash: Digest,
-    /// Number of targets across all chunks.
+    /// Number of targets in the complete signed Purge plan. Zero for Delete.
     pub total_targets: u32,
-    /// Number of bounded target chunks.
+    /// Number of bounded internal store batches implied by the plan.
     pub batch_count: u32,
 }
 
@@ -456,7 +460,7 @@ impl Decode for PurgeManifest {
     }
 }
 
-/// Canonical body covered by one purge-chunk request signature.
+/// Canonical body covered by the destructive begin-command signature.
 pub fn purge_body(
     manifest: &PurgeManifest,
     batch_index: u32,
@@ -911,7 +915,7 @@ impl Decode for CasRequest {
 pub struct PurgeRequest {
     /// The signed context, whose `operation` is [`Operation::Purge`] or [`Operation::Delete`].
     pub request: SignedRequest,
-    /// Additional objects to remove alongside the one named in the context.
+    /// Complete canonical object set to remove under the operation.
     ///
     /// A targeted purge commits to explicit child locators. Every child carries
     /// a server-visible control anchor, so the service verifies that each target
@@ -919,9 +923,11 @@ pub struct PurgeRequest {
     pub targets: Vec<Locator>,
     /// Full operation identity and target-set commitment.
     pub manifest: PurgeManifest,
-    /// Zero-based index of this bounded chunk.
+    /// Reserved operation-start index. Protocol v10.1 accepts only zero; the
+    /// store derives bounded internal batches from the complete target set.
     pub batch_index: u32,
-    /// Whether a Delete operation may now remove its current Head anchor.
+    /// Marks the one complete begin/finalize command. Protocol v10.1 requires
+    /// this to be true; there are no client-defined continuation chunks.
     pub finalize: bool,
 }
 
@@ -947,7 +953,7 @@ impl Decode for PurgeRequest {
         let request = SignedRequest::decode(map.key(1)?)?;
         let targets = map
             .key(2)?
-            .array(MAX_PURGE_TARGETS)?
+            .array(MAX_PURGE_TOTAL_TARGETS as usize)?
             .collect(Locator::decode)?;
         let manifest = PurgeManifest::decode(map.key(3)?)?;
         let batch_index = map.key(4)?.u32()?;
@@ -968,7 +974,7 @@ pub fn destructive_request_commitment(request: &PurgeRequest) -> Digest {
     hash::tagged(labels::DESTRUCTIVE_REQUEST, &[&request.to_canonical()])
 }
 
-/// Request-bound record of one exact purge/delete finalizer's terminal state.
+/// Request-bound record of one exact purge/delete operation's terminal state.
 ///
 /// The receipt is bound to the client's already authenticated signed request;
 /// a client accepts it only when every field and request commitment equals its
@@ -985,12 +991,24 @@ pub struct DestructiveReceipt {
     pub expected_generation: u64,
     /// Exact predecessor Head manifest.
     pub expected_manifest: Digest,
-    /// Complete multi-batch identity and target-set commitment.
+    /// Complete operation identity and signed Purge target-set commitment.
     pub manifest: PurgeManifest,
-    /// Commitment to the exact signed finalizer request.
+    /// Commitment to the exact signed complete-plan request.
     pub request_commitment: Digest,
     /// Immutable lifetime through which the terminal proof is retained.
     pub absolute_max_expiry: Timestamp,
+    /// Complete authoritative target inventory processed by the operation.
+    pub target_count: u32,
+    /// Targets physically removed by this operation.
+    pub removed_count: u32,
+    /// Targets already absent under an authenticated operation disposition.
+    pub missing_count: u32,
+    /// Commitment to the exact authoritative target inventory processed.
+    ///
+    /// For Purge this equals the signed manifest target-set hash. For Delete,
+    /// whose inventory is resolved atomically by the server, it commits that
+    /// server-owned inventory.
+    pub terminal_manifest: Digest,
 }
 
 impl DestructiveReceipt {
@@ -998,11 +1016,37 @@ impl DestructiveReceipt {
     pub fn commitment(&self) -> Digest {
         hash::tagged(labels::DESTRUCTIVE_TERMINAL, &[&self.to_canonical()])
     }
+
+    /// Whether terminal accounting is complete and internally consistent.
+    pub fn accounting_valid(&self) -> bool {
+        self.removed_count
+            .checked_add(self.missing_count)
+            .is_some_and(|processed| processed == self.target_count)
+            && (self.operation == Operation::Delete
+                || self.terminal_manifest == self.manifest.target_set_hash)
+    }
+
+    /// Matches the immutable operation identity expected by a client journal.
+    /// Delete inventory is server-owned, so its expected target count is zero
+    /// until the terminal receipt reports the authoritative count.
+    pub fn matches_expected(&self, expected: &Self) -> bool {
+        self.accounting_valid()
+            && self.operation == expected.operation
+            && self.locator == expected.locator
+            && self.expected_generation == expected.expected_generation
+            && self.expected_manifest == expected.expected_manifest
+            && self.manifest == expected.manifest
+            && self.request_commitment == expected.request_commitment
+            && self.absolute_max_expiry == expected.absolute_max_expiry
+            && (self.operation == Operation::Delete
+                || (self.target_count == expected.target_count
+                    && self.terminal_manifest == expected.terminal_manifest))
+    }
 }
 
 impl Encode for DestructiveReceipt {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(7);
+        let mut map = writer.map(11);
         map.key(1).uint(self.operation.code());
         self.locator.encode(map.key(2));
         map.key(3).uint(self.expected_generation);
@@ -1010,6 +1054,10 @@ impl Encode for DestructiveReceipt {
         self.manifest.encode(map.key(5));
         self.request_commitment.encode(map.key(6));
         self.absolute_max_expiry.encode(map.key(7));
+        map.key(8).uint(u64::from(self.target_count));
+        map.key(9).uint(u64::from(self.removed_count));
+        map.key(10).uint(u64::from(self.missing_count));
+        self.terminal_manifest.encode(map.key(11));
         map.finish();
     }
 }
@@ -1028,6 +1076,10 @@ impl Decode for DestructiveReceipt {
         let manifest = PurgeManifest::decode(map.key(5)?)?;
         let request_commitment = Digest::decode(map.key(6)?)?;
         let absolute_max_expiry = Timestamp::decode(map.key(7)?)?;
+        let target_count = map.key(8)?.u32()?;
+        let removed_count = map.key(9)?.u32()?;
+        let missing_count = map.key(10)?.u32()?;
+        let terminal_manifest = Digest::decode(map.key(11)?)?;
         map.end()?;
         Ok(Self {
             operation,
@@ -1037,6 +1089,10 @@ impl Decode for DestructiveReceipt {
             manifest,
             request_commitment,
             absolute_max_expiry,
+            target_count,
+            removed_count,
+            missing_count,
+            terminal_manifest,
         })
     }
 }
@@ -1177,7 +1233,7 @@ pub enum ResponseKind {
     Rejected(RejectionCode),
     /// Admission material is required; here is a challenge.
     Challenge(pow::Challenge),
-    /// Exact destructive finalizer reached durable terminal state.
+    /// Exact destructive operation reached durable terminal state.
     Terminal(DestructiveReceipt),
 }
 
@@ -1427,7 +1483,7 @@ mod tests {
         assert_eq!(Operation::HeadRotate.required_rights(), Rights::ROTATE);
         assert_eq!(Operation::HeadDelegate.required_rights(), Rights::DELEGATE);
         assert_eq!(Operation::HeadRevoke.required_rights(), Rights::REVOKE);
-        assert_eq!(Operation::Purge.required_rights(), Rights::PURGE);
+        assert_eq!(Operation::Purge.required_rights(), Rights::CONTROLLER);
         assert_eq!(Operation::Delete.required_rights(), Rights::DELETE);
         assert_eq!(Operation::Create.required_rights(), Rights::NONE);
     }
@@ -1500,17 +1556,18 @@ mod tests {
             cas
         );
 
+        let purge_targets = vec![Locator::from_bytes([7; 32])];
         let purge = PurgeRequest {
             request: context(Operation::Purge, 3).sign(&key),
-            targets: vec![Locator::from_bytes([7; 32])],
+            targets: purge_targets.clone(),
             manifest: PurgeManifest {
                 operation_id: RequestNonce::from_bytes([6; 16]),
-                target_set_hash: Digest::from_bytes([7; 32]),
+                target_set_hash: purge_target_set_hash(&purge_targets),
                 total_targets: 1,
                 batch_count: 1,
             },
             batch_index: 0,
-            finalize: false,
+            finalize: true,
         };
         assert_eq!(
             PurgeRequest::from_canonical(&purge.to_canonical()).unwrap(),
@@ -1542,6 +1599,10 @@ mod tests {
                 manifest: purge.manifest,
                 request_commitment: destructive_request_commitment(&purge),
                 absolute_max_expiry: Timestamp::MAX,
+                target_count: 0,
+                removed_count: 0,
+                missing_count: 0,
+                terminal_manifest: purge_target_set_hash(&[]),
             }),
         ] {
             assert_eq!(
@@ -1549,6 +1610,68 @@ mod tests {
                 response
             );
         }
+    }
+
+    #[test]
+    fn destructive_receipts_require_exact_identity_and_complete_accounting() {
+        let targets = vec![Locator::from_bytes([1; 32]), Locator::from_bytes([2; 32])];
+        let terminal_manifest = purge_target_set_hash(&targets);
+        let manifest = PurgeManifest {
+            operation_id: RequestNonce::from_bytes([3; 16]),
+            target_set_hash: terminal_manifest,
+            total_targets: 2,
+            batch_count: 1,
+        };
+        let expected = DestructiveReceipt {
+            operation: Operation::Purge,
+            locator: Locator::from_bytes([4; 32]),
+            expected_generation: 5,
+            expected_manifest: Digest::from_bytes([6; 32]),
+            manifest,
+            request_commitment: Digest::from_bytes([7; 32]),
+            absolute_max_expiry: Timestamp::MAX,
+            target_count: 2,
+            removed_count: 0,
+            missing_count: 0,
+            terminal_manifest,
+        };
+        let mut actual = expected;
+        actual.removed_count = 1;
+        actual.missing_count = 1;
+        assert!(actual.matches_expected(&expected));
+
+        let mut incomplete = actual;
+        incomplete.missing_count = 0;
+        assert!(!incomplete.accounting_valid());
+        assert!(!incomplete.matches_expected(&expected));
+
+        let mut wrong_inventory = actual;
+        wrong_inventory.terminal_manifest = Digest::from_bytes([8; 32]);
+        assert!(!wrong_inventory.accounting_valid());
+        assert!(!wrong_inventory.matches_expected(&expected));
+
+        let delete_manifest = PurgeManifest {
+            operation_id: RequestNonce::from_bytes([9; 16]),
+            target_set_hash: purge_target_set_hash(&[]),
+            total_targets: 0,
+            batch_count: 0,
+        };
+        let delete_expected = DestructiveReceipt {
+            operation: Operation::Delete,
+            manifest: delete_manifest,
+            target_count: 0,
+            removed_count: 0,
+            missing_count: 0,
+            terminal_manifest: purge_target_set_hash(&[]),
+            ..expected
+        };
+        let delete_actual = DestructiveReceipt {
+            target_count: 2,
+            removed_count: 2,
+            terminal_manifest: Digest::from_bytes([10; 32]),
+            ..delete_expected
+        };
+        assert!(delete_actual.matches_expected(&delete_expected));
     }
 
     /// §16.1: frames are padded, so the wire reveals only a length class.

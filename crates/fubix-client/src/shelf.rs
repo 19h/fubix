@@ -767,6 +767,7 @@ impl Shelf {
         if capability.scope != scope
             || capability.head_locator()? != receipt.locator
             || !matches!(receipt.operation, Operation::Purge | Operation::Delete)
+            || !receipt.accounting_valid()
         {
             return Err(ClientError::Tampered);
         }
@@ -1535,6 +1536,10 @@ mod tests {
             },
             request_commitment: Digest::from_bytes([0xA2; 32]),
             absolute_max_expiry: head.absolute_max_expiry,
+            target_count: 0,
+            removed_count: 0,
+            missing_count: 0,
+            terminal_manifest: purge_target_set_hash(&[]),
         };
         shelf
             .anchor_destructive_receipt(capability.scope, &capability, receipt)

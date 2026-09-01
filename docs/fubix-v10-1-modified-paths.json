@@ -1,0 +1,80 @@
+[
+  {
+    "path": "docs/FUBIX-v10.1-PURGE-TRANSACTION-REMEDIATION.md",
+    "status": "added",
+    "sha256": "8464f4809df1987c9880dfd6489fcbc9428cd6b3dcb55ae7a2620df1712b4348",
+    "bytes": 8145
+  },
+  {
+    "path": "security-review/FUBIX-v10.1-SECURITY-REVIEW.md",
+    "status": "added",
+    "sha256": "f978d912914086ca6e2e78d4c45ec7709a14c7cf79fac30f20a07737e43fb68b",
+    "bytes": 18990
+  },
+  {
+    "path": "security-review/FUBIX-v10.1-STATIC-EVIDENCE.md",
+    "status": "added",
+    "sha256": "c09544ec9967b683e1a70176cc88c2bd03e385138a92113f23ae7843ffc79348",
+    "bytes": 3937906
+  },
+  {
+    "path": "security-review/models/fubix-v10-1-purge-crash-resume-model-output.txt",
+    "status": "added",
+    "sha256": "34783695d81ad524f7502e98e767761993cee068cc703be51c9fcf360944dec3",
+    "bytes": 164
+  },
+  {
+    "path": "security-review/models/fubix-v10-1-purge-crash-resume-model.py",
+    "status": "added",
+    "sha256": "db5a4460584de00a016362e606cef5f106786ddefa108d490cc7cae7a7414b0d",
+    "bytes": 2735
+  },
+  {
+    "path": "security-review/models/fubix-v10-1-purge-linearization-model-output.txt",
+    "status": "added",
+    "sha256": "e28c5795066420ec995e4c1ff141f87c2ff9fdc0097fdad42c7a892c45fb8799",
+    "bytes": 488
+  },
+  {
+    "path": "security-review/models/fubix-v10-1-purge-linearization-model.py",
+    "status": "added",
+    "sha256": "80ef52eb8ea53448c099fd0bd05da4a4d40e639e5cb4329e511420284e03120a",
+    "bytes": 6038
+  },
+  {
+    "path": "security-review/purge-linearization/Cargo.toml",
+    "status": "added",
+    "sha256": "9a3bdce7e42235f44ca7b8e22baed59813b506dbedfc5614130ec76a58d8f6ac",
+    "bytes": 170
+  },
+  {
+    "path": "security-review/purge-linearization/README.md",
+    "status": "added",
+    "sha256": "7070cc743b6181ad2ed5ba86be1b4ca12d2281c62e47d11bef9c2cfc58892476",
+    "bytes": 1256
+  },
+  {
+    "path": "security-review/purge-linearization/src/lib.rs",
+    "status": "added",
+    "sha256": "74d094f6b9f9db2ec94366eb3c2b8733bb08ee2e759eab8f024f4f47e1a1c960",
+    "bytes": 11689
+  },
+  {
+    "path": "security-review/source-correction-status.json",
+    "status": "added",
+    "sha256": "98917fd0e0af21d6d3fc958e2e52792bfe541488589c2a7c9d1a12d758306c26",
+    "bytes": 586
+  },
+  {
+    "path": "security-review/verification-output.txt",
+    "status": "added",
+    "sha256": "ca8177aa40020099cfa737395350b6320a9b408116bc01d695e021a6ce08b24e",
+    "bytes": 12788
+  },
+  {
+    "path": "security-review/verification-summary.json",
+    "status": "added",
+    "sha256": "7ba750410e8b77785fab1a25f0fb20d1010b212703c70ad0daf53174ecedc11a",
+    "bytes": 3400
+  }
+]

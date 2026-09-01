@@ -1,0 +1,8 @@
+protocol-v10.1 purge transaction model
+crash before begin leaves no partial operation: True
+begin freezes before any destructive effect: True
+every changed begin-command field is rejected: True
+every mutation class is denied at every nonterminal boundary: True
+target disposition replays are exact with a lagging cursor: True
+terminal inventory and removed/missing accounting are exact: True
+terminal replay is byte-equivalent and mutations resume: True

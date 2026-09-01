@@ -102,7 +102,7 @@ pub struct CasCommand {
 pub struct PurgeCommand {
     /// The primary object, whose authorities gate the whole request.
     pub locator: Locator,
-    /// Additional objects to remove, each subject to its own authority check.
+    /// Complete canonical Purge target plan. Empty for inventory-driven Delete.
     pub targets: Vec<Locator>,
     /// The signed request context.
     pub request: SignedRequest,
@@ -110,9 +110,9 @@ pub struct PurgeCommand {
     pub now: Timestamp,
     /// Full operation identity and target-set commitment.
     pub manifest: PurgeManifest,
-    /// Zero-based target-chunk index.
+    /// Reserved start index; protocol v10.1 accepts only zero.
     pub batch_index: u32,
-    /// Whether a Delete may remove the primary after this chunk is accounted.
+    /// Required complete-plan marker; protocol v10.1 accepts only true.
     pub finalize: bool,
 }
 
@@ -191,7 +191,7 @@ impl PurgeCommand {
         self.locator
     }
 
-    /// Exact command identity for one purge chunk or finalizer.
+    /// Exact identity of the one signed destructive begin command.
     pub(crate) fn idempotency(&self) -> IdempotencyBinding {
         let request_commitment = command_commitment(3, |writer| {
             let mut map = writer.map(2);

@@ -55,7 +55,7 @@ pub struct ObjectRecord {
     pub pending_child_objects: u32,
     /// Bytes reserved by authorized but not yet persisted immutable children.
     pub pending_child_bytes: u64,
-    /// Whether an authorized whole-Drop deletion has frozen new mutations.
+    /// Whether a durable Purge or Delete operation owns and freezes this Head.
     pub deleting: bool,
 }
 
@@ -287,7 +287,7 @@ pub enum Outcome {
     Unavailable,
     /// A rejection an authorized client may act on.
     Rejected(RejectionCode),
-    /// A destructive finalizer reached durable terminal state.
+    /// A destructive operation reached durable terminal state.
     Terminal(DestructiveReceipt),
 }
 

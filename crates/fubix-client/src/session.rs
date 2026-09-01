@@ -20,10 +20,11 @@ use fubix_proto::objects::{ObjectKind, SealedObject};
 use fubix_proto::suite::PROTOCOL_VERSION;
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{
-    Admission, CasRequest, CreateRequest, DestructiveReceipt, FetchRequest, MAX_PURGE_TARGETS,
-    Operation, PurgeManifest, PurgeRequest, QuotaRequest, QuotaResponse, RejectionCode,
-    RequestContext, ResponseKind, ServerAuthority, StoredObject, authority_set_hash, body_hash,
-    destructive_request_commitment, endpoint, purge_body, purge_target_set_hash,
+    Admission, CasRequest, CreateRequest, DestructiveReceipt, FetchRequest, MAX_PURGE_BATCHES,
+    MAX_PURGE_TARGETS, MAX_PURGE_TOTAL_TARGETS, Operation, PurgeManifest, PurgeRequest,
+    QuotaRequest, QuotaResponse, RejectionCode, RequestContext, ResponseKind, ServerAuthority,
+    StoredObject, authority_set_hash, body_hash, destructive_request_commitment, endpoint,
+    purge_body, purge_target_set_hash,
 };
 
 use crate::error::{ClientError, Result};
@@ -398,7 +399,7 @@ impl Session {
         self.submit_prepared_destructive(&prepared).await
     }
 
-    /// Constructs every exact signed purge/delete request without transmitting.
+    /// Constructs the exact signed purge/delete plan without transmitting it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the journal binds the complete destructive authorization context"
@@ -414,6 +415,11 @@ impl Session {
         signer: &SigningKey,
         grant: GrantId,
     ) -> Result<PreparedDestructive> {
+        if !matches!(operation, Operation::Purge | Operation::Delete) {
+            return Err(ClientError::Verification(
+                "unsupported destructive operation".into(),
+            ));
+        }
         targets.sort_unstable();
         targets.dedup();
         targets.retain(|target| *target != locator);
@@ -426,7 +432,12 @@ impl Session {
         let total_targets = u32::try_from(targets.len())
             .map_err(|_| ClientError::Verification("purge target set is too large".into()))?;
         let batch_count = u32::try_from(targets.len().div_ceil(MAX_PURGE_TARGETS))
-            .map_err(|_| ClientError::Verification("purge has too many chunks".into()))?;
+            .map_err(|_| ClientError::Verification("purge has too many internal batches".into()))?;
+        if total_targets > MAX_PURGE_TOTAL_TARGETS || batch_count > MAX_PURGE_BATCHES {
+            return Err(ClientError::Verification(
+                "purge target set exceeds the complete-plan bound".into(),
+            ));
+        }
         let manifest = PurgeManifest {
             operation_id: RequestNonce::random()?,
             target_set_hash: purge_target_set_hash(&targets),
@@ -434,43 +445,28 @@ impl Session {
             batch_count,
         };
 
-        let mut requests = Vec::with_capacity(targets.len().div_ceil(MAX_PURGE_TARGETS) + 1);
-        for (index, chunk) in targets.chunks(MAX_PURGE_TARGETS).enumerate() {
-            let batch_index = u32::try_from(index)
-                .map_err(|_| ClientError::Verification("purge has too many chunks".into()))?;
-            requests.push(Self::prepare_purge_chunk(
-                operation,
-                locator,
-                expected_generation,
-                expected_manifest,
-                manifest,
-                batch_index,
-                false,
-                chunk.to_vec(),
-                signer,
-                grant,
-            )?);
-        }
-
-        if requests.is_empty() && operation == Operation::Purge {
+        if targets.is_empty() && operation == Operation::Purge {
             return Err(ClientError::Verification(
                 "purge target set is empty".into(),
             ));
         }
-        requests.push(Self::prepare_purge_chunk(
+        // The complete canonical plan is transmitted once. Batching is an
+        // internal store concern after the signed begin command and anchor
+        // freeze have committed; a client never defines continuation chunks.
+        let requests = vec![Self::prepare_purge_request(
             operation,
             locator,
             expected_generation,
             expected_manifest,
             manifest,
-            batch_count,
+            0,
             true,
-            Vec::new(),
+            targets,
             signer,
             grant,
-        )?);
-        let finalizer = requests.last().ok_or_else(|| {
-            ClientError::Verification("destructive operation has no finalizer".into())
+        )?];
+        let begin = requests.first().ok_or_else(|| {
+            ClientError::Verification("destructive operation has no begin command".into())
         })?;
         let receipt = DestructiveReceipt {
             operation,
@@ -478,17 +474,21 @@ impl Session {
             expected_generation,
             expected_manifest,
             manifest,
-            request_commitment: destructive_request_commitment(finalizer),
+            request_commitment: destructive_request_commitment(begin),
             absolute_max_expiry,
+            target_count: total_targets,
+            removed_count: 0,
+            missing_count: 0,
+            terminal_manifest: manifest.target_set_hash,
         };
         Ok(PreparedDestructive { requests, receipt })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "a purge chunk binds its full manifest"
+        reason = "a destructive begin command binds its full manifest"
     )]
-    fn prepare_purge_chunk(
+    fn prepare_purge_request(
         operation: Operation,
         locator: Locator,
         expected_generation: u64,
@@ -529,51 +529,45 @@ impl Session {
         &self,
         prepared: &PreparedDestructive,
     ) -> Result<DestructiveReceipt> {
-        for (index, request) in prepared.requests.iter().enumerate() {
-            let response = call_canonical(
-                self.transport.as_ref(),
-                endpoint::PURGE,
-                &request.to_canonical(),
-            )
-            .await?;
-            if index + 1 == prepared.requests.len() {
-                let receipt = match response {
-                    ResponseKind::Terminal(receipt) if receipt == prepared.receipt => receipt,
-                    ResponseKind::Unavailable => return Err(ClientError::Unavailable),
-                    ResponseKind::Rejected(code) => return Err(ClientError::Refused(code)),
-                    other => return Err(unexpected(&other)),
-                };
-                // A single successful response can be the reply that was lost
-                // at the original crash boundary. Re-submit the byte-identical
-                // finalizer and require the server's durable terminal record to
-                // answer it identically before the client anchors completion.
-                let confirmation = call_canonical(
-                    self.transport.as_ref(),
-                    endpoint::PURGE,
-                    &request.to_canonical(),
-                )
-                .await?;
-                return match confirmation {
-                    ResponseKind::Terminal(confirmed) if confirmed == receipt => Ok(receipt),
-                    ResponseKind::Unavailable => Err(ClientError::Unavailable),
-                    ResponseKind::Rejected(code) => Err(ClientError::Refused(code)),
-                    other => Err(unexpected(&other)),
-                };
+        let [request] = prepared.requests.as_slice() else {
+            return Err(ClientError::Verification(
+                "destructive operation must contain exactly one complete plan".into(),
+            ));
+        };
+        let response = call_canonical(
+            self.transport.as_ref(),
+            endpoint::PURGE,
+            &request.to_canonical(),
+        )
+        .await?;
+        let receipt = match response {
+            ResponseKind::Terminal(receipt) if receipt.matches_expected(&prepared.receipt) => {
+                receipt
             }
-            let accepted = accepted(response)?;
-            if accepted.generation != prepared.receipt.expected_generation
-                || accepted.absolute_max_expiry != prepared.receipt.absolute_max_expiry
-            {
-                return Err(ClientError::Tampered);
-            }
+            ResponseKind::Unavailable => return Err(ClientError::Unavailable),
+            ResponseKind::Rejected(code) => return Err(ClientError::Refused(code)),
+            other => return Err(unexpected(&other)),
+        };
+        // A single successful response can be the reply that was lost at the
+        // original crash boundary. Re-submit the byte-identical begin command
+        // and require the durable terminal record to answer it identically
+        // before the client anchors completion.
+        let confirmation = call_canonical(
+            self.transport.as_ref(),
+            endpoint::PURGE,
+            &request.to_canonical(),
+        )
+        .await?;
+        match confirmation {
+            ResponseKind::Terminal(confirmed) if confirmed == receipt => Ok(receipt),
+            ResponseKind::Unavailable => Err(ClientError::Unavailable),
+            ResponseKind::Rejected(code) => Err(ClientError::Refused(code)),
+            other => Err(unexpected(&other)),
         }
-        Err(ClientError::Verification(
-            "destructive operation has no terminal request".into(),
-        ))
     }
 }
 
-/// Fully signed destructive request set prepared before any transmission.
+/// Fully signed destructive plan prepared before any transmission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedDestructive {
     requests: Vec<PurgeRequest>,
@@ -581,17 +575,17 @@ pub struct PreparedDestructive {
 }
 
 impl PreparedDestructive {
-    /// Exact canonical signed requests, ending with the finalizer.
+    /// The one exact canonical signed complete-plan command.
     pub fn canonical_requests(&self) -> Vec<Vec<u8>> {
         self.requests.iter().map(Encode::to_canonical).collect()
     }
 
-    /// Exact terminal receipt these request bytes authorize.
+    /// Immutable identity fields expected in the authoritative terminal receipt.
     pub const fn expected_receipt(&self) -> DestructiveReceipt {
         self.receipt
     }
 
-    /// Reconstructs a prepared request set after journal validation.
+    /// Reconstructs a prepared plan after journal validation.
     pub(crate) fn from_verified(requests: Vec<PurgeRequest>, receipt: DestructiveReceipt) -> Self {
         Self { requests, receipt }
     }

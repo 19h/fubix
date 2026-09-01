@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
 use crate::engine::{
     self, AuthorizedPurge, ChildPermit, CollectReport, ConsistencyReport, InvitationClaim,
-    PurgeExecution,
+    PurgeExecution, PurgeTargetReport,
 };
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, Outcome};
@@ -130,27 +130,40 @@ enum Job {
         absolute_max_expiry: Timestamp,
         reply: oneshot::Sender<Result<bool>>,
     },
+    PurgeOperationTargets {
+        anchor: fubix_proto::ids::Locator,
+        operation_id: fubix_proto::ids::RequestNonce,
+        targets: Vec<fubix_proto::ids::Locator>,
+        now: Timestamp,
+        cause: Burial,
+        absolute_max_expiry: Timestamp,
+        reply: oneshot::Sender<Result<PurgeTargetReport>>,
+    },
     AccountPurgedChildren {
         anchor: fubix_proto::ids::Locator,
         targets: Vec<fubix_proto::ids::Locator>,
         reply: oneshot::Sender<Result<bool>>,
     },
-    FinalizeDelete {
-        execution: PurgeExecution,
-        reply: oneshot::Sender<Result<bool>>,
-    },
     CompletePurgeBatch {
         execution: PurgeExecution,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    FinishPurge {
-        execution: PurgeExecution,
+        targets: Vec<fubix_proto::ids::Locator>,
+        removed_count: u32,
+        missing_count: u32,
         reply: oneshot::Sender<Result<bool>>,
     },
     Collect {
         now: Timestamp,
         budget: usize,
         reply: oneshot::Sender<Result<CollectReport>>,
+    },
+    PendingPurges {
+        budget: usize,
+        reply: oneshot::Sender<Result<Vec<PurgeExecution>>>,
+    },
+    PurgeExecution {
+        anchor: fubix_proto::ids::Locator,
+        operation_id: fubix_proto::ids::RequestNonce,
+        reply: oneshot::Sender<Result<Option<PurgeExecution>>>,
     },
     Check {
         repair: bool,
@@ -176,6 +189,18 @@ enum Pending {
         ConsistencyReport,
     ),
     Bool(oneshot::Sender<Result<bool>>, bool),
+    PurgeTargetReport(
+        oneshot::Sender<Result<PurgeTargetReport>>,
+        PurgeTargetReport,
+    ),
+    PurgeExecutions(
+        oneshot::Sender<Result<Vec<PurgeExecution>>>,
+        Vec<PurgeExecution>,
+    ),
+    PurgeExecution(
+        oneshot::Sender<Result<Option<PurgeExecution>>>,
+        Option<PurgeExecution>,
+    ),
     Flush(oneshot::Sender<()>),
 }
 
@@ -191,6 +216,9 @@ impl Pending {
             Self::Collect(reply, report) => drop(reply.send(Ok(report))),
             Self::Check(reply, report) => drop(reply.send(Ok(report))),
             Self::Bool(reply, value) => drop(reply.send(Ok(value))),
+            Self::PurgeTargetReport(reply, report) => drop(reply.send(Ok(report))),
+            Self::PurgeExecutions(reply, executions) => drop(reply.send(Ok(executions))),
+            Self::PurgeExecution(reply, execution) => drop(reply.send(Ok(execution))),
             Self::Flush(reply) => drop(reply.send(())),
         }
     }
@@ -207,6 +235,15 @@ impl Pending {
             Self::Collect(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
             Self::Check(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
             Self::Bool(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
+            Self::PurgeTargetReport(reply, _) => {
+                drop(reply.send(Err(StoreError::Engine(message))));
+            }
+            Self::PurgeExecutions(reply, _) => {
+                drop(reply.send(Err(StoreError::Engine(message))));
+            }
+            Self::PurgeExecution(reply, _) => {
+                drop(reply.send(Err(StoreError::Engine(message))));
+            }
             Self::Flush(reply) => drop(reply.send(())),
         }
     }
@@ -368,6 +405,27 @@ impl Shard {
         .await
     }
 
+    pub(crate) async fn purge_operation_targets(
+        &self,
+        anchor: fubix_proto::ids::Locator,
+        operation_id: fubix_proto::ids::RequestNonce,
+        targets: Vec<fubix_proto::ids::Locator>,
+        now: Timestamp,
+        cause: Burial,
+        absolute_max_expiry: Timestamp,
+    ) -> Result<PurgeTargetReport> {
+        self.submit(|reply| Job::PurgeOperationTargets {
+            anchor,
+            operation_id,
+            targets,
+            now,
+            cause,
+            absolute_max_expiry,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn account_purged_children(
         &self,
         anchor: fubix_proto::ids::Locator,
@@ -381,24 +439,44 @@ impl Shard {
         .await
     }
 
-    pub(crate) async fn finalize_delete(&self, execution: PurgeExecution) -> Result<bool> {
-        self.submit(|reply| Job::FinalizeDelete { execution, reply })
-            .await
-    }
-
-    pub(crate) async fn complete_purge_batch(&self, execution: PurgeExecution) -> Result<bool> {
-        self.submit(|reply| Job::CompletePurgeBatch { execution, reply })
-            .await
-    }
-
-    pub(crate) async fn finish_purge(&self, execution: PurgeExecution) -> Result<bool> {
-        self.submit(|reply| Job::FinishPurge { execution, reply })
-            .await
+    pub(crate) async fn complete_purge_batch(
+        &self,
+        execution: PurgeExecution,
+        targets: Vec<fubix_proto::ids::Locator>,
+        removed_count: u32,
+        missing_count: u32,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::CompletePurgeBatch {
+            execution,
+            targets,
+            removed_count,
+            missing_count,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn collect(&self, now: Timestamp, budget: usize) -> Result<CollectReport> {
         self.submit(|reply| Job::Collect { now, budget, reply })
             .await
+    }
+
+    pub(crate) async fn pending_purges(&self, budget: usize) -> Result<Vec<PurgeExecution>> {
+        self.submit(|reply| Job::PendingPurges { budget, reply })
+            .await
+    }
+
+    pub(crate) async fn purge_execution(
+        &self,
+        anchor: fubix_proto::ids::Locator,
+        operation_id: fubix_proto::ids::RequestNonce,
+    ) -> Result<Option<PurgeExecution>> {
+        self.submit(|reply| Job::PurgeExecution {
+            anchor,
+            operation_id,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn check(&self, repair: bool) -> Result<ConsistencyReport> {
@@ -502,9 +580,12 @@ fn apply_batch(
                 | Job::ConfirmChild { reply, .. }
                 | Job::ClaimInvitation { reply, .. }
                 | Job::CancelChildAuthorization { reply, .. }
-                | Job::FinalizeDelete { reply, .. }
-                | Job::CompletePurgeBatch { reply, .. }
-                | Job::FinishPurge { reply, .. } => Pending::Bool(reply, false),
+                | Job::CompletePurgeBatch { reply, .. } => Pending::Bool(reply, false),
+                Job::PurgeOperationTargets { reply, .. } => {
+                    Pending::PurgeTargetReport(reply, PurgeTargetReport::default())
+                }
+                Job::PendingPurges { reply, .. } => Pending::PurgeExecutions(reply, Vec::new()),
+                Job::PurgeExecution { reply, .. } => Pending::PurgeExecution(reply, None),
                 Job::Collect { reply, .. } => Pending::Collect(reply, CollectReport::default()),
                 Job::Check { reply, .. } => Pending::Check(reply, ConsistencyReport::default()),
                 Job::Flush(reply) => Pending::Flush(reply),
@@ -562,26 +643,58 @@ fn apply_batch(
                 reply,
             } => engine::purge_targets(&txn, anchor, &targets, now, cause, absolute_max_expiry)
                 .map(|accounted| Pending::Bool(reply, accounted)),
+            Job::PurgeOperationTargets {
+                anchor,
+                operation_id,
+                targets,
+                now,
+                cause,
+                absolute_max_expiry,
+                reply,
+            } => engine::purge_operation_targets(
+                &txn,
+                anchor,
+                operation_id,
+                &targets,
+                now,
+                cause,
+                absolute_max_expiry,
+            )
+            .map(|report| Pending::PurgeTargetReport(reply, report)),
             Job::AccountPurgedChildren {
                 anchor,
                 targets,
                 reply,
             } => engine::account_purged_children(&txn, anchor, &targets)
                 .map(|accounted| Pending::Bool(reply, accounted)),
-            Job::FinalizeDelete { execution, reply } => engine::finalize_delete(&txn, &execution)
-                .map(|deleted| Pending::Bool(reply, deleted)),
-            Job::CompletePurgeBatch { execution, reply } => {
-                engine::complete_purge_batch(&txn, &execution)
-                    .map(|completed| Pending::Bool(reply, completed))
-            }
-            Job::FinishPurge { execution, reply } => engine::finish_purge(&txn, &execution)
-                .map(|finished| Pending::Bool(reply, finished)),
+            Job::CompletePurgeBatch {
+                execution,
+                targets,
+                removed_count,
+                missing_count,
+                reply,
+            } => engine::complete_purge_batch(
+                &txn,
+                &execution,
+                &targets,
+                removed_count,
+                missing_count,
+            )
+            .map(|completed| Pending::Bool(reply, completed)),
             Job::Collect { now, budget, reply } => {
                 engine::collect(&txn, now, budget).map(|report| {
                     Counters::add(&counters.collected, report.objects_expired as u64);
                     Pending::Collect(reply, report)
                 })
             }
+            Job::PendingPurges { budget, reply } => engine::pending_purges(&txn, budget)
+                .map(|executions| Pending::PurgeExecutions(reply, executions)),
+            Job::PurgeExecution {
+                anchor,
+                operation_id,
+                reply,
+            } => engine::purge_execution(&txn, anchor, operation_id)
+                .map(|execution| Pending::PurgeExecution(reply, execution)),
             Job::Check { repair, reply } => {
                 engine::check(&txn, repair).map(|report| Pending::Check(reply, report))
             }

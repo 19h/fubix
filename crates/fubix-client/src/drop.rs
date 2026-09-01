@@ -1861,16 +1861,16 @@ impl<'a> Drop<'a> {
 
     fn history_locators(&self) -> Result<Vec<Locator>> {
         let mut locators = self.semantic_history_locators()?;
+        locators.extend(self.transition_locators.iter().copied());
         locators.extend(self.authorization_locators.iter().copied());
         locators.sort_unstable();
         locators.dedup();
         Ok(locators)
     }
 
-    /// Content-bearing and selection-proof objects. Authorization proofs are
-    /// deliberately excluded: purge is cryptographic content shredding, while
-    /// those proofs are the minimal administrative lineage required to verify a
-    /// later controller deletion from a fresh process.
+    /// Content-bearing objects. Transition and authorization proofs are
+    /// deliberately excluded: they are the administrative lineage needed to
+    /// authenticate the retained parentless snapshot on a clean device.
     fn semantic_history_locators(&self) -> Result<Vec<Locator>> {
         let locator_key = self.locator_key()?;
         let mut locators: Vec<Locator> = self
@@ -1883,7 +1883,6 @@ impl<'a> Drop<'a> {
                 .iter()
                 .map(|event| locator_key.visibility(event.hash())),
         );
-        locators.extend(self.transition_locators.iter().copied());
         locators.extend(self.revisions.values().flat_map(|revision| {
             revision
                 .body
@@ -1903,7 +1902,15 @@ impl<'a> Drop<'a> {
     /// which affects only recipients added later. It does not reach copies a
     /// reader already holds.
     pub async fn purge(&mut self, revisions: &[Digest]) -> Result<()> {
-        self.capability.require(Rights::PURGE)?;
+        self.capability.require(Rights::CONTROLLER)?;
+        if revisions
+            .iter()
+            .any(|revision| !self.revisions.contains_key(revision))
+        {
+            return Err(ClientError::Verification(
+                "cannot purge a revision outside the authenticated history".into(),
+            ));
+        }
         let locator_key = self.locator_key()?;
         let targets: Vec<Locator> = revisions
             .iter()
@@ -1912,16 +1919,23 @@ impl<'a> Drop<'a> {
         if targets.is_empty() {
             return Ok(());
         }
+        // A retained Drop must remain independently openable after physical
+        // history deletion. Commit a parentless authenticated snapshot and
+        // verification floor before the destructive operation is prepared.
+        let document = self.document()?;
+        self.historical_import(&document).await?;
         self.execute_destructive(Operation::Purge, targets).await
     }
 
     /// Removes the ciphertext of every revision and event, leaving the Drop.
     pub async fn purge_history(&mut self) -> Result<()> {
-        self.capability.require(Rights::PURGE)?;
+        self.capability.require(Rights::CONTROLLER)?;
         let targets = self.semantic_history_locators()?;
         if targets.is_empty() {
             return Ok(());
         }
+        let document = self.document()?;
+        self.historical_import(&document).await?;
         self.execute_destructive(Operation::Purge, targets).await
     }
 

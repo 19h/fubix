@@ -1,0 +1,584 @@
+{
+  "strategy": "fail-closed rejection of multi-batch purge pending durable server-side linearization",
+  "candidates": [
+    {
+      "path": "crates/fubix-cli/src/main.rs",
+      "function": "run",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-cli/src/main.rs",
+      "function": "visibility",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-cli/src/main.rs",
+      "function": "purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-cli/src/main.rs",
+      "function": "purge_does_not_finalize_a_head_mutation",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/drop.rs",
+      "function": "purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/drop.rs",
+      "function": "purge_history",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/drop.rs",
+      "function": "execute_destructive",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/mutation.rs",
+      "function": "prepared_requests",
+      "batch_fields": [
+        [
+          "manifest",
+          "batch_count"
+        ]
+      ],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/mutation.rs",
+      "function": "decode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/session.rs",
+      "function": "purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/session.rs",
+      "function": "prepare_destructive",
+      "batch_fields": [],
+      "chunk_loops": [
+        "targets.chunks(MAX_PURGE_TARGETS)"
+      ]
+    },
+    {
+      "path": "crates/fubix-client/src/session.rs",
+      "function": "prepare_purge_chunk",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/session.rs",
+      "function": "submit_prepared_destructive",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/session.rs",
+      "function": "from_verified",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/shelf.rs",
+      "function": "anchor_destructive_receipt",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/src/shelf.rs",
+      "function": "terminal_delete_receipt_survives_export_and_blocks_resurrection",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/tests/protocol.rs",
+      "function": "send",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/tests/protocol.rs",
+      "function": "controller_can_repair_when_normal_history_opening_fails",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/tests/protocol.rs",
+      "function": "destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/tests/protocol.rs",
+      "function": "purging_history_is_not_the_same_as_deleting_the_drop",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-client/tests/protocol.rs",
+      "function": "purge_manifests_span_more_than_256_history_objects",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "purge_target_set_hash",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "decode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "purge_body",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "decode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "destructive_request_commitment",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "decode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "the_purge_body_covers_the_target_list",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "operations_require_the_matching_rights",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "every_wire_structure_round_trips",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "function": "endpoints_are_constant_and_contain_no_identifier",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/src/api.rs",
+      "function": "router",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/src/api.rs",
+      "function": "purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/src/collector.rs",
+      "function": "run",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/tests/service.rs",
+      "function": "manifest",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/tests/service.rs",
+      "function": "a_drop_can_be_created_read_updated_and_deleted",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-server/tests/service.rs",
+      "function": "denials_are_indistinguishable_in_status_content_and_length",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/command.rs",
+      "function": "idempotency",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/command.rs",
+      "function": "destructive_request_commitment",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/command.rs",
+      "function": "idempotency_commitments_cover_every_command_and_request_field",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "encode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "decode",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "execution",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "matches_execution",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "terminal_purge_receipt",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "authorize_purge",
+      "batch_fields": [
+        [
+          "manifest",
+          "batch_count"
+        ]
+      ],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "load_purge_record",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "register_purge_record",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "purge_manifest_complete",
+      "batch_fields": [
+        [
+          "manifest",
+          "batch_count"
+        ]
+      ],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "complete_purge_batch",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "finish_purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "purge_targets",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "account_purged_children",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "finalize_delete",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "merge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "collect",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "initialize",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "deletion_fences_an_inflight_child_locator",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "an_expired_locator_collision_fences_only_the_authorizing_anchor",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "function": "expired_unconfirmed_child_is_fenced_before_inventory_retirement",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/record.rs",
+      "function": "tombstones_and_outcomes_round_trip",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "release",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "fail",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "authorize_purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "purge_targets",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "account_purged_children",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "finalize_delete",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "complete_purge_batch",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "finish_purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "function": "apply_batch",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/store.rs",
+      "function": "purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/src/store.rs",
+      "function": "collect",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "manifest",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "a_tombstone_blocks_locator_reuse_until_the_original_boundary",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "every_denial_is_the_same_answer",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "genesis_rejects_preseeded_editor_and_reader_authorities",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "genesis_rejects_a_preseeded_purge_authority",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "crates/fubix-store/tests/invariants.rs",
+      "function": "purge_removes_only_authorized_targets_across_shards",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "validate_shape",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "new",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "is_terminal",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "begin_purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "continue_purge",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "conflicting_mutation_allowed",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "receipt",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "load_anchor",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "begin_atomic",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "delete_batch_atomic",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "fixture",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "freezes_before_first_delete_and_resumes",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "exact_replay_is_idempotent_but_changed_request_is_rejected",
+      "batch_fields": [],
+      "chunk_loops": []
+    },
+    {
+      "path": "security-review/purge-linearization/src/lib.rs",
+      "function": "batch_order_is_durable_and_exact",
+      "batch_fields": [],
+      "chunk_loops": []
+    }
+  ],
+  "modified": [],
+  "skipped": [
+    "No production call site met the conservative compile-preserving pattern; reference state machine only."
+  ]
+}

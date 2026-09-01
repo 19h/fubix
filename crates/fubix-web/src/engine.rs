@@ -73,7 +73,8 @@ pub struct DropSnapshot {
     pub head: HeadState,
     /// Signed aggregate manifest digest for rollback checkpointing.
     pub head_manifest: fubix_proto::crypto::Digest,
-    /// The reconstructed content, absent when the history has been purged.
+    /// Reconstructed content, absent only on recovery views that deliberately
+    /// skip semantic history authentication.
     pub document: Option<Document>,
     /// The revision timeline.
     pub history: Vec<RevisionView>,
@@ -972,7 +973,7 @@ impl MutationJournal for BrowserMutationJournal {
         Box::pin(async move {
             let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
             operation.prepared_requests()?;
-            if receipt != &operation.expected_receipt {
+            if !receipt.matches_expected(&operation.expected_receipt) {
                 return Err(ClientError::Tampered);
             }
             let capability = Capability::parse(&operation.capability)?;
@@ -1695,6 +1696,13 @@ mod tests {
             expected_receipt: prepared.expected_receipt(),
             phase: DestructivePhase::Prepared,
         };
+        let authoritative_receipt = fubix_proto::wire::DestructiveReceipt {
+            target_count: 2,
+            removed_count: 1,
+            missing_count: 1,
+            terminal_manifest: Digest::from_bytes([0x74; 32]),
+            ..operation.expected_receipt
+        };
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
 
@@ -1714,8 +1722,7 @@ mod tests {
             core::slice::from_ref(&operation)
         );
 
-        let mut failed_terminal =
-            journal.terminal_destructive(&operation, &operation.expected_receipt);
+        let mut failed_terminal = journal.terminal_destructive(&operation, &authoritative_receipt);
         assert!(matches!(
             failed_terminal.as_mut().poll(&mut context),
             Poll::Pending
@@ -1743,7 +1750,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .destructive_receipt(capability.scope),
-            Some(&operation.expected_receipt)
+            Some(&authoritative_receipt)
         );
         transport.deliver(
             clear.id,
@@ -1761,7 +1768,7 @@ mod tests {
             core::slice::from_ref(&operation)
         );
 
-        let mut terminal = journal.terminal_destructive(&operation, &operation.expected_receipt);
+        let mut terminal = journal.terminal_destructive(&operation, &authoritative_receipt);
         assert!(matches!(
             terminal.as_mut().poll(&mut context),
             Poll::Pending

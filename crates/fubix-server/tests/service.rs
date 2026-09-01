@@ -527,7 +527,7 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
             request_nonce: RequestNonce::from_bytes([3; 16]),
             body_hash: body_hash(&delete_body),
             authority_set_hash: fubix_proto::wire::authority_set_hash(None),
-            requested_expiry: shortened,
+            requested_expiry: Timestamp::EPOCH,
             grant_id: ROOT_GRANT_ID,
             key_epoch: 0,
             control_anchor: None,

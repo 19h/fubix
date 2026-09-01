@@ -432,7 +432,7 @@ impl MutationJournal for RecordingMutationJournal {
         receipt: &'a DestructiveReceipt,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
         Box::pin(async move {
-            if receipt != &operation.expected_receipt {
+            if !receipt.matches_expected(&operation.expected_receipt) {
                 return Err(ClientError::Tampered);
             }
             self.terminal
@@ -1407,7 +1407,7 @@ async fn quarantined_history_requires_a_fresh_controller_import() {
 }
 
 #[tokio::test]
-async fn controller_can_repair_when_normal_history_opening_fails() {
+async fn targeted_purge_commits_an_openable_snapshot_before_removal() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let scope = secrets.scope;
@@ -1426,44 +1426,15 @@ async fn controller_can_repair_when_normal_history_opening_fails() {
     owner.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     owner.purge(&[missing]).await.unwrap();
 
-    assert!(matches!(
-        Drop::open(
-            &harness.session,
-            capability.clone(),
-            recovery.roots().persona(scope),
-        )
-        .await,
-        Err(ClientError::IncompleteHistory)
-    ));
-
-    let recovery_handle = Drop::open_for_unanchored_destructive_recovery(
+    let reopened = Drop::open(
         &harness.session,
         capability.clone(),
         recovery.roots().persona(scope),
     )
     .await
     .unwrap();
-    assert_eq!(recovery_handle.head().heads, [missing]);
-    let repaired = recovery_handle
-        .repair_unanchored_destructive(&document("recovered without trusting the missing node"))
-        .await
-        .unwrap();
-    assert_eq!(
-        repaired.document().unwrap(),
-        document("recovered without trusting the missing node")
-    );
-
-    let reopened = Drop::open(
-        &harness.session,
-        capability,
-        recovery.roots().persona(scope),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        reopened.document().unwrap(),
-        document("recovered without trusting the missing node")
-    );
+    assert_eq!(reopened.document().unwrap(), document("two"));
+    assert_eq!(reopened.history().len(), 1);
 }
 
 /// `A-05`: recovery from the Recovery Key alone, on a device with no local state.
@@ -2331,7 +2302,10 @@ async fn delete_commit_with_lost_or_falsified_reply_reconciles_exactly() {
                 .terminal
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(terminal.as_slice(), &[pending.expected_receipt]);
+            assert_eq!(terminal.len(), 1);
+            assert!(terminal[0].matches_expected(&pending.expected_receipt));
+            assert!(terminal[0].accounting_valid());
+            assert!(terminal[0].target_count > 0);
         }
         assert!(harness.session.fetch(locator).await.unwrap().is_none());
     }
@@ -2397,6 +2371,78 @@ async fn native_delete_terminal_receipt_is_durable_before_journal_retirement() {
     assert_eq!(receipt.operation, fubix_proto::wire::Operation::Delete);
 }
 
+#[tokio::test]
+async fn native_purge_hands_off_from_its_exact_locally_anchored_snapshot() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let mut drop = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    drop.edit(&document("two")).await.unwrap();
+    let capability = drop.capability().clone();
+
+    let local_directory = tempfile::tempdir().unwrap();
+    let journal = Arc::new(
+        FileMutationJournal::new(
+            local_directory.path().join("state.redb"),
+            SymmetricKey::new([0xD8; 32]),
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap(),
+    );
+    {
+        let mut local = journal.local_store().unwrap();
+        assert!(
+            local
+                .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+                .unwrap()
+                .is_none()
+        );
+        let mut shelf = Shelf::local_only(&recovery);
+        shelf.observe_authenticated(&drop, T0).unwrap();
+        local.save_shelf(&shelf).unwrap();
+    }
+
+    drop.set_mutation_journal(journal.clone());
+    drop.purge_history().await.unwrap();
+
+    let mut local = journal.local_store().unwrap();
+    assert!(local.pending_destructive().unwrap().is_empty());
+    let pending = local.pending_mutations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].phase,
+        fubix_client::MutationPhase::LocallyAnchored
+    );
+    let shelf = local
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap();
+    let receipt = shelf.destructive_receipt(scope).unwrap();
+    assert_eq!(receipt.operation, Operation::Purge);
+    assert!(receipt.accounting_valid());
+    local.complete_mutation(pending[0].request_nonce).unwrap();
+    std::mem::drop(local);
+
+    let reopened = Drop::open(
+        &harness.session,
+        capability,
+        recovery.roots().persona(scope),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.document().unwrap(), document("two"));
+    assert_eq!(reopened.history().len(), 1);
+}
+
 #[test]
 fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
     let harness = harness();
@@ -2421,7 +2467,11 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
         .prepare_destructive(
             Operation::Purge,
             capability.head_locator().unwrap(),
-            vec![Locator::from_bytes([0x83; 32])],
+            vec![
+                Locator::from_bytes([0x83; 32]),
+                Locator::from_bytes([0x84; 32]),
+                Locator::from_bytes([0x85; 32]),
+            ],
             predecessor.generation,
             predecessor.manifest_digest,
             predecessor.absolute_max_expiry,
@@ -2446,12 +2496,23 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
     assert!(corrupt.prepared_requests().is_err());
 
     let mut reordered = operation.clone();
-    reordered.canonical_requests.swap(0, 1);
+    let mut reordered_request =
+        PurgeRequest::from_canonical(&reordered.canonical_requests[0]).unwrap();
+    reordered_request.targets.swap(0, 1);
+    let mut context = reordered_request.request.context;
+    context.body_hash = body_hash(&purge_body(
+        &reordered_request.manifest,
+        0,
+        true,
+        &reordered_request.targets,
+    ));
+    reordered_request.request = context.sign(&signer);
+    reordered.canonical_requests[0] = reordered_request.to_canonical();
     assert!(reordered.prepared_requests().is_err());
 
     let mut retargeted = operation.clone();
     let mut chunk = PurgeRequest::from_canonical(&retargeted.canonical_requests[0]).unwrap();
-    chunk.targets[0] = Locator::from_bytes([0x84; 32]);
+    chunk.targets[0] = Locator::from_bytes([0x86; 32]);
     let mut context = chunk.request.context;
     context.body_hash = body_hash(&purge_body(
         &chunk.manifest,
@@ -2463,15 +2524,20 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
     retargeted.canonical_requests[0] = chunk.to_canonical();
     assert!(retargeted.prepared_requests().is_err());
 
-    let mut duplicate_nonce = operation.clone();
-    let chunk = PurgeRequest::from_canonical(&duplicate_nonce.canonical_requests[0]).unwrap();
-    let mut finalizer =
-        PurgeRequest::from_canonical(&duplicate_nonce.canonical_requests[1]).unwrap();
-    let mut context = finalizer.request.context;
-    context.request_nonce = chunk.request.context.request_nonce;
-    finalizer.request = context.sign(&signer);
-    duplicate_nonce.canonical_requests[1] = finalizer.to_canonical();
-    assert!(duplicate_nonce.prepared_requests().is_err());
+    let mut duplicated = operation.clone();
+    let mut request = PurgeRequest::from_canonical(&duplicated.canonical_requests[0]).unwrap();
+    request.targets[1] = request.targets[0];
+    let mut context = request.request.context;
+    context.body_hash = body_hash(&purge_body(&request.manifest, 0, true, &request.targets));
+    request.request = context.sign(&signer);
+    duplicated.canonical_requests[0] = request.to_canonical();
+    assert!(duplicated.prepared_requests().is_err());
+
+    let mut extra_command = operation.clone();
+    extra_command
+        .canonical_requests
+        .push(extra_command.canonical_requests[0].clone());
+    assert!(extra_command.prepared_requests().is_err());
 }
 
 /// The security-state panel reflects the session that produced it.
@@ -2718,8 +2784,8 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
         .await
         .unwrap();
     assert!(head.is_some(), "purging history must not remove the Drop");
-    // Content ciphertext is gone. Administrative authorization proofs remain
-    // so a fresh controller can authenticate deletion below.
+    // Prior content ciphertext is gone. Administrative authorization proofs
+    // and the new parentless snapshot remain.
     let mut removed = 0;
     for locator in &history {
         if harness.session.fetch(*locator).await.unwrap().is_none() {
@@ -2727,14 +2793,17 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
         }
     }
     assert!(removed >= 2, "semantic history survived a purge");
-    // And a reader can no longer reconstruct the content, which is the point.
+    // A clean reader reconstructs the retained current document from the
+    // authenticated snapshot without any removed object.
     let reopened = Drop::open(
         &harness.session,
         drop.capability().clone(),
         PersonaKeys::generate().unwrap(),
     )
-    .await;
-    assert!(matches!(reopened, Err(ClientError::IncompleteHistory)));
+    .await
+    .unwrap();
+    assert_eq!(reopened.document().unwrap(), document("two"));
+    assert_eq!(reopened.history().len(), 1);
 
     // A fresh process can still authenticate the live administrative state
     // without accepting the now-missing semantic history, then delete it.
@@ -2746,10 +2815,20 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     deletion.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     deletion.delete().await.unwrap();
     assert!(harness.session.fetch(locator).await.unwrap().is_none());
+    // The earlier terminal Purge proof remains valid after a later Delete, so
+    // autonomous recovery/collection must not mistake the legitimate lifecycle
+    // transition for durable-operation corruption.
+    harness
+        .loopback
+        .state
+        .store()
+        .collect(T0, 128)
+        .await
+        .unwrap();
 }
 
-/// Histories larger than one wire chunk are committed and accounted under one
-/// signed manifest before the operation reports success.
+/// Histories larger than one internal batch are transmitted as one complete
+/// signed plan and accounted before the operation reports success.
 #[tokio::test]
 async fn purge_manifests_span_more_than_256_history_objects() {
     let harness = harness();
@@ -2772,8 +2851,28 @@ async fn purge_manifests_span_more_than_256_history_objects() {
     let targets = drop.reachable_locators().unwrap();
     assert!(targets.len() > fubix_proto::wire::MAX_PURGE_TARGETS);
 
-    drop.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
+    let journal = Arc::new(RecordingMutationJournal::default());
+    drop.set_mutation_journal(journal.clone());
     drop.purge_history().await.unwrap();
+    {
+        let prepared = journal
+            .destructive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].canonical_requests.len(), 1);
+        assert!(prepared[0].expected_receipt.manifest.batch_count > 1);
+    }
+    {
+        let terminal = journal
+            .terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(terminal.len(), 1);
+        assert!(terminal[0].accounting_valid());
+        assert_eq!(terminal[0].target_count, terminal[0].removed_count);
+        assert_eq!(terminal[0].missing_count, 0);
+    }
     let mut removed = 0;
     let mut retained = 0;
     for locator in targets {
@@ -2783,6 +2882,7 @@ async fn purge_manifests_span_more_than_256_history_objects() {
             retained += 1;
         }
     }
+
     assert!(removed > fubix_proto::wire::MAX_PURGE_TARGETS);
     assert!(
         retained > 0,
@@ -2796,6 +2896,37 @@ async fn purge_manifests_span_more_than_256_history_objects() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn purge_plans_over_the_server_inventory_bound_fail_before_transmission() {
+    let harness = harness();
+    let (_, secrets, _) = owner_identity();
+    let capability = Capability::owner(
+        Version::CURRENT,
+        secrets.scope,
+        secrets.root,
+        secrets.authority,
+    );
+    let signer = capability.signing_key().unwrap();
+    let targets = (0..=fubix_proto::wire::MAX_PURGE_TOTAL_TARGETS)
+        .map(|index| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&index.to_be_bytes());
+            Locator::from_bytes(bytes)
+        })
+        .collect();
+    let result = harness.session.prepare_destructive(
+        Operation::Purge,
+        capability.head_locator().unwrap(),
+        targets,
+        1,
+        Digest::from_bytes([0xD9; 32]),
+        T0.saturating_add(MAX_LIFETIME),
+        &signer,
+        ROOT_GRANT_ID,
+    );
+    assert!(matches!(result, Err(ClientError::Verification(_))));
 }
 
 /// §6.2.29: an interrupted creation leaves a link the user can still reach.

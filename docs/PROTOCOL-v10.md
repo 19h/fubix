@@ -183,32 +183,46 @@ Every catalog write prunes expired descriptors. Slot expiry is the greatest
 live immutable Drop boundary plus one scan epoch; an empty removal slot is a
 one-epoch authenticated tombstone. Delete and forget publish removal.
 
-History purge is explicitly cryptographic shredding on this service: normal
-opens become unreadable. A separate controller-only deletion open authenticates
-the current Head, service ACL, authorization ancestry, and every retained
-checkpoint without traversing semantic history, so a purged Drop can still be
-removed cleanly. Purge has no Head CAS and therefore never invokes Head mutation
-journal completion.
+History purge first commits a controller-authorized parentless snapshot and
+verification floor, then removes the superseded semantic ciphertext. A retained
+Drop therefore remains independently openable on a clean device at its current
+document while the purged history cannot be reconstructed. Transition and
+authorization proofs required to authenticate the snapshot remain. Purge never
+buries the live Head.
 
 Purge and Delete use a distinct encrypted `PendingDestructiveOperation`. Before
 the first transmission it contains the operation and Drop identity, exact
-predecessor generation/manifest/lifetime, capability, globally ordered target
-manifest, every canonical signed chunk and finalizer, unique request nonces, and
-the exact expected terminal receipt. The client validates the complete target
-set and every signature again before replay. A Head mutation and a destructive
-operation cannot be prepared concurrently for one Drop.
+predecessor generation/manifest/lifetime, capability, globally ordered complete
+target plan, the one canonical signed begin command, and the immutable identity
+expected in the terminal receipt. The client validates the complete target set,
+shape, commitment, and signature again before replay. A Head mutation and a
+destructive operation cannot coexist for one Drop except for the constrained
+handoff from an already locally anchored `HeadHistoricalImport`: its exact
+successor must be the Purge predecessor, and recovery publishes and retires that
+snapshot intent before replaying the destructive begin command.
 
-The store retains every authorized chunk through the Drop's immutable
-`absolute_max_expiry`, rather than the shorter generic nonce window. After all
-targets are accounted, Delete atomically commits the Head tombstone's terminal
-commitment and the finalizer's terminal record. Purge commits the terminal record
-without burying the Head. The exact finalizer is idempotent and returns a receipt
-binding operation, locator, predecessor, full manifest, finalizer request, and
-immutable lifetime. The client replays that same finalizer and requires the same
-terminal receipt a second time, then persists the receipt-bearing Shelf before
-retiring the request journal. A crash before retirement therefore leaves an
-exactly replayable journal; a retained Delete receipt rejects resurrection of a
-live descriptor until the immutable boundary.
+The Head shard atomically persists the canonical signed begin command, exact
+predecessor/policy commitments, authorizing authority summary and Grant
+commitment, complete target inventory, cursor/counts, and terminal phase, and
+sets its mutation freeze before the first target deletion. From that point, the
+store derives bounded batches and cursors exclusively from the durable plan.
+Restart revalidates the signed command against the exact frozen evidence; it
+never reinterprets the operation against a later mutable policy. Each target
+shard commits a removed/missing
+disposition in the same transaction as deletion, so a crash between target
+deletion and anchor progress replays the same accounting. The background
+collector autonomously resumes nonterminal operations after process restart
+without the initiating client or Grant.
+
+The operation and its dispositions survive through the Drop's immutable
+`absolute_max_expiry`, rather than the shorter generic nonce window. After the
+frozen inventory is fully accounted, Delete atomically commits the Head
+tombstone's terminal commitment; Purge atomically releases the Head freeze. The
+terminal receipt binds the operation, locator, predecessor, signed plan,
+complete authoritative inventory commitment, target count, removed count,
+missing count, request commitment, and immutable lifetime. The client replays
+the same begin command and requires the identical authoritative terminal receipt
+a second time, then persists that receipt before retiring its journal.
 
 This terminal receipt is request-bound evidence about the honest active store,
 not a server-signed external attestation. A Byzantine service can lie about its
@@ -233,7 +247,12 @@ enter the source release.
 
 The v10 executable model enumerates crash cuts and the repaired mutation,
 recovery, freshness, catalog-merge/clock, quota, Grant-install, pruning, and
-post-purge deletion rules. `FubixV10.tla` exhausts a branchable manifest graph
+post-purge deletion rules. The checked v10.1 purge transaction model places
+every mutation class and a restart at every durable operation boundary. The
+supplied review models separately demonstrate the old partial-deletion
+counterexample and the corrected frozen restart path; Rust tests cover an
+actual database restart at the target-disposition/anchor-cursor crash boundary.
+`FubixV10.tla` exhausts a branchable manifest graph
 with prepared mutations, atomic local anchoring, publication-before-success,
 retained exact checkpoints, and unproved recovery rejection. The v10 ProVerif
 model uses the actual stepwise trust shape: historical manifests are signed by

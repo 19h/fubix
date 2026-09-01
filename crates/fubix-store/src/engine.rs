@@ -43,10 +43,12 @@ use fubix_proto::objects::{
     TransitionKind,
 };
 use fubix_proto::rights::Rights;
+use fubix_proto::suite::PROTOCOL_VERSION;
 use fubix_proto::time::{Duration, Lifetime, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{
-    DestructiveReceipt, Operation, PurgeManifest, RejectionCode, ServerAuthority, SignedRequest,
-    authority_set_hash, body_hash, purge_target_set_hash,
+    DestructiveReceipt, Operation, PurgeManifest, PurgeRequest, RejectionCode, ServerAuthority,
+    SignedRequest, authority_set_hash, body_hash, destructive_request_commitment,
+    purge_target_set_hash,
 };
 use redb::{ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 
@@ -430,12 +432,20 @@ pub(crate) const INVITATION_CLAIM_EXPIRY: TableDefinition<'static, &[u8; 24], ()
     TableDefinition::new("invitation_claim_expiry_v10");
 /// Hard storage-schema marker. A populated pre-v10 shard is never reinterpreted.
 pub(crate) const SCHEMA: TableDefinition<'static, u64, u64> = TableDefinition::new("schema_v10");
-/// Durable signed purge chunks, keyed by anchor, operation id, and batch index.
+/// Durable server-owned purge operations, keyed by anchor, operation id, and
+/// the reserved zero batch index.
 pub(crate) const PURGE_BATCH: TableDefinition<'static, &[u8; 52], &[u8]> =
     TableDefinition::new("purge_batch");
-/// Expiry index for abandoned purge operations.
+/// Expiry index for terminal purge operations and target-shard dispositions.
 pub(crate) const PURGE_BATCH_EXPIRY: TableDefinition<'static, &[u8; 60], ()> =
     TableDefinition::new("purge_batch_expiry");
+/// Durable per-target disposition, keyed by `anchor || operation_id || target`.
+///
+/// This record is committed in the same target-shard transaction as deletion.
+/// It is therefore the idempotent bridge across the target/anchor shard commit
+/// boundary: an anchor cursor may lag, but replay recovers the same accounting.
+pub(crate) const PURGE_DISPOSITION: TableDefinition<'static, &[u8; 80], u8> =
+    TableDefinition::new("purge_disposition_v10_1");
 
 /// How long a recorded request outcome is retained for idempotent replay.
 pub const NONCE_RETENTION: Duration = Duration::from_secs(24 * 3600);
@@ -455,7 +465,7 @@ pub(crate) const CONTROLLER_BYTE_RESERVE: u64 = 8 * 1024 * 1024;
 pub(crate) const CONTROLLER_HISTORY_RESERVE: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PurgeBatchRecord {
+struct PurgeOperationRecord {
     operation: Operation,
     expected_generation: u64,
     expected_manifest: Digest,
@@ -469,11 +479,17 @@ struct PurgeBatchRecord {
     completed: bool,
     terminal: bool,
     expires_at: Timestamp,
+    next_index: u32,
+    removed_count: u32,
+    missing_count: u32,
+    canonical_begin_request: Vec<u8>,
+    predecessor_authority_commitment: Digest,
+    authorizing_authority: Option<ServerAuthority>,
 }
 
-impl Encode for PurgeBatchRecord {
+impl Encode for PurgeOperationRecord {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(13);
+        let mut map = writer.map(19);
         map.key(1).uint(match self.operation {
             Operation::Purge => 1,
             Operation::Delete => 2,
@@ -495,11 +511,20 @@ impl Encode for PurgeBatchRecord {
         self.expires_at.encode(map.key(11));
         self.absolute_max_expiry.encode(map.key(12));
         map.key(13).bool(self.terminal);
+        map.key(14).uint(u64::from(self.next_index));
+        map.key(15).uint(u64::from(self.removed_count));
+        map.key(16).uint(u64::from(self.missing_count));
+        map.key(17).bytes(&self.canonical_begin_request);
+        self.predecessor_authority_commitment.encode(map.key(18));
+        match self.authorizing_authority {
+            Some(authority) => authority.encode(map.key(19)),
+            None => map.key(19).null(),
+        }
         map.finish();
     }
 }
 
-impl Decode for PurgeBatchRecord {
+impl Decode for PurgeOperationRecord {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         let mut map = reader.map()?;
         let operation = match map.key(1)?.uint()? {
@@ -526,6 +551,43 @@ impl Decode for PurgeBatchRecord {
         } else {
             map.key(13)?.bool()?
         };
+        // Old v10 chunk records decode fail-closed: they can be retained for
+        // replay-window cleanup, but never become an executable v10.1 plan.
+        let next_index = if map.remaining() == 0 {
+            u32::MAX
+        } else {
+            map.key(14)?.u32()?
+        };
+        let removed_count = if map.remaining() == 0 {
+            0
+        } else {
+            map.key(15)?.u32()?
+        };
+        let missing_count = if map.remaining() == 0 {
+            0
+        } else {
+            map.key(16)?.u32()?
+        };
+        let canonical_begin_request = if map.remaining() == 0 {
+            Vec::new()
+        } else {
+            map.key(17)?
+                .bytes_max(fubix_proto::wire::MAX_FRAME)?
+                .to_vec()
+        };
+        let predecessor_authority_commitment = if map.remaining() == 0 {
+            Digest::default()
+        } else {
+            Digest::decode(map.key(18)?)?
+        };
+        let authorizing_authority = if map.remaining() == 0 {
+            // Old rows remain decodable for fail-closed diagnosis, but the
+            // absent evidence prevents them from becoming executable v10.1
+            // operations.
+            None
+        } else {
+            map.key(19)?.option(ServerAuthority::decode)?
+        };
         map.end()?;
         Ok(Self {
             operation,
@@ -541,6 +603,12 @@ impl Decode for PurgeBatchRecord {
             completed,
             terminal,
             expires_at,
+            next_index,
+            removed_count,
+            missing_count,
+            canonical_begin_request,
+            predecessor_authority_commitment,
+            authorizing_authority,
         })
     }
 }
@@ -560,6 +628,10 @@ pub(crate) struct PurgeExecution {
     pub(crate) request_commitment: Digest,
     pub(crate) authorized_at: Timestamp,
     pub(crate) absolute_max_expiry: Timestamp,
+    pub(crate) next_index: u32,
+    pub(crate) removed_count: u32,
+    pub(crate) missing_count: u32,
+    pub(crate) terminal: bool,
 }
 
 impl PurgeExecution {
@@ -572,7 +644,25 @@ impl PurgeExecution {
             manifest: self.manifest,
             request_commitment: self.request_commitment,
             absolute_max_expiry: self.absolute_max_expiry,
+            target_count: u32::try_from(self.targets.len()).unwrap_or(u32::MAX),
+            removed_count: self.removed_count,
+            missing_count: self.missing_count,
+            terminal_manifest: purge_target_set_hash(&self.targets),
         }
+    }
+
+    pub(crate) fn same_operation(&self, other: &Self) -> bool {
+        self.anchor == other.anchor
+            && self.operation == other.operation
+            && self.expected_generation == other.expected_generation
+            && self.expected_manifest == other.expected_manifest
+            && self.manifest == other.manifest
+            && self.batch_index == other.batch_index
+            && self.finalize == other.finalize
+            && self.targets == other.targets
+            && self.request_commitment == other.request_commitment
+            && self.authorized_at == other.authorized_at
+            && self.absolute_max_expiry == other.absolute_max_expiry
     }
 }
 
@@ -582,7 +672,7 @@ pub(crate) struct AuthorizedPurge {
     pub(crate) execution: Option<PurgeExecution>,
 }
 
-impl PurgeBatchRecord {
+impl PurgeOperationRecord {
     fn execution(&self, anchor: Locator) -> PurgeExecution {
         PurgeExecution {
             anchor,
@@ -596,6 +686,10 @@ impl PurgeBatchRecord {
             request_commitment: self.request_commitment,
             authorized_at: self.authorized_at,
             absolute_max_expiry: self.absolute_max_expiry,
+            next_index: self.next_index,
+            removed_count: self.removed_count,
+            missing_count: self.missing_count,
+            terminal: self.terminal,
         }
     }
 
@@ -612,8 +706,36 @@ impl PurgeBatchRecord {
             manifest: self.manifest,
             request_commitment: self.request_commitment,
             absolute_max_expiry: self.absolute_max_expiry,
+            target_count: u32::try_from(self.targets.len()).unwrap_or(u32::MAX),
+            removed_count: self.removed_count,
+            missing_count: self.missing_count,
+            terminal_manifest: purge_target_set_hash(&self.targets),
         }
     }
+}
+
+/// Loads one exact durable operation, including terminal state, for racing
+/// drivers to reconcile without reauthorization.
+pub(crate) fn purge_execution(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    operation_id: RequestNonce,
+) -> Result<Option<PurgeExecution>> {
+    let key = purge_batch_key(anchor, operation_id, 0);
+    txn.open_table(PURGE_BATCH)?
+        .get(&key)?
+        .map(|stored| {
+            let record: PurgeOperationRecord = decode(stored.value(), "purge operation")?;
+            if !purge_record_is_executable(anchor, &record)
+                || !purge_anchor_state_valid(txn, anchor, &record)?
+            {
+                return Err(StoreError::Corrupt {
+                    context: "purge operation is malformed",
+                });
+            }
+            Ok(record.execution(anchor))
+        })
+        .transpose()
 }
 
 fn terminal_purge_receipt(
@@ -628,6 +750,15 @@ fn terminal_purge_receipt(
     };
     if !record.terminal || record.request_commitment != request_commitment {
         return Ok(None);
+    }
+    if !purge_record_is_executable(anchor, &record)
+        || !purge_anchor_state_valid(txn, anchor, &record)?
+        || record.next_index as usize != record.targets.len()
+        || !record.completed
+    {
+        return Err(StoreError::Corrupt {
+            context: "terminal purge operation has invalid accounting",
+        });
     }
     let receipt = record.receipt(anchor);
     if record.operation == Operation::Delete {
@@ -650,6 +781,196 @@ fn terminal_purge_receipt(
     Ok(Some(receipt))
 }
 
+fn purge_record_is_executable(anchor: Locator, record: &PurgeOperationRecord) -> bool {
+    let Ok(begin) = PurgeRequest::from_canonical(&record.canonical_begin_request) else {
+        return false;
+    };
+    let Some(authorizer) = record.authorizing_authority else {
+        return false;
+    };
+    let context = begin.request.context;
+    let target_count = u32::try_from(record.targets.len()).ok();
+    let processed = record.removed_count.checked_add(record.missing_count);
+    let ordered = record.targets.windows(2).all(|pair| pair[0] < pair[1]);
+    let expected_batches = target_count.map(|count| {
+        count.div_ceil(u32::try_from(fubix_proto::wire::MAX_PURGE_TARGETS).unwrap_or(u32::MAX))
+    });
+    let signed_targets_match = match record.operation {
+        Operation::Purge => begin.targets == record.targets,
+        Operation::Delete => begin.targets.is_empty(),
+        _ => false,
+    };
+    context.protocol_version == PROTOCOL_VERSION
+        && context.operation == record.operation
+        && context.locator == anchor
+        && context.expected_generation == record.expected_generation
+        && context.expected_manifest == Some(record.expected_manifest)
+        && context.object_kind == ObjectKind::Head
+        && context.body_hash
+            == body_hash(&fubix_proto::wire::purge_body(
+                &begin.manifest,
+                begin.batch_index,
+                begin.finalize,
+                &begin.targets,
+            ))
+        && context.authority_set_hash == authority_set_hash(None)
+        && context.control_anchor.is_none()
+        && context.requested_expiry == Timestamp::EPOCH
+        && context.key_epoch == 0
+        && context.grant_id == authorizer.grant_id
+        && authorizer.permits(record.operation.required_rights(), record.authorized_at)
+        && begin.request.verify(authorizer.public_key)
+        && begin.manifest == record.manifest
+        && begin.batch_index == record.batch_index
+        && begin.finalize == record.finalize
+        && signed_targets_match
+        && destructive_request_commitment(&begin) == record.request_commitment
+        && record.batch_index == 0
+        && record.finalize
+        && record.expires_at == record.absolute_max_expiry
+        && !record
+            .authorized_at
+            .is_at_or_after(record.absolute_max_expiry)
+        && ordered
+        && target_count.is_some_and(|count| count <= fubix_proto::wire::MAX_PURGE_TOTAL_TARGETS)
+        && processed == Some(record.next_index)
+        && target_count.is_some_and(|count| record.next_index <= count)
+        && (record.completed == record.terminal)
+        && (!record.terminal || target_count.is_some_and(|count| record.next_index == count))
+        && match record.operation {
+            Operation::Purge => {
+                target_count.is_some_and(|count| {
+                    count > 0
+                        && record.manifest.total_targets == count
+                        && Some(record.manifest.batch_count) == expected_batches
+                }) && record.manifest.target_set_hash == purge_target_set_hash(&record.targets)
+            }
+            Operation::Delete => {
+                record.manifest.total_targets == 0
+                    && record.manifest.batch_count == 0
+                    && record.manifest.target_set_hash == purge_target_set_hash(&[])
+            }
+            _ => false,
+        }
+}
+
+fn purge_anchor_state_valid(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    record: &PurgeOperationRecord,
+) -> Result<bool> {
+    if record.terminal {
+        if record.operation == Operation::Delete {
+            if load(txn, anchor)?.is_some() {
+                return Ok(false);
+            }
+            let receipt = record.receipt(anchor);
+            return txn
+                .open_table(TOMB)?
+                .get(anchor.as_bytes())?
+                .map(|stored| decode::<Tombstone>(stored.value(), "terminal Delete tombstone"))
+                .transpose()
+                .map(|tombstone| {
+                    tombstone.is_some_and(|tombstone| {
+                        tombstone.cause == Burial::Deleted
+                            && tombstone.absolute_max_expiry == record.absolute_max_expiry
+                            && tombstone.terminal_commitment == Some(receipt.commitment())
+                    })
+                });
+        }
+        // Purge retains a live Drop and releases the freeze. Its Head may
+        // legitimately advance immediately afterward, so terminal replay must
+        // not require the old generation or authority set to remain current.
+        // The exact signed begin command and predecessor commitments remain in
+        // the operation record; the surviving anchor need only preserve its
+        // immutable identity/lifetime. A later operation may own a new freeze.
+        if load(txn, anchor)?.is_some_and(|head| {
+            head.kind == ObjectKind::Head && head.absolute_max_expiry == record.absolute_max_expiry
+        }) {
+            return Ok(true);
+        }
+        // A later, separately authorized Delete may already have removed the
+        // retained Head. That lifecycle transition does not invalidate this
+        // earlier Purge receipt.
+        return txn
+            .open_table(TOMB)?
+            .get(anchor.as_bytes())?
+            .map(|stored| decode::<Tombstone>(stored.value(), "post-Purge Delete tombstone"))
+            .transpose()
+            .map(|tombstone| {
+                tombstone.is_some_and(|tombstone| {
+                    tombstone.cause == Burial::Deleted
+                        && tombstone.absolute_max_expiry == record.absolute_max_expiry
+                })
+            });
+    }
+    let Some(head) = load(txn, anchor)? else {
+        return Ok(false);
+    };
+    let Some(sealed) = load_sealed(txn, anchor)? else {
+        return Ok(false);
+    };
+    let Some(manifest) = sealed.header.head_manifest else {
+        return Ok(false);
+    };
+    let Some(authorizer) = record.authorizing_authority else {
+        return Ok(false);
+    };
+    Ok(head.kind == ObjectKind::Head
+        && head.generation == record.expected_generation
+        && head.absolute_max_expiry == record.absolute_max_expiry
+        && head.deleting != record.terminal
+        && manifest.generation == record.expected_generation
+        && manifest.absolute_max_expiry == record.absolute_max_expiry
+        && manifest.commitment() == record.expected_manifest
+        && manifest.authority_commitment == record.predecessor_authority_commitment
+        && authorize(
+            &head.authorities,
+            &PurgeRequest::from_canonical(&record.canonical_begin_request)
+                .map_err(|_| StoreError::Corrupt {
+                    context: "purge begin command is malformed",
+                })?
+                .request,
+            record.operation.required_rights(),
+            record.authorized_at,
+        ) == Some(&authorizer))
+}
+
+/// Loads bounded, nonterminal server-owned operations for autonomous restart.
+pub(crate) fn pending_purges(txn: &WriteTransaction, budget: usize) -> Result<Vec<PurgeExecution>> {
+    let table = txn.open_table(PURGE_BATCH)?;
+    let mut pending = Vec::new();
+    for entry in table.iter()? {
+        if pending.len() >= budget {
+            break;
+        }
+        let (key, value) = entry?;
+        let key = key.value();
+        let record: PurgeOperationRecord = decode(value.value(), "purge operation")?;
+        let anchor = Locator::from_slice(&key[..32]).ok_or(StoreError::Corrupt {
+            context: "purge operation anchor key",
+        })?;
+        if key[32..48] != *record.manifest.operation_id.as_bytes()
+            || key[48..] != 0u32.to_be_bytes()
+            || !purge_record_is_executable(anchor, &record)
+        {
+            return Err(StoreError::Corrupt {
+                context: "purge operation is malformed",
+            });
+        }
+        if !purge_anchor_state_valid(txn, anchor, &record)? {
+            return Err(StoreError::Corrupt {
+                context: "purge operation lost its authenticated anchor state",
+            });
+        }
+        if record.terminal {
+            continue;
+        }
+        pending.push(record.execution(anchor));
+    }
+    Ok(pending)
+}
+
 fn purge_batch_key(anchor: Locator, operation_id: RequestNonce, batch_index: u32) -> [u8; 52] {
     let mut key = [0u8; 52];
     key[..32].copy_from_slice(anchor.as_bytes());
@@ -663,6 +984,31 @@ fn purge_batch_expiry_key(expiry: Timestamp, batch_key: [u8; 52]) -> [u8; 60] {
     key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
     key[8..].copy_from_slice(&batch_key);
     key
+}
+
+fn purge_disposition_key(anchor: Locator, operation_id: RequestNonce, target: Locator) -> [u8; 80] {
+    let mut key = [0u8; 80];
+    key[..32].copy_from_slice(anchor.as_bytes());
+    key[32..48].copy_from_slice(operation_id.as_bytes());
+    key[48..].copy_from_slice(target.as_bytes());
+    key
+}
+
+fn clear_purge_dispositions(txn: &WriteTransaction, batch_key: &[u8; 52]) -> Result<()> {
+    let mut first = [0u8; 80];
+    first[..48].copy_from_slice(&batch_key[..48]);
+    let mut last = [0xff; 80];
+    last[..48].copy_from_slice(&batch_key[..48]);
+    let keys = txn
+        .open_table(PURGE_DISPOSITION)?
+        .range::<&[u8; 80]>(&first..=&last)?
+        .map(|entry| entry.map(|(key, _)| *key.value()))
+        .collect::<core::result::Result<Vec<_>, _>>()?;
+    let mut table = txn.open_table(PURGE_DISPOSITION)?;
+    for key in keys {
+        table.remove(&key)?;
+    }
+    Ok(())
 }
 
 fn child_permit_key(anchor: Locator, nonce: RequestNonce) -> [u8; 48] {
@@ -756,6 +1102,42 @@ fn indexed_children(
     Ok(entries)
 }
 
+fn has_inflight_head_mutation(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    inventory: &[(Locator, ChildIndexRecord)],
+    purge_targets: &[Locator],
+) -> Result<bool> {
+    for (child, indexed) in inventory {
+        if purge_targets.binary_search(child).is_ok() {
+            continue;
+        }
+        if indexed.state != ChildPersistence::Persisted || indexed.kind == ObjectKind::Attachment {
+            continue;
+        }
+        let key = child_permit_key(anchor, indexed.permit_nonce);
+        let permit = txn
+            .open_table(CHILD_PERMIT)?
+            .get(&key)?
+            .map(|stored| decode::<ChildPermit>(stored.value(), "child permit"))
+            .transpose()?
+            .ok_or(StoreError::Corrupt {
+                context: "child inventory has no permit",
+            })?;
+        if !permit.consumed
+            && !matches!(
+                permit.state,
+                ChildPersistence::Retired
+                    | ChildPersistence::QuarantinedPending
+                    | ChildPersistence::QuarantinedPersisted
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn remove_child_accounting(
     txn: &WriteTransaction,
     anchor: Locator,
@@ -807,6 +1189,13 @@ fn remove_child_accounting(
         indexed.state,
         ChildPersistence::Persisted | ChildPersistence::QuarantinedPersisted
     ) {
+        if permit
+            .as_ref()
+            .is_some_and(|permit| permit.history_reserved)
+        {
+            anchor_record.pending_history_objects =
+                anchor_record.pending_history_objects.saturating_sub(1);
+        }
         anchor_record.child_objects = anchor_record.child_objects.saturating_sub(1);
         anchor_record.child_bytes = anchor_record
             .child_bytes
@@ -1352,6 +1741,10 @@ fn decode<T: Decode>(bytes: &[u8], context: &'static str) -> Result<T> {
     T::from_canonical(bytes).map_err(|_| StoreError::Corrupt { context })
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "replay is transaction-local and keeping Outcome by value preserves exact Copy semantics"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Replay {
     Miss,
@@ -3201,11 +3594,11 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     )
 }
 
-/// Authorizes one signed purge-manifest chunk against the live Head anchor.
+/// Atomically freezes a Head and records one complete signed destructive plan.
 ///
-/// This phase never removes data. The store facade performs it on the anchor's
-/// shard before dispatching trusted, anchor-bound target removals to other
-/// shards. The generation check makes a concurrent revocation linearizable.
+/// No ciphertext is removed until this transaction commits. Every later batch
+/// is derived from this server-owned record, so authority changes, initiator
+/// loss, retries, and restarts cannot alter the authorized target inventory.
 #[expect(
     clippy::too_many_lines,
     reason = "purge authorization validates and persists one complete atomic security record"
@@ -3233,9 +3626,26 @@ pub(crate) fn authorize_purge(
     match replay(txn, &idempotency, now)? {
         Replay::Exact(outcome) => {
             let execution = if outcome.is_accepted() {
-                load_purge_record(txn, command.locator, command.manifest, command.batch_index)?
-                    .filter(|record| record.request_commitment == request_commitment)
-                    .map(|record| record.execution(command.locator))
+                match load_purge_record(
+                    txn,
+                    command.locator,
+                    command.manifest,
+                    command.batch_index,
+                )? {
+                    Some(record)
+                        if record.request_commitment == request_commitment
+                            && purge_record_is_executable(command.locator, &record)
+                            && purge_anchor_state_valid(txn, command.locator, &record)? =>
+                    {
+                        Some(record.execution(command.locator))
+                    }
+                    Some(_) => {
+                        return Err(StoreError::Corrupt {
+                            context: "accepted purge has malformed durable authorization",
+                        });
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -3267,30 +3677,33 @@ pub(crate) fn authorize_purge(
         .total_targets
         .div_ceil(u32::try_from(fubix_proto::wire::MAX_PURGE_TARGETS).unwrap_or(u32::MAX));
     let ordered = command.targets.windows(2).all(|pair| pair[0] < pair[1]);
-    let chunk_shape = if command.finalize {
-        command.targets.is_empty() && command.batch_index == command.manifest.batch_count
-    } else {
-        !command.targets.is_empty() && command.batch_index < command.manifest.batch_count
-    };
+    let purge_shape = context.operation != Operation::Purge
+        || (!command.targets.is_empty()
+            && u32::try_from(command.targets.len()) == Ok(command.manifest.total_targets)
+            && command.manifest.target_set_hash == purge_target_set_hash(&command.targets));
     let delete_shape = context.operation != Operation::Delete
-        || (command.finalize
-            && command.targets.is_empty()
-            && command.batch_index == 0
+        || (command.targets.is_empty()
             && command.manifest.total_targets == 0
-            && command.manifest.batch_count == 0);
-    if !matches!(context.operation, Operation::Purge | Operation::Delete)
+            && command.manifest.batch_count == 0
+            && command.manifest.target_set_hash == purge_target_set_hash(&[]));
+    if context.protocol_version != PROTOCOL_VERSION
+        || !matches!(context.operation, Operation::Purge | Operation::Delete)
         || context.locator != command.locator
         || context.body_hash != expected_body
         || context.authority_set_hash != authority_set_hash(None)
         || context.control_anchor.is_some()
         || context.object_kind != ObjectKind::Head
         || context.expected_manifest.is_none()
+        || context.requested_expiry != Timestamp::EPOCH
+        || context.key_epoch != 0
         || command.manifest.total_targets > fubix_proto::wire::MAX_PURGE_TOTAL_TARGETS
         || command.manifest.batch_count > fubix_proto::wire::MAX_PURGE_BATCHES
         || command.manifest.batch_count != expected_batches
         || !ordered
         || command.targets.contains(&command.locator)
-        || !chunk_shape
+        || command.batch_index != 0
+        || !command.finalize
+        || !purge_shape
         || !delete_shape
     {
         let outcome = remember(txn, &idempotency, now, Outcome::Unavailable)?;
@@ -3304,7 +3717,7 @@ pub(crate) fn authorize_purge(
     let outcome = if let Some(record) = load(txn, command.locator)?
         && record.kind == ObjectKind::Head
         && !record.is_expired(now)
-        && (!record.deleting || context.operation == Operation::Delete)
+        && !record.deleting
         && context.expected_generation == record.generation
         && load_sealed(txn, command.locator)?.is_some_and(|sealed| {
             sealed
@@ -3315,62 +3728,104 @@ pub(crate) fn authorize_purge(
         })
         && authorize(&record.authorities, &command.request, required, now).is_some()
     {
-        let mut authorization = if context.operation == Operation::Delete {
-            register_purge_record(
-                txn,
-                command,
-                request_commitment,
-                record.absolute_max_expiry,
-                true,
-            )?
-        } else if command.finalize {
-            if purge_manifest_complete(txn, command)? {
-                register_purge_record(
-                    txn,
-                    command,
-                    request_commitment,
-                    record.absolute_max_expiry,
-                    true,
-                )?
-            } else {
-                None
-            }
+        let inventory = indexed_children(txn, command.locator)?;
+        let inventory_targets: Vec<Locator> = inventory.iter().map(|(child, _)| *child).collect();
+        let targets = if context.operation == Operation::Delete {
+            inventory_targets
+        } else if command.targets.iter().all(|target| {
+            inventory
+                .binary_search_by_key(target, |(child, _)| *child)
+                .is_ok()
+        }) {
+            command.targets.clone()
         } else {
-            register_purge_record(
-                txn,
-                command,
-                request_commitment,
-                record.absolute_max_expiry,
-                false,
-            )?
+            Vec::new()
         };
-        if let Some(mut authorized) = authorization.take() {
+        let purge_ready = context.operation == Operation::Delete
+            || (record.pending_child_objects == 0
+                && record.pending_child_bytes == 0
+                && !has_inflight_head_mutation(
+                    txn,
+                    command.locator,
+                    &inventory,
+                    &command.targets,
+                )?);
+        if (context.operation == Operation::Delete || !targets.is_empty()) && purge_ready {
+            // Pending child authorizations are part of Delete's frozen
+            // inventory. Retire their anchor-side reservations now; the
+            // target-side operation will durably fence their locators.
             if context.operation == Operation::Delete {
-                let inventory = indexed_children(txn, command.locator)?;
-                authorized.targets = inventory.iter().map(|(child, _)| *child).collect();
                 for (child, indexed) in inventory.iter().copied() {
                     if indexed.state != ChildPersistence::Persisted {
                         cancel_pending_child(txn, command.locator, child, indexed)?;
                     }
                 }
-                let key = purge_batch_key(
-                    command.locator,
-                    command.manifest.operation_id,
-                    command.batch_index,
-                );
-                txn.open_table(PURGE_BATCH)?
-                    .insert(&key, authorized.to_canonical().as_slice())?;
-                let Some(mut current) = load(txn, command.locator)? else {
-                    return Err(StoreError::Corrupt {
-                        context: "delete anchor disappeared during authorization",
-                    });
-                };
-                current.deleting = true;
-                txn.open_table(META)?.insert(
-                    command.locator.as_bytes(),
-                    current.to_canonical().as_slice(),
-                )?;
             }
+            let expected_manifest = context.expected_manifest.ok_or(StoreError::Corrupt {
+                context: "authorized destructive request has no Head manifest",
+            })?;
+            let predecessor = load_sealed(txn, command.locator)?
+                .and_then(|sealed| sealed.header.head_manifest)
+                .ok_or(StoreError::Corrupt {
+                    context: "authorized destructive request lost its Head manifest",
+                })?;
+            let authorizing_authority =
+                record
+                    .authority(context.grant_id)
+                    .copied()
+                    .ok_or(StoreError::Corrupt {
+                        context: "authorized destructive request lost its signing authority",
+                    })?;
+            let canonical_begin_request = PurgeRequest {
+                request: command.request,
+                targets: command.targets.clone(),
+                manifest: command.manifest,
+                batch_index: command.batch_index,
+                finalize: command.finalize,
+            }
+            .to_canonical();
+            let authorized = PurgeOperationRecord {
+                operation: context.operation,
+                expected_generation: context.expected_generation,
+                expected_manifest,
+                manifest: command.manifest,
+                batch_index: 0,
+                finalize: true,
+                targets,
+                request_commitment,
+                authorized_at: now,
+                absolute_max_expiry: record.absolute_max_expiry,
+                completed: false,
+                terminal: false,
+                expires_at: record.absolute_max_expiry,
+                next_index: 0,
+                removed_count: 0,
+                missing_count: 0,
+                canonical_begin_request,
+                predecessor_authority_commitment: predecessor.authority_commitment,
+                authorizing_authority: Some(authorizing_authority),
+            };
+            let key = purge_batch_key(command.locator, command.manifest.operation_id, 0);
+            if txn.open_table(PURGE_BATCH)?.get(&key)?.is_some() {
+                return Ok(AuthorizedPurge {
+                    outcome: Outcome::Unavailable,
+                    execution: None,
+                });
+            }
+            txn.open_table(PURGE_BATCH)?
+                .insert(&key, authorized.to_canonical().as_slice())?;
+            txn.open_table(PURGE_BATCH_EXPIRY)?
+                .insert(&purge_batch_expiry_key(authorized.expires_at, key), ())?;
+            let Some(mut current) = load(txn, command.locator)? else {
+                return Err(StoreError::Corrupt {
+                    context: "destructive anchor disappeared during authorization",
+                });
+            };
+            current.deleting = true;
+            txn.open_table(META)?.insert(
+                command.locator.as_bytes(),
+                current.to_canonical().as_slice(),
+            )?;
             execution = Some(authorized.execution(command.locator));
             Outcome::Accepted {
                 generation: record.generation,
@@ -3396,7 +3851,7 @@ fn load_purge_record(
     anchor: Locator,
     manifest: PurgeManifest,
     batch_index: u32,
-) -> Result<Option<PurgeBatchRecord>> {
+) -> Result<Option<PurgeOperationRecord>> {
     let key = purge_batch_key(anchor, manifest.operation_id, batch_index);
     txn.open_table(PURGE_BATCH)?
         .get(&key)?
@@ -3404,164 +3859,258 @@ fn load_purge_record(
         .transpose()
 }
 
-fn register_purge_record(
+fn terminalize_delete(
     txn: &WriteTransaction,
-    command: &PurgeCommand,
-    request_commitment: Digest,
-    absolute_max_expiry: Timestamp,
-    completed: bool,
-) -> Result<Option<PurgeBatchRecord>> {
-    let key = purge_batch_key(
-        command.locator,
-        command.manifest.operation_id,
-        command.batch_index,
-    );
-    let Some(expected_manifest) = command.request.context.expected_manifest else {
-        return Ok(None);
-    };
-    let expected = PurgeBatchRecord {
-        operation: command.request.context.operation,
-        expected_generation: command.request.context.expected_generation,
-        expected_manifest,
-        manifest: command.manifest,
-        batch_index: command.batch_index,
-        finalize: command.finalize,
-        targets: command.targets.clone(),
-        request_commitment,
-        authorized_at: command.now,
-        absolute_max_expiry,
-        completed,
-        terminal: false,
-        // Exact destructive resumptions must outlive any client journal. The
-        // immutable Drop lifetime is the finite upper bound for both.
-        expires_at: absolute_max_expiry,
-    };
-    let mut table = txn.open_table(PURGE_BATCH)?;
-    if let Some(stored) = table.get(&key)? {
-        let existing: PurgeBatchRecord = decode(stored.value(), "purge batch")?;
-        let same = existing.operation == expected.operation
-            && existing.expected_generation == expected.expected_generation
-            && existing.expected_manifest == expected.expected_manifest
-            && existing.manifest == expected.manifest
-            && existing.batch_index == expected.batch_index
-            && existing.finalize == expected.finalize
-            && existing.targets == expected.targets
-            && existing.request_commitment == expected.request_commitment
-            && existing.absolute_max_expiry == expected.absolute_max_expiry;
-        return Ok(same.then_some(existing));
+    anchor_locator: Locator,
+    operation: &PurgeOperationRecord,
+) -> Result<()> {
+    let head = load(txn, anchor_locator)?.ok_or(StoreError::Corrupt {
+        context: "Delete anchor disappeared before terminalization",
+    })?;
+    if head.kind != ObjectKind::Head
+        || head.generation != operation.expected_generation
+        || !head.deleting
+        || head.child_objects != 0
+        || head.pending_child_objects != 0
+        || head.child_bytes != 0
+        || head.pending_child_bytes != 0
+        || !indexed_children(txn, anchor_locator)?.is_empty()
+        || !load_sealed(txn, anchor_locator)?.is_some_and(|sealed| {
+            sealed
+                .header
+                .head_manifest
+                .map(|manifest| manifest.commitment())
+                == Some(operation.expected_manifest)
+        })
+    {
+        return Err(StoreError::Corrupt {
+            context: "Delete anchor changed after its atomic freeze",
+        });
     }
-    table.insert(&key, expected.to_canonical().as_slice())?;
-    drop(table);
-    txn.open_table(PURGE_BATCH_EXPIRY)?
-        .insert(&purge_batch_expiry_key(expected.expires_at, key), ())?;
-    Ok(Some(expected))
+    clear_anchor_auxiliary(txn, anchor_locator)?;
+    bury(
+        txn,
+        anchor_locator,
+        &head,
+        operation.authorized_at,
+        Burial::Deleted,
+    )?;
+    let receipt = operation.receipt(anchor_locator);
+    let mut tombstones = txn.open_table(TOMB)?;
+    let mut tombstone = tombstones
+        .get(anchor_locator.as_bytes())?
+        .map(|stored| decode::<Tombstone>(stored.value(), "terminal Delete tombstone"))
+        .transpose()?
+        .ok_or(StoreError::Corrupt {
+            context: "terminal Delete has no Head tombstone",
+        })?;
+    tombstone.terminal_commitment = Some(receipt.commitment());
+    tombstones.insert(
+        anchor_locator.as_bytes(),
+        tombstone.to_canonical().as_slice(),
+    )?;
+    Ok(())
 }
 
-fn purge_manifest_complete(txn: &WriteTransaction, command: &PurgeCommand) -> Result<bool> {
-    let table = txn.open_table(PURGE_BATCH)?;
-    let mut all_targets = Vec::with_capacity(command.manifest.total_targets as usize);
-    for batch_index in 0..command.manifest.batch_count {
-        let key = purge_batch_key(command.locator, command.manifest.operation_id, batch_index);
-        let Some(stored) = table.get(&key)? else {
-            return Ok(false);
-        };
-        let batch: PurgeBatchRecord = decode(stored.value(), "purge batch")?;
-        if !batch.completed
-            || batch.operation != command.request.context.operation
-            || batch.expected_generation != command.request.context.expected_generation
-            || Some(batch.expected_manifest) != command.request.context.expected_manifest
-            || batch.manifest != command.manifest
-            || batch.batch_index != batch_index
-            || batch.finalize
-        {
-            return Ok(false);
-        }
-        all_targets.extend(batch.targets);
-    }
-    Ok(all_targets.len() == command.manifest.total_targets as usize
-        && all_targets.windows(2).all(|pair| pair[0] < pair[1])
-        && purge_target_set_hash(&all_targets) == command.manifest.target_set_hash)
-}
-
-/// Marks a fully accounted child chunk durable on the anchor shard.
+/// Advances one server-derived batch and atomically terminalizes the operation
+/// when its authoritative inventory is exhausted.
 pub(crate) fn complete_purge_batch(
     txn: &WriteTransaction,
     execution: &PurgeExecution,
+    targets: &[Locator],
+    removed_count: u32,
+    missing_count: u32,
 ) -> Result<bool> {
-    if execution.finalize {
+    let Some(processed) = removed_count.checked_add(missing_count) else {
         return Ok(false);
-    }
-    let key = purge_batch_key(
-        execution.anchor,
-        execution.manifest.operation_id,
-        execution.batch_index,
-    );
+    };
+    let key = purge_batch_key(execution.anchor, execution.manifest.operation_id, 0);
     let mut table = txn.open_table(PURGE_BATCH)?;
-    let mut batch: PurgeBatchRecord = {
+    let mut record: PurgeOperationRecord = {
         let Some(stored) = table.get(&key)? else {
             return Ok(false);
         };
-        decode(stored.value(), "purge batch")?
+        decode(stored.value(), "purge operation")?
     };
-    if !batch.matches_execution(execution) {
+    let start = record.next_index as usize;
+    let end = start.saturating_add(targets.len());
+    if record.terminal
+        || !record.matches_execution(execution)
+        || !purge_anchor_state_valid(txn, execution.anchor, &record)?
+        || (targets.is_empty() && !record.targets.is_empty())
+        || targets.len() > fubix_proto::wire::MAX_PURGE_TARGETS
+        || processed as usize != targets.len()
+        || record.targets.get(start..end) != Some(targets)
+    {
         return Ok(false);
     }
-    batch.completed = true;
-    table.insert(&key, batch.to_canonical().as_slice())?;
-    Ok(true)
-}
-
-/// Marks the exact finalizer terminal only after all destructive effects have
-/// committed. Records survive through the Drop's immutable lifetime so a local
-/// crash journal can always replay the exact signed request.
-pub(crate) fn finish_purge(txn: &WriteTransaction, execution: &PurgeExecution) -> Result<bool> {
-    if !execution.finalize {
-        return Ok(false);
-    }
-    let key = purge_batch_key(
-        execution.anchor,
-        execution.manifest.operation_id,
-        execution.batch_index,
-    );
-    let mut table = txn.open_table(PURGE_BATCH)?;
-    let mut record: PurgeBatchRecord = {
-        let Some(stored) = table.get(&key)? else {
-            return Ok(false);
-        };
-        decode(stored.value(), "purge finalizer")?
-    };
-    if !record.completed || !record.matches_execution(execution) {
-        return Ok(false);
-    }
-    let receipt = record.receipt(execution.anchor);
-    if execution.operation == Operation::Delete {
-        let mut tombstones = txn.open_table(TOMB)?;
-        let mut tombstone: Tombstone = {
-            let Some(stored) = tombstones.get(execution.anchor.as_bytes())? else {
+    account_purged_children(txn, execution.anchor, targets)?;
+    record.next_index = u32::try_from(end).map_err(|_| StoreError::Corrupt {
+        context: "purge progress exceeds u32",
+    })?;
+    record.removed_count =
+        record
+            .removed_count
+            .checked_add(removed_count)
+            .ok_or(StoreError::Corrupt {
+                context: "purge removed count overflow",
+            })?;
+    record.missing_count =
+        record
+            .missing_count
+            .checked_add(missing_count)
+            .ok_or(StoreError::Corrupt {
+                context: "purge missing count overflow",
+            })?;
+    if end == record.targets.len() {
+        record.completed = true;
+        record.terminal = true;
+        if record.operation == Operation::Delete {
+            terminalize_delete(txn, execution.anchor, &record)?;
+        } else {
+            let Some(mut anchor) = load(txn, execution.anchor)? else {
                 return Ok(false);
             };
-            decode(stored.value(), "delete tombstone")?
-        };
-        if tombstone.cause != Burial::Deleted
-            || tombstone.absolute_max_expiry != execution.absolute_max_expiry
-            || tombstone
-                .terminal_commitment
-                .is_some_and(|commitment| commitment != receipt.commitment())
-        {
-            return Ok(false);
+            if !anchor.deleting || anchor.generation != record.expected_generation {
+                return Ok(false);
+            }
+            anchor.deleting = false;
+            txn.open_table(META)?.insert(
+                execution.anchor.as_bytes(),
+                anchor.to_canonical().as_slice(),
+            )?;
         }
-        tombstone.terminal_commitment = Some(receipt.commitment());
-        tombstones.insert(
-            execution.anchor.as_bytes(),
-            tombstone.to_canonical().as_slice(),
-        )?;
     }
-    record.terminal = true;
     table.insert(&key, record.to_canonical().as_slice())?;
     Ok(true)
 }
 
-/// Removes an already-authorized chunk, accepting only objects cryptographically
+/// Authoritative result of one target-shard operation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PurgeTargetReport {
+    pub(crate) removed_count: u32,
+    pub(crate) missing_count: u32,
+}
+
+impl PurgeTargetReport {
+    pub(crate) fn merge(&mut self, other: Self) -> Result<()> {
+        self.removed_count =
+            self.removed_count
+                .checked_add(other.removed_count)
+                .ok_or(StoreError::Corrupt {
+                    context: "purge removed count overflow",
+                })?;
+        self.missing_count =
+            self.missing_count
+                .checked_add(other.missing_count)
+                .ok_or(StoreError::Corrupt {
+                    context: "purge missing count overflow",
+                })?;
+        Ok(())
+    }
+}
+
+/// Removes a server-derived operation batch and atomically records each
+/// target's disposition on the target shard.
+///
+/// If the process dies after this commit but before anchor progress advances,
+/// replay reads these dispositions and returns byte-for-byte identical counts.
+pub(crate) fn purge_operation_targets(
+    txn: &WriteTransaction,
+    anchor: Locator,
+    operation_id: RequestNonce,
+    targets: &[Locator],
+    now: Timestamp,
+    cause: Burial,
+    absolute_max_expiry: Timestamp,
+) -> Result<PurgeTargetReport> {
+    if !matches!(cause, Burial::Purged | Burial::Deleted) {
+        return Err(StoreError::Config("invalid destructive operation cause"));
+    }
+    let mut report = PurgeTargetReport::default();
+    for locator in targets {
+        let disposition_key = purge_disposition_key(anchor, operation_id, *locator);
+        if let Some(stored) = txn.open_table(PURGE_DISPOSITION)?.get(&disposition_key)? {
+            match stored.value() {
+                1 => report.removed_count = report.removed_count.saturating_add(1),
+                2 => report.missing_count = report.missing_count.saturating_add(1),
+                _ => {
+                    return Err(StoreError::Corrupt {
+                        context: "invalid purge target disposition",
+                    });
+                }
+            }
+            continue;
+        }
+
+        let removed = if let Some(record) = load(txn, *locator)? {
+            if record.control_anchor != Some(anchor) {
+                if cause == Burial::Purged {
+                    return Err(StoreError::Corrupt {
+                        context: "authorized purge target lost its control-anchor binding",
+                    });
+                }
+                false
+            } else if record.absolute_max_expiry != absolute_max_expiry {
+                return Err(StoreError::Corrupt {
+                    context: "purge target lifetime differs from its anchor",
+                });
+            } else {
+                bury(txn, *locator, &record, now, cause)?;
+                true
+            }
+        } else {
+            // Membership was frozen and authenticated on the anchor shard.
+            // Absence can result from expiry, an earlier authorized purge, or
+            // a tombstone reaching its boundary while this operation was
+            // offline; it is durably accounted as Missing rather than guessed.
+            false
+        };
+
+        if cause == Burial::Deleted {
+            if now.is_at_or_after(absolute_max_expiry) {
+                return Err(StoreError::Corrupt {
+                    context: "Delete resumed after its immutable lifetime boundary",
+                });
+            }
+            fence_child_authorization(txn, anchor, *locator, absolute_max_expiry)?;
+            if !removed && txn.open_table(TOMB)?.get(locator.as_bytes())?.is_none() {
+                let tombstone = Tombstone {
+                    absolute_max_expiry,
+                    buried_at: now.coarse(),
+                    cause,
+                    control_anchor: Some(anchor),
+                    terminal_commitment: None,
+                };
+                txn.open_table(TOMB)?
+                    .insert(locator.as_bytes(), tombstone.to_canonical().as_slice())?;
+                txn.open_table(TOMB_EXPIRY)?
+                    .insert(&expiry_key(absolute_max_expiry, *locator), ())?;
+            }
+        }
+
+        let disposition = if removed { 1 } else { 2 };
+        txn.open_table(PURGE_DISPOSITION)?
+            .insert(&disposition_key, disposition)?;
+        if removed {
+            report.removed_count = report.removed_count.saturating_add(1);
+        } else {
+            report.missing_count = report.missing_count.saturating_add(1);
+        }
+    }
+    // Dispositions live on target shards, while the operation record lives on
+    // the anchor shard. Give every participating shard its own durable cleanup
+    // index. Store::collect resumes all nonterminal operations before any
+    // shard processes this boundary, so cursor-lag replay remains exact.
+    let operation_key = purge_batch_key(anchor, operation_id, 0);
+    txn.open_table(PURGE_BATCH_EXPIRY)?.insert(
+        &purge_batch_expiry_key(absolute_max_expiry, operation_key),
+        (),
+    )?;
+    Ok(report)
+}
+
+/// Removes an already-authorized bounded target set, accepting only objects cryptographically
 /// registered under the authorized Head anchor. Tombstones retain that binding,
 /// which makes retries both idempotent and fully accounted.
 pub(crate) fn purge_targets(
@@ -3740,60 +4289,6 @@ fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()>
     Ok(())
 }
 
-/// Removes a Delete operation's Head only if it is still the generation that
-/// authorized the manifest.
-pub(crate) fn finalize_delete(txn: &WriteTransaction, execution: &PurgeExecution) -> Result<bool> {
-    let authorization = load_purge_record(
-        txn,
-        execution.anchor,
-        execution.manifest,
-        execution.batch_index,
-    )?;
-    if execution.operation != Operation::Delete
-        || !execution.finalize
-        || !authorization
-            .is_some_and(|record| record.completed && record.matches_execution(execution))
-    {
-        return Ok(false);
-    }
-
-    let Some(record) = load(txn, execution.anchor)? else {
-        let table = txn.open_table(TOMB)?;
-        let Some(stored) = table.get(execution.anchor.as_bytes())? else {
-            return Ok(false);
-        };
-        let tombstone: Tombstone = decode(stored.value(), "tombstone")?;
-        return Ok(tombstone.cause == Burial::Deleted);
-    };
-    if record.kind != ObjectKind::Head
-        || record.generation != execution.expected_generation
-        || !record.deleting
-        || record.child_objects != 0
-        || record.pending_child_objects != 0
-        || record.child_bytes != 0
-        || record.pending_child_bytes != 0
-        || !indexed_children(txn, execution.anchor)?.is_empty()
-        || !load_sealed(txn, execution.anchor)?.is_some_and(|sealed| {
-            sealed
-                .header
-                .head_manifest
-                .map(|manifest| manifest.commitment())
-                == Some(execution.expected_manifest)
-        })
-    {
-        return Ok(false);
-    }
-    clear_anchor_auxiliary(txn, execution.anchor)?;
-    bury(
-        txn,
-        execution.anchor,
-        &record,
-        execution.authorized_at,
-        Burial::Deleted,
-    )?;
-    Ok(true)
-}
-
 /// Durable follow-up needed before an expired unconfirmed child reservation can
 /// leave the authoritative Head inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3818,7 +4313,7 @@ pub struct CollectReport {
     pub child_permits_reclaimed: usize,
     /// Expired one-use Invitation claims that were reclaimed.
     pub invitation_claims_reclaimed: usize,
-    /// Abandoned purge-manifest batches that were reclaimed.
+    /// Terminal destructive-operation or target-disposition records reclaimed.
     pub purge_batches_reclaimed: usize,
     /// Whether the budget was exhausted, meaning more work remains.
     pub more_work: bool,
@@ -3894,6 +4389,12 @@ pub(crate) fn collect(
     for key in due {
         let locator = locator_from_index_key(&key)?;
         if let Some(record) = load(txn, locator)? {
+            // A destructive operation owns this anchor until it terminalizes.
+            // Expiry cannot tear down the freeze or mutate its inventory.
+            if record.deleting {
+                report.more_work = true;
+                continue;
+            }
             if record.kind == ObjectKind::Head {
                 clear_anchor_auxiliary(txn, locator)?;
             }
@@ -4107,6 +4608,10 @@ pub(crate) fn collect(
             .transpose()?
             .filter(|permit| permit.permit_expiry == expiry && now.is_at_or_after(expiry));
         if let Some(mut permit) = stale_permit {
+            if load(txn, permit.anchor)?.is_some_and(|anchor| anchor.deleting) {
+                report.more_work = true;
+                continue;
+            }
             release_transition_reservation(
                 txn,
                 RequestNonce::from_bytes(permit_key[32..].try_into().map_err(|_| {
@@ -4180,7 +4685,8 @@ pub(crate) fn collect(
         txn.open_table(CHILD_PERMIT_EXPIRY)?.remove(&key)?;
     }
 
-    // Abandoned purge manifests past their replay window.
+    // Terminal purge proofs past the immutable Drop lifetime. Nonterminal
+    // operations are never expired out from under their anchor freeze.
     let mut purge_horizon = [0u8; 60];
     purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
     let abandoned: Vec<[u8; 60]> = {
@@ -4199,9 +4705,38 @@ pub(crate) fn collect(
         .map_err(|_| StoreError::Corrupt {
             context: "purge expiry index key",
         })?;
-        txn.open_table(PURGE_BATCH)?.remove(&batch_key)?;
-        txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
-        report.purge_batches_reclaimed = report.purge_batches_reclaimed.saturating_add(1);
+        let record = txn
+            .open_table(PURGE_BATCH)?
+            .get(&batch_key)?
+            .map(|stored| decode::<PurgeOperationRecord>(stored.value(), "purge operation"))
+            .transpose()?;
+        let terminal = if let Some(record) = record {
+            let anchor = Locator::from_slice(&batch_key[..32]).ok_or(StoreError::Corrupt {
+                context: "purge operation anchor key",
+            })?;
+            if batch_key[32..48] != *record.manifest.operation_id.as_bytes()
+                || batch_key[48..] != 0u32.to_be_bytes()
+                || !purge_record_is_executable(anchor, &record)
+                || (!record.terminal && !purge_anchor_state_valid(txn, anchor, &record)?)
+            {
+                return Err(StoreError::Corrupt {
+                    context: "purge operation is malformed at collection boundary",
+                });
+            }
+            record.terminal
+        } else {
+            // A target shard stores only dispositions plus this expiry index;
+            // the authoritative operation record belongs to the anchor shard.
+            true
+        };
+        if terminal {
+            clear_purge_dispositions(txn, &batch_key)?;
+            txn.open_table(PURGE_BATCH)?.remove(&batch_key)?;
+            txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
+            report.purge_batches_reclaimed = report.purge_batches_reclaimed.saturating_add(1);
+        } else {
+            report.more_work = true;
+        }
     }
 
     Ok(report)
@@ -4344,11 +4879,13 @@ pub(crate) fn initialize(txn: &WriteTransaction) -> Result<()> {
     txn.open_table(INVITATION_CLAIM_EXPIRY)?;
     txn.open_table(PURGE_BATCH)?;
     txn.open_table(PURGE_BATCH_EXPIRY)?;
+    txn.open_table(PURGE_DISPOSITION)?;
     let populated = txn.open_table(META)?.len()? > 0
         || txn.open_table(DATA)?.len()? > 0
         || txn.open_table(TOMB)?.len()? > 0
         || txn.open_table(CHILD_FENCE)?.len()? > 0
-        || txn.open_table(PURGE_BATCH)?.len()? > 0;
+        || txn.open_table(PURGE_BATCH)?.len()? > 0
+        || txn.open_table(PURGE_DISPOSITION)?.len()? > 0;
     let mut schema = txn.open_table(SCHEMA)?;
     let stored_schema = schema.get(&0)?.map(|version| version.value());
     match stored_schema {
@@ -4395,8 +4932,11 @@ pub(crate) fn fetch(
 mod tests {
     use super::*;
     use fubix_proto::ids::DropScope;
-    use fubix_proto::objects::TransitionRef;
-    use fubix_proto::suite::Version;
+    use fubix_proto::objects::{
+        AttributionMode, Discriminator, HeadChange, HeadCiphertexts, ObjectHeader, TransitionRef,
+    };
+    use fubix_proto::suite::{PROTOCOL_VERSION, Version};
+    use fubix_proto::wire::RequestContext;
     use redb::Database;
 
     fn quota_record() -> ObjectRecord {
@@ -4450,6 +4990,146 @@ mod tests {
                 fubix_proto::objects::GrantQuota::FAIR
             },
             revoked: false,
+        }
+    }
+
+    fn sealed_quota_head(record: &ObjectRecord) -> (Vec<u8>, Digest, Digest) {
+        let cell = |marker: u8| {
+            let mut bytes = vec![marker; fubix_proto::crypto::aead::OVERHEAD];
+            bytes[0] = fubix_proto::crypto::aead::ENVELOPE_VERSION;
+            bytes
+        };
+        let digest_cell = |digest: Digest| {
+            let mut bytes = vec![0; fubix_proto::crypto::aead::OVERHEAD];
+            bytes[0] = fubix_proto::crypto::aead::ENVELOPE_VERSION;
+            bytes[1..33].copy_from_slice(digest.as_bytes());
+            bytes
+        };
+        let selection = Digest::from_bytes([0x72; 32]);
+        let grants = Digest::from_bytes([0x73; 32]);
+        let cells = HeadCiphertexts {
+            selected_heads: vec![selection],
+            visibility_tip: None,
+            generation: {
+                let mut bytes = cell(8);
+                bytes[1..9].copy_from_slice(&record.generation.to_be_bytes());
+                bytes
+            },
+            immutable: cell(1),
+            selection: digest_cell(selection),
+            visibility: cell(3),
+            epoch: cell(4),
+            expiry: {
+                let mut bytes = cell(5);
+                bytes[1..9].copy_from_slice(&record.expiry.as_secs().to_be_bytes());
+                bytes
+            },
+            grants: digest_cell(grants),
+            witness: cell(7),
+            bindings: (0..8).map(|index| cell(20 + index)).collect(),
+        };
+        let signer = fubix_proto::crypto::SigningKey::from_seed(
+            &fubix_proto::crypto::SymmetricKey::new([0x71; 32]),
+        );
+        let manifest = cells.sign_manifest(
+            DropScope::from_bytes([0x74; 16]),
+            Version::CURRENT,
+            AttributionMode::Audit,
+            record.generation,
+            None,
+            HeadChange::Genesis,
+            RequestNonce::from_bytes([0x75; 16]),
+            None,
+            0,
+            0,
+            0,
+            0,
+            record.expiry,
+            record.absolute_max_expiry,
+            None,
+            None,
+            fubix_proto::wire::canonical_authority_set_hash(&[quota_authority(true)]),
+            ROOT_GRANT_ID,
+            &signer,
+        );
+        let expected_manifest = manifest.commitment();
+        let predecessor_authority_commitment = manifest.authority_commitment;
+        let sealed = SealedObject {
+            header: ObjectHeader::new(
+                Version::CURRENT,
+                ObjectKind::Head,
+                0,
+                Discriminator::from_generation(record.generation),
+            )
+            .with_head_manifest(manifest),
+            ciphertext: cells.to_canonical(),
+        }
+        .to_canonical();
+        (sealed, expected_manifest, predecessor_authority_commitment)
+    }
+
+    fn test_purge_record(
+        anchor: Locator,
+        record: &ObjectRecord,
+        targets: Vec<Locator>,
+        operation_id: RequestNonce,
+        expected_manifest: Digest,
+        predecessor_authority_commitment: Digest,
+    ) -> PurgeOperationRecord {
+        let signer = fubix_proto::crypto::SigningKey::from_seed(
+            &fubix_proto::crypto::SymmetricKey::new([0x71; 32]),
+        );
+        let manifest = PurgeManifest {
+            operation_id,
+            target_set_hash: purge_target_set_hash(&targets),
+            total_targets: u32::try_from(targets.len()).unwrap(),
+            batch_count: u32::try_from(
+                targets.len().div_ceil(fubix_proto::wire::MAX_PURGE_TARGETS),
+            )
+            .unwrap(),
+        };
+        let context = fubix_proto::wire::RequestContext {
+            protocol_version: PROTOCOL_VERSION,
+            operation: Operation::Purge,
+            locator: anchor,
+            expected_generation: record.generation,
+            request_nonce: RequestNonce::from_bytes([0x76; 16]),
+            body_hash: body_hash(&fubix_proto::wire::purge_body(&manifest, 0, true, &targets)),
+            authority_set_hash: authority_set_hash(None),
+            requested_expiry: Timestamp::EPOCH,
+            grant_id: ROOT_GRANT_ID,
+            key_epoch: 0,
+            control_anchor: None,
+            expected_manifest: Some(expected_manifest),
+            object_kind: ObjectKind::Head,
+        };
+        let begin = PurgeRequest {
+            request: context.sign(&signer),
+            targets: targets.clone(),
+            manifest,
+            batch_index: 0,
+            finalize: true,
+        };
+        PurgeOperationRecord {
+            operation: Operation::Purge,
+            expected_generation: record.generation,
+            expected_manifest,
+            manifest,
+            batch_index: 0,
+            finalize: true,
+            targets,
+            request_commitment: destructive_request_commitment(&begin),
+            authorized_at: record.created_at,
+            absolute_max_expiry: record.absolute_max_expiry,
+            completed: false,
+            terminal: false,
+            expires_at: record.absolute_max_expiry,
+            next_index: 0,
+            removed_count: 0,
+            missing_count: 0,
+            canonical_begin_request: begin.to_canonical(),
+            predecessor_authority_commitment,
+            authorizing_authority: Some(quota_authority(true)),
         }
     }
 
@@ -5057,6 +5737,377 @@ mod tests {
         assert_eq!(report.objects_expired, 1);
         assert_eq!(txn.open_table(CHILD_INDEX).unwrap().len().unwrap(), 0);
         assert_eq!(txn.open_table(GRANT_USAGE).unwrap().len().unwrap(), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the crash-boundary fixture makes every durable table transition explicit"
+    )]
+    fn frozen_purge_replays_target_disposition_after_cursor_lag() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("purge-resume.redb");
+        let database = Database::create(&database_path).unwrap();
+        let anchor = Locator::from_bytes([0x61; 32]);
+        let child = Locator::from_bytes([0x62; 32]);
+        let missing = Locator::from_bytes([0x63; 32]);
+        let operation_id = RequestNonce::from_bytes([0x63; 16]);
+        let grant = GrantId::from_bytes([0x64; 16]);
+        let permit_nonce = RequestNonce::from_bytes([0x65; 16]);
+        let mut head = quota_record();
+        head.deleting = true;
+        head.child_objects = 2;
+        head.child_bytes = 14;
+        head.authorities = vec![quota_authority(true)];
+        let (sealed_head, expected_manifest, predecessor_authority_commitment) =
+            sealed_quota_head(&head);
+        let mut child_record = quota_record();
+        child_record.kind = ObjectKind::Revision;
+        child_record.control_anchor = Some(anchor);
+        child_record.payload_len = 7;
+        child_record.expiry = head.absolute_max_expiry;
+        child_record.absolute_max_expiry = head.absolute_max_expiry;
+        let targets = vec![child, missing];
+        let operation = test_purge_record(
+            anchor,
+            &head,
+            targets.clone(),
+            operation_id,
+            expected_manifest,
+            predecessor_authority_commitment,
+        );
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), head.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), sealed_head.as_slice())
+            .unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(child.as_bytes(), child_record.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(child.as_bytes(), &[2u8; 7][..])
+            .unwrap();
+        txn.open_table(EXPIRY)
+            .unwrap()
+            .insert(&expiry_key(child_record.expiry, child), ())
+            .unwrap();
+        txn.open_table(CHILD_INDEX)
+            .unwrap()
+            .insert(
+                &child_permit_locator_key(anchor, child),
+                ChildIndexRecord {
+                    grant_id: grant,
+                    budget_grant_id: grant,
+                    kind: ObjectKind::Revision,
+                    payload_len: 7,
+                    permit_nonce,
+                    permit_expiry: head.expiry,
+                    state: ChildPersistence::Persisted,
+                    selection_lineage: 0,
+                }
+                .to_canonical()
+                .as_slice(),
+            )
+            .unwrap();
+        txn.open_table(CHILD_INDEX)
+            .unwrap()
+            .insert(
+                &child_permit_locator_key(anchor, missing),
+                ChildIndexRecord {
+                    grant_id: grant,
+                    budget_grant_id: grant,
+                    kind: ObjectKind::Revision,
+                    payload_len: 7,
+                    permit_nonce: RequestNonce::from_bytes([0x66; 16]),
+                    permit_expiry: head.expiry,
+                    state: ChildPersistence::Persisted,
+                    selection_lineage: 0,
+                }
+                .to_canonical()
+                .as_slice(),
+            )
+            .unwrap();
+        let operation_key = purge_batch_key(anchor, operation_id, 0);
+        let mut tampered_operation = operation.clone();
+        tampered_operation.predecessor_authority_commitment = Digest::from_bytes([0x67; 32]);
+        txn.open_table(PURGE_BATCH)
+            .unwrap()
+            .insert(&operation_key, tampered_operation.to_canonical().as_slice())
+            .unwrap();
+        assert!(matches!(
+            pending_purges(&txn, 8),
+            Err(StoreError::Corrupt { .. })
+        ));
+        txn.open_table(PURGE_BATCH)
+            .unwrap()
+            .insert(&operation_key, operation.to_canonical().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = database.begin_write().unwrap();
+        let first = purge_operation_targets(
+            &txn,
+            anchor,
+            operation_id,
+            &targets,
+            head.created_at,
+            Burial::Purged,
+            head.absolute_max_expiry,
+        )
+        .unwrap();
+        assert_eq!(first.removed_count, 1);
+        assert_eq!(first.missing_count, 1);
+        txn.commit().unwrap();
+
+        // Simulated process crash: target deletion committed, anchor cursor did
+        // not. The replacement process reconstructs the operation exclusively
+        // from durable state and gets the same per-target dispositions.
+        drop(database);
+        let database = Database::open(&database_path).unwrap();
+        let txn = database.begin_write().unwrap();
+        let execution = pending_purges(&txn, 8).unwrap().remove(0);
+        let replay = purge_operation_targets(
+            &txn,
+            anchor,
+            operation_id,
+            &targets,
+            head.created_at,
+            Burial::Purged,
+            head.absolute_max_expiry,
+        )
+        .unwrap();
+        assert_eq!(replay, first);
+        assert!(
+            complete_purge_batch(
+                &txn,
+                &execution,
+                &targets,
+                replay.removed_count,
+                replay.missing_count,
+            )
+            .unwrap()
+        );
+        let terminal = purge_execution(&txn, anchor, operation_id)
+            .unwrap()
+            .unwrap();
+        assert!(terminal.terminal);
+        let receipt = terminal.receipt();
+        assert!(receipt.accounting_valid());
+        assert_eq!(receipt.removed_count, 1);
+        assert_eq!(receipt.missing_count, 1);
+        assert!(!load(&txn, anchor).unwrap().unwrap().deleting);
+        assert!(indexed_children(&txn, anchor).unwrap().is_empty());
+
+        // A terminal Purge releases the Head for ordinary mutations. Its exact
+        // durable receipt must remain replayable even after the surviving Head
+        // legitimately advances beyond the frozen predecessor generation.
+        let mut advanced = load(&txn, anchor).unwrap().unwrap();
+        advanced.generation = advanced.generation.saturating_add(1);
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), advanced.to_canonical().as_slice())
+            .unwrap();
+        let replayed = purge_execution(&txn, anchor, operation_id)
+            .unwrap()
+            .unwrap();
+        assert!(replayed.terminal);
+        assert_eq!(replayed.receipt(), receipt);
+        assert!(pending_purges(&txn, 8).unwrap().is_empty());
+        txn.commit().unwrap();
+
+        let txn = database.begin_write().unwrap();
+        collect(
+            &txn,
+            head.absolute_max_expiry
+                .saturating_add(Duration::from_secs(1)),
+            16,
+        )
+        .unwrap();
+        assert_eq!(txn.open_table(PURGE_BATCH).unwrap().len().unwrap(), 0);
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+    }
+
+    #[test]
+    fn collection_never_tears_down_a_frozen_anchor() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("frozen-expiry.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x68; 32]);
+        let mut head = quota_record();
+        head.deleting = true;
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), head.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), &[1u8][..])
+            .unwrap();
+        txn.open_table(EXPIRY)
+            .unwrap()
+            .insert(&expiry_key(head.expiry, anchor), ())
+            .unwrap();
+        let report = collect(&txn, head.expiry.saturating_add(Duration::from_secs(1)), 16).unwrap();
+        assert_eq!(report.objects_expired, 0);
+        assert!(report.more_work);
+        assert!(load(&txn, anchor).unwrap().unwrap().deleting);
+        assert!(
+            txn.open_table(TOMB)
+                .unwrap()
+                .get(anchor.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn frozen_anchor_rejects_every_head_mutation_class() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("frozen-mutations.redb")).unwrap();
+        let anchor = Locator::from_bytes([0x69; 32]);
+        let signer = fubix_proto::crypto::SigningKey::from_seed(
+            &fubix_proto::crypto::SymmetricKey::new([0x6a; 32]),
+        );
+        let mut head = quota_record();
+        head.deleting = true;
+        head.authorities = vec![quota_authority(true)];
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(anchor.as_bytes(), head.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(DATA)
+            .unwrap()
+            .insert(anchor.as_bytes(), &[1u8][..])
+            .unwrap();
+
+        let operations = [
+            Operation::HeadEdit,
+            Operation::HeadMerge,
+            Operation::HeadVisibility,
+            Operation::HeadExpiry,
+            Operation::HeadRotate,
+            Operation::HeadDelegate,
+            Operation::HeadRevoke,
+            Operation::HeadWitness,
+            Operation::HeadRepair,
+            Operation::HeadHistoricalImport,
+        ];
+        for (index, operation) in operations.into_iter().enumerate() {
+            let marker = u8::try_from(index).unwrap();
+            let payload = vec![marker];
+            let context = RequestContext {
+                protocol_version: PROTOCOL_VERSION,
+                operation,
+                locator: anchor,
+                expected_generation: head.generation,
+                request_nonce: RequestNonce::from_bytes([marker + 1; 16]),
+                body_hash: body_hash(&payload),
+                authority_set_hash: authority_set_hash(None),
+                requested_expiry: head.expiry,
+                grant_id: ROOT_GRANT_ID,
+                key_epoch: 0,
+                control_anchor: None,
+                expected_manifest: Some(Digest::from_bytes([0x6b; 32])),
+                object_kind: ObjectKind::Head,
+            };
+            let outcome = compare_and_swap(
+                &txn,
+                &CasCommand {
+                    locator: anchor,
+                    payload,
+                    authorities: None,
+                    request: context.sign(&signer),
+                    now: head.created_at,
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, Outcome::Unavailable, "{operation}");
+        }
+        assert!(load(&txn, anchor).unwrap().unwrap().deleting);
+    }
+
+    #[test]
+    fn purge_progress_validation_rejects_malformed_cursors_and_manifests() {
+        let anchor = Locator::from_bytes([0x6f; 32]);
+        let targets = vec![
+            Locator::from_bytes([0x70; 32]),
+            Locator::from_bytes([0x71; 32]),
+        ];
+        let record = quota_record();
+        let valid = test_purge_record(
+            anchor,
+            &record,
+            targets,
+            RequestNonce::from_bytes([0x72; 16]),
+            Digest::from_bytes([0x73; 32]),
+            Digest::from_bytes([0x74; 32]),
+        );
+        assert!(purge_record_is_executable(anchor, &valid));
+
+        let mut malformed = Vec::new();
+        let mut candidate = valid.clone();
+        candidate.next_index = 3;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.removed_count = 1;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.targets[1] = candidate.targets[0];
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.manifest.total_targets = 1;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.manifest.batch_count = 2;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.expected_manifest = Digest::from_bytes([0x75; 32]);
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.request_commitment = Digest::from_bytes([0x76; 32]);
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.canonical_begin_request[0] ^= 0x80;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.authorizing_authority.as_mut().unwrap().rights = Rights::NONE;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.batch_index = 1;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.finalize = false;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.expires_at = candidate.authorized_at;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.authorized_at = candidate.absolute_max_expiry;
+        malformed.push(candidate);
+        let mut candidate = valid.clone();
+        candidate.completed = true;
+        malformed.push(candidate);
+        let mut candidate = valid;
+        candidate.terminal = true;
+        candidate.completed = true;
+        malformed.push(candidate);
+
+        for candidate in malformed {
+            assert!(!purge_record_is_executable(anchor, &candidate));
+        }
     }
 
     #[test]

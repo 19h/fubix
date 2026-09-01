@@ -8,7 +8,6 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use std::collections::BTreeSet;
 
 use fubix_proto::capability::Capability;
 use fubix_proto::codec::{Decode, Encode, Reader, Writer};
@@ -17,7 +16,7 @@ use fubix_proto::ids::{DropScope, RequestNonce};
 use fubix_proto::objects::{Checkpoint, ObjectKind, open_head};
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{
-    DestructiveReceipt, MAX_PURGE_BATCHES, Operation, PurgeRequest, authority_set_hash, body_hash,
+    DestructiveReceipt, MAX_PURGE_TARGETS, Operation, PurgeRequest, authority_set_hash, body_hash,
     canonical_authority_set_hash, destructive_request_commitment, purge_body,
     purge_target_set_hash,
 };
@@ -236,10 +235,10 @@ impl DestructivePhase {
     }
 }
 
-/// Crash-surviving exact request set for one purge or whole-Drop Delete.
+/// Crash-surviving exact begin command for one purge or whole-Drop Delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDestructiveOperation {
-    /// Stable multi-batch operation identity.
+    /// Stable server-owned operation identity.
     pub operation_id: RequestNonce,
     /// Purge or Delete.
     pub operation: Operation,
@@ -249,16 +248,42 @@ pub struct PendingDestructiveOperation {
     pub capability: String,
     /// Exact authenticated predecessor.
     pub predecessor: Checkpoint,
-    /// Canonical signed chunks followed by the canonical signed finalizer.
+    /// Exactly one canonical signed complete-plan command.
     pub canonical_requests: Vec<Vec<u8>>,
-    /// Exact terminal receipt expected from finalizer reconciliation.
+    /// Immutable terminal receipt identity expected during reconciliation.
     pub expected_receipt: DestructiveReceipt,
     /// Current durable phase.
     pub phase: DestructivePhase,
 }
 
 impl PendingDestructiveOperation {
-    /// Reconstructs and verifies every signed request byte before replay.
+    /// Whether this Purge is the exact destructive successor of one already
+    /// locally anchored parentless-snapshot mutation.
+    ///
+    /// Native recoverable publication can lag local anchoring. This is the only
+    /// safe journal overlap: the snapshot CAS is already authenticated and the
+    /// purge predecessor must equal its exact successor in every stable field.
+    pub fn follows_locally_anchored_snapshot(&self, mutation: &PendingMutation) -> Result<bool> {
+        self.prepared_requests()?;
+        if self.operation != Operation::Purge
+            || self.scope != mutation.scope
+            || mutation.phase != MutationPhase::LocallyAnchored
+        {
+            return Ok(false);
+        }
+        let capability = Capability::parse(&mutation.capability)?;
+        let prepared = mutation.prepared_request(&capability)?;
+        let successor = &mutation.successor;
+        Ok(
+            prepared.request().request.context.operation == Operation::HeadHistoricalImport
+                && self.predecessor.generation == successor.generation
+                && self.predecessor.manifest_digest == successor.manifest_digest
+                && self.predecessor.authority_commitment == successor.authority_commitment
+                && self.predecessor.absolute_max_expiry == successor.absolute_max_expiry,
+        )
+    }
+
+    /// Reconstructs and verifies the complete signed plan before replay.
     pub fn prepared_requests(&self) -> Result<Vec<PurgeRequest>> {
         let capability = Capability::parse(&self.capability)?;
         capability.require(self.operation.required_rights())?;
@@ -274,77 +299,77 @@ impl PendingDestructiveOperation {
                 "destructive journal identity is inconsistent".into(),
             ));
         }
-        let expected_count = usize::try_from(self.expected_receipt.manifest.batch_count)
-            .ok()
-            .and_then(|count| count.checked_add(1))
-            .ok_or_else(|| ClientError::LocalState("destructive journal is too large".into()))?;
-        if self.canonical_requests.len() != expected_count {
+        if self.canonical_requests.len() != 1 {
             return Err(ClientError::LocalState(
                 "destructive journal request count is inconsistent".into(),
             ));
         }
         let signing_key = capability.signing_key()?;
-        let mut requests = Vec::with_capacity(expected_count);
-        let mut request_nonces = BTreeSet::new();
-        let mut targets = Vec::with_capacity(
-            usize::try_from(self.expected_receipt.manifest.total_targets).unwrap_or(0),
-        );
-        for (index, canonical) in self.canonical_requests.iter().enumerate() {
-            let request = PurgeRequest::from_canonical(canonical).map_err(|_| {
-                ClientError::LocalState("destructive journal request is malformed".into())
-            })?;
-            let context = request.request.context;
-            let finalizer = index + 1 == expected_count;
-            if context.operation != self.operation
-                || context.locator != self.expected_receipt.locator
-                || context.expected_generation != self.predecessor.generation
-                || context.expected_manifest != Some(self.predecessor.manifest_digest)
-                || context.object_kind != ObjectKind::Head
-                || context.body_hash
-                    != body_hash(&purge_body(
-                        &request.manifest,
-                        request.batch_index,
-                        request.finalize,
-                        &request.targets,
-                    ))
-                || request.manifest != self.expected_receipt.manifest
-                || request.batch_index != u32::try_from(index).unwrap_or(u32::MAX)
-                || request.finalize != finalizer
-                || (finalizer && !request.targets.is_empty())
-                || (!finalizer && request.targets.is_empty())
-                || !request_nonces.insert(context.request_nonce)
-                || !request.request.verify(signing_key.verifying_key())
-            {
-                return Err(ClientError::LocalState(
-                    "destructive journal does not match its exact signed request".into(),
-                ));
-            }
-            if !finalizer {
-                targets.extend_from_slice(&request.targets);
-            }
-            requests.push(request);
-        }
-        let finalizer = requests.last().ok_or_else(|| {
-            ClientError::LocalState("destructive journal has no finalizer".into())
+        let request = PurgeRequest::from_canonical(&self.canonical_requests[0]).map_err(|_| {
+            ClientError::LocalState("destructive journal request is malformed".into())
         })?;
-        if destructive_request_commitment(finalizer) != self.expected_receipt.request_commitment {
-            return Err(ClientError::LocalState(
-                "destructive finalizer commitment does not match its receipt".into(),
-            ));
-        }
-        let manifest = self.expected_receipt.manifest;
-        if targets.len() != manifest.total_targets as usize
-            || targets.windows(2).any(|pair| pair[0] >= pair[1])
-            || purge_target_set_hash(&targets) != manifest.target_set_hash
-            || (self.operation == Operation::Delete
-                && (!targets.is_empty() || manifest.batch_count != 0))
-            || (self.operation == Operation::Purge && targets.is_empty())
+        let context = request.request.context;
+        let manifest = request.manifest;
+        let expected_batches = manifest
+            .total_targets
+            .div_ceil(u32::try_from(MAX_PURGE_TARGETS).unwrap_or(u32::MAX));
+        let target_shape = match self.operation {
+            Operation::Purge => {
+                !request.targets.is_empty()
+                    && request.targets.len() == manifest.total_targets as usize
+                    && manifest.batch_count == expected_batches
+                    && request.targets.windows(2).all(|pair| pair[0] < pair[1])
+                    && purge_target_set_hash(&request.targets) == manifest.target_set_hash
+            }
+            Operation::Delete => {
+                request.targets.is_empty()
+                    && manifest.total_targets == 0
+                    && manifest.batch_count == 0
+                    && manifest.target_set_hash == purge_target_set_hash(&[])
+            }
+            _ => false,
+        };
+        let authority = capability
+            .authority
+            .as_ref()
+            .ok_or(ClientError::Unauthorized)?;
+        if context.operation != self.operation
+            || context.locator != self.expected_receipt.locator
+            || context.expected_generation != self.predecessor.generation
+            || context.expected_manifest != Some(self.predecessor.manifest_digest)
+            || context.object_kind != ObjectKind::Head
+            || context.body_hash
+                != body_hash(&purge_body(
+                    &manifest,
+                    request.batch_index,
+                    request.finalize,
+                    &request.targets,
+                ))
+            || context.authority_set_hash != authority_set_hash(None)
+            || context.control_anchor.is_some()
+            || context.requested_expiry != Timestamp::EPOCH
+            || context.key_epoch != 0
+            || context.grant_id != authority.grant
+            || manifest != self.expected_receipt.manifest
+            || request.batch_index != 0
+            || !request.finalize
+            || !target_shape
+            || !request.request.verify(signing_key.verifying_key())
+            || self.expected_receipt.target_count != manifest.total_targets
+            || self.expected_receipt.removed_count != 0
+            || self.expected_receipt.missing_count != 0
+            || self.expected_receipt.terminal_manifest != manifest.target_set_hash
         {
             return Err(ClientError::LocalState(
-                "destructive journal target manifest is inconsistent".into(),
+                "destructive journal does not match its exact signed request".into(),
             ));
         }
-        Ok(requests)
+        if destructive_request_commitment(&request) != self.expected_receipt.request_commitment {
+            return Err(ClientError::LocalState(
+                "destructive request commitment does not match its receipt".into(),
+            ));
+        }
+        Ok(vec![request])
     }
 }
 
@@ -385,7 +410,7 @@ impl Decode for PendingDestructiveOperation {
         let predecessor = Checkpoint::decode(map.key(5)?)?;
         let canonical_requests = map
             .key(6)?
-            .array(MAX_PURGE_BATCHES as usize + 1)?
+            .array(1)?
             .collect(|reader| Ok(reader.bytes_max(fubix_proto::wire::MAX_FRAME)?.to_vec()))?;
         let expected_receipt = DestructiveReceipt::decode(map.key(7)?)?;
         let phase = DestructivePhase::from_code(map.key(8)?.uint()?).ok_or(
@@ -424,7 +449,7 @@ pub trait MutationJournal: core::fmt::Debug {
         observation: &'a crate::AuthenticatedObservation,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
-    /// Persists every exact signed destructive request before the first send.
+    /// Persists the exact signed complete plan before the first send.
     fn prepare_destructive<'a>(
         &'a self,
         _operation: &'a PendingDestructiveOperation,
