@@ -124,6 +124,10 @@ const state = {
   active: 0,
   title: "",
   ttlDays: 30,
+  editingLink: null,
+  editingDrop: null,
+  fileViews: Object.create(null),
+  recoveryAcknowledged: false,
 };
 
 let activeWriter = null;
@@ -331,15 +335,18 @@ function toast(message, kind) {
   }, kind === "error" ? 9000 : 5000);
 }
 
-function sheet(title, build) {
+function sheet(title, build, kind = "neutral") {
   byId("sheet-title").textContent = title;
+  byId("sheet").dataset.kind = kind;
   const body = clear(byId("sheet-body"));
   build(body);
   byId("overlay").hidden = false;
+  queueMicrotask(() => body.querySelector("button, input, textarea, select")?.focus());
 }
 
 const closeSheet = () => {
   byId("overlay").hidden = true;
+  byId("sheet").dataset.kind = "neutral";
 };
 
 function field(parent, label, value, className) {
@@ -361,6 +368,28 @@ function button(parent, label, onClick, className) {
   node.addEventListener("click", onClick);
   parent.appendChild(node);
   return node;
+}
+
+function badge(text, tone = "neutral") {
+  return el("span", `badge badge-${tone}`, text);
+}
+
+function panel(title, build, className = "") {
+  const node = el("section", `panel ${className}`.trim());
+  const head = el("header", "panel-head");
+  head.appendChild(el("span", "panel-title", title));
+  node.appendChild(head);
+  const body = el("div", "panel-body");
+  build(body);
+  node.appendChild(body);
+  return node;
+}
+
+function trustBanner() {
+  const banner = el("div", "content-trust");
+  banner.appendChild(el("span", "trust-mark", "▚"));
+  banner.appendChild(el("span", null, "untrusted content · rendered, not executed"));
+  return banner;
 }
 
 /* --------------------------------------------------------------- markdown */
@@ -450,6 +479,7 @@ function inline(source, into) {
 
 function paint() {
   const main = clear(byId("main"));
+  main.className = `route-${state.route}`;
   byId("bar").hidden = false;
   for (const route of ["new", "shelf"]) {
     const tab = byId(`nav-${route}`);
@@ -466,6 +496,8 @@ function paint() {
 
 function paintIdentity() {
   const node = byId("identity-button");
+  const profile = state.identity?.profile ?? "ephemeral";
+  byId("status-profile").textContent = `${profile} shelf`;
   if (!state.identity || !state.identity.present) {
     node.hidden = false;
     clear(node).appendChild(el("span", null, "[ no Recovery Key ]"));
@@ -473,16 +505,19 @@ function paintIdentity() {
   }
   node.hidden = false;
   clear(node);
-  node.appendChild(el("span", null, `key ${state.identity.fingerprint}`));
+  node.appendChild(el("span", "identity-mark", "[ key ]"));
+  node.appendChild(el("span", null, state.identity.fingerprint));
 }
 
 /* --- editor -------------------------------------------------------------- */
 
 function editorView() {
-  const frame = el("div", "frame");
+  const frame = el("div", "frame editor-frame");
 
   const head = el("div", "frame-head");
-  head.appendChild(el("span", "label label-accent", "new drop"));
+  head.appendChild(
+    el("span", "label label-accent", state.editingLink ? "new revision" : "new drop"),
+  );
   const title = el("input", "title-input");
   title.type = "text";
   title.placeholder = "title (optional, never leaves this device unencrypted)";
@@ -491,7 +526,13 @@ function editorView() {
     state.title = title.value;
   });
   head.appendChild(title);
-  head.appendChild(el("span", "meta", `${state.files.length} file · ${totalBytes()} b`));
+  head.appendChild(
+    el(
+      "span",
+      "meta",
+      `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${totalBytes()} b`,
+    ),
+  );
   frame.appendChild(head);
 
   frame.appendChild(fileTabs());
@@ -504,12 +545,38 @@ function editorView() {
 const totalBytes = () =>
   state.files.reduce((sum, file) => sum + encoder.encode(file.text).length, 0);
 
+let draggedFileIndex = null;
+
 function fileTabs() {
   const bar = el("div", "files");
   state.files.forEach((file, index) => {
     const tab = el("div", "file");
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(index === state.active));
+    tab.draggable = true;
+    tab.addEventListener("dragstart", (event) => {
+      draggedFileIndex = index;
+      tab.classList.add("file-dragging");
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-fubix-file-tab", String(index));
+      }
+    });
+    tab.addEventListener("dragover", (event) => {
+      if (draggedFileIndex === null) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    });
+    tab.addEventListener("drop", (event) => {
+      if (draggedFileIndex === null) return;
+      event.preventDefault();
+      reorderEditorFile(draggedFileIndex, index);
+      draggedFileIndex = null;
+    });
+    tab.addEventListener("dragend", () => {
+      draggedFileIndex = null;
+      tab.classList.remove("file-dragging");
+    });
     const name = el("span", "file-name", file.name);
     name.addEventListener("click", () => {
       state.active = index;
@@ -519,10 +586,10 @@ function fileTabs() {
     if (state.files.length > 1) {
       const close = el("button", "file-close", "x");
       close.type = "button";
+      close.setAttribute("aria-label", `remove ${file.name}`);
       close.addEventListener("click", () => {
-        state.files.splice(index, 1);
-        state.active = Math.min(state.active, state.files.length - 1);
-        paint();
+        if (file.text.trim() === "") removeEditorFile(index);
+        else confirmFileRemoval(index);
       });
       tab.appendChild(close);
     }
@@ -539,6 +606,18 @@ function fileTabs() {
   return bar;
 }
 
+function reorderEditorFile(from, to) {
+  if (from === to || from < 0 || to < 0 || from >= state.files.length || to >= state.files.length) {
+    return;
+  }
+  const [moved] = state.files.splice(from, 1);
+  state.files.splice(to, 0, moved);
+  if (state.active === from) state.active = to;
+  else if (from < state.active && state.active <= to) state.active -= 1;
+  else if (to <= state.active && state.active < from) state.active += 1;
+  paint();
+}
+
 function editorBar() {
   const bar = el("div", "editor-bar");
   const file = state.files[state.active];
@@ -549,8 +628,11 @@ function editorBar() {
   name.setAttribute("aria-label", "file name");
   name.addEventListener("input", () => {
     file.name = name.value;
+    const activeTab = byId("main").querySelector('.file[aria-selected="true"] .file-name');
+    if (activeTab) activeTab.textContent = file.name;
   });
   bar.appendChild(name);
+  bar.appendChild(el("span", "control-label", "treated as"));
 
   const kind = el("select");
   kind.setAttribute("aria-label", "how this file is treated");
@@ -567,6 +649,7 @@ function editorBar() {
   kind.addEventListener("change", () => {
     file.kind = Number(kind.value);
     if (file.kind === 2 && !file.label) file.label = "text";
+    if (file.kind !== 1) state.mode = "edit";
     paint();
   });
   bar.appendChild(kind);
@@ -583,32 +666,39 @@ function editorBar() {
     bar.appendChild(language);
   }
 
-  const modes = el("div", "modes");
-  for (const mode of ["edit", "split", "preview"]) {
-    const node = el("button", "mode", mode);
-    node.type = "button";
-    node.setAttribute("aria-pressed", String(state.mode === mode));
-    node.addEventListener("click", () => {
-      state.mode = mode;
-      paint();
-    });
-    modes.appendChild(node);
+  if (file.kind === 1) {
+    const modes = el("div", "modes");
+    for (const mode of ["edit", "split", "preview"]) {
+      const node = el("button", "mode", mode);
+      node.type = "button";
+      node.setAttribute("aria-pressed", String(state.mode === mode));
+      node.addEventListener("click", () => {
+        state.mode = mode;
+        paint();
+      });
+      modes.appendChild(node);
+    }
+    bar.appendChild(el("span", "spacer"));
+    bar.appendChild(modes);
   }
-  bar.appendChild(el("span", "spacer"));
-  bar.appendChild(modes);
 
-  const ttl = el("select");
-  ttl.setAttribute("aria-label", "how long this Drop lives");
-  for (const days of [1, 7, 30, 90, 180]) {
-    const option = el("option", null, `${days}d`);
-    option.value = String(days);
-    if (state.ttlDays === days) option.selected = true;
-    ttl.appendChild(option);
+  if (!state.editingLink) {
+    if (file.kind !== 1) bar.appendChild(el("span", "spacer"));
+    bar.appendChild(el("span", "control-label", "lives for"));
+    const ttl = el("select");
+    ttl.setAttribute("aria-label", "how long this Drop lives");
+    for (const days of [1, 7, 30, 90, 180]) {
+      const option = el("option", null, `${days}d`);
+      option.value = String(days);
+      if (state.ttlDays === days) option.selected = true;
+      ttl.appendChild(option);
+    }
+    ttl.addEventListener("change", () => {
+      state.ttlDays = Number(ttl.value);
+    });
+    bar.appendChild(ttl);
+    bar.appendChild(el("span", "service-clock", "service-enforced clock"));
   }
-  ttl.addEventListener("change", () => {
-    state.ttlDays = Number(ttl.value);
-  });
-  bar.appendChild(ttl);
   return bar;
 }
 
@@ -632,13 +722,20 @@ function panes() {
       const gutter = pane.firstChild;
       const count = Math.max(1, file.text.split("\n").length);
       gutter.textContent = Array.from({ length: count }, (_, index) => index + 1).join("\n");
+      const stats = byId("main").querySelector(".editor-count");
+      if (stats) stats.textContent = `${encoder.encode(file.text).length} b · ${count} lines`;
+      const meta = byId("main").querySelector(".frame-head .meta");
+      if (meta) {
+        meta.textContent = `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${totalBytes()} b`;
+      }
     });
     pane.appendChild(area);
     wrap.appendChild(pane);
   }
 
   if (state.mode !== "edit") {
-    const pane = el("div", "pane");
+    const pane = el("div", "pane preview-pane");
+    pane.appendChild(trustBanner());
     const preview = el("div", "preview");
     if (file.text.trim() === "") {
       preview.appendChild(el("p", "empty", "nothing to preview yet"));
@@ -656,86 +753,182 @@ function panes() {
 function editorFoot() {
   const foot = el("div", "frame-foot");
   const file = state.files[state.active];
+  const primary = button(
+    foot,
+    state.editingLink ? "[ save revision ]" : "[ drop ]",
+    () => submitEditor(),
+    "action-primary",
+  );
+  primary.disabled = state.busy;
+  button(
+    foot,
+    state.editingLink ? "[ abandon ]" : "[ clear ]",
+    () => clearEditorSheet(),
+    "action-quiet",
+  );
+  foot.appendChild(el("span", "spacer"));
+  foot.appendChild(el("span", "encryption-note", "encrypted here · plaintext is never sent"));
   foot.appendChild(
     el(
       "span",
-      null,
-      `${encoder.encode(file.text).length} bytes · ${Math.max(1, file.text.split("\n").length)} lines`,
+      "editor-count",
+      `${encoder.encode(file.text).length} b · ${Math.max(1, file.text.split("\n").length)} lines`,
     ),
   );
-  foot.appendChild(el("span", "spacer"));
-  foot.appendChild(el("span", null, "encrypted here, before anything is sent"));
-  const drop = button(foot, "[ drop ]", () => createDrop());
-  drop.disabled = state.busy;
+  const shortcut = el("span", "shortcut");
+  shortcut.appendChild(el("kbd", null, navigator.platform.includes("Mac") ? "cmd" : "ctrl"));
+  shortcut.appendChild(document.createTextNode(" + "));
+  shortcut.appendChild(el("kbd", null, "enter"));
+  shortcut.appendChild(document.createTextNode(state.editingLink ? " save" : " drop"));
+  foot.appendChild(shortcut);
   return foot;
+}
+
+function removeEditorFile(index) {
+  state.files.splice(index, 1);
+  state.active = Math.min(state.active, state.files.length - 1);
+  paint();
+}
+
+function confirmFileRemoval(index) {
+  const file = state.files[index];
+  sheet("discard this file", (body) => {
+    note(body, `${file.name} has local, unsaved content. Removing the tab discards it.`, "warn");
+    const buttons = el("div", "buttons");
+    button(
+      buttons,
+      "[ discard file ]",
+      () => {
+        closeSheet();
+        removeEditorFile(index);
+      },
+      "action-danger",
+    );
+    button(buttons, "[ keep it ]", closeSheet);
+    body.appendChild(buttons);
+  }, "danger");
 }
 
 /* --- drop ---------------------------------------------------------------- */
 
 function dropView() {
   const drop = state.drop;
-  const frame = el("div", "frame");
+  const frame = el("div", "frame drop-frame");
 
-  const head = el("div", "frame-head");
-  head.appendChild(el("span", "label", drop.tier));
-  head.appendChild(el("span", "title-input", drop.title ?? "untitled"));
-  head.appendChild(
-    el("span", "meta", `generation ${drop.generation} · ${remaining(drop.expiry)} left`),
-  );
+  const head = el("header", "drop-head");
+  const heading = el("div", "drop-heading");
+  const eyebrow = el("div", "drop-eyebrow");
+  eyebrow.appendChild(badge(drop.tier, drop.tier === "root" ? "accent" : "neutral"));
+  if (drop.forked) eyebrow.appendChild(badge("forked", "warn"));
+  eyebrow.appendChild(el("span", "scope", `scope ${drop.scope.slice(0, 12)}`));
+  heading.appendChild(eyebrow);
+  heading.appendChild(el("h1", "drop-title", drop.title ?? "untitled"));
+  const summary = el("div", "drop-summary");
+  summary.appendChild(el("span", null, `generation ${drop.generation}`));
+  summary.appendChild(el("span", null, `${remaining(drop.expiry)} left`));
+  summary.appendChild(el("span", null, drop.rights));
+  heading.appendChild(summary);
+  head.appendChild(heading);
+
+  const actions = el("div", "drop-actions");
+  button(actions, "[ share ]", () => shareSheet(drop), "action-primary");
+  if (drop.rights.includes("edit") && drop.files.every((file) => file.text !== null)) {
+    button(actions, "[ new revision ]", () => beginEdit(drop));
+  }
+  if (drop.rights.includes("delegate")) {
+    button(actions, "[ install grant ]", () => installGrantSheet(drop));
+  }
+  button(actions, "[ security ]", () => securitySheet(drop));
+  head.appendChild(actions);
   frame.appendChild(head);
 
   if (drop.forked) {
-    const warning = el("div", "editor-bar");
+    const warning = el("div", "fork-warning");
+    warning.appendChild(el("span", "trust-mark", "[!]"));
     warning.appendChild(
       el(
         "span",
-        "warn",
+        null,
         "Two editors wrote at once and neither was discarded. Both versions are in the history.",
       ),
     );
     frame.appendChild(warning);
   }
 
-  for (const file of drop.files) {
-    const bar = el("div", "editor-bar");
-    bar.appendChild(el("span", "file-name", file.name));
-    bar.appendChild(el("span", "meta", `${file.kind} · ${file.bytes} b · ${file.lines} lines`));
-    frame.appendChild(bar);
+  const grid = el("div", "drop-grid");
+  const files = el("div", "drop-files");
+  drop.files.forEach((file, index) => {
+    const key = `${drop.scope}:${index}`;
+    const view = state.fileViews[key] ?? (file.kind === "markdown" ? "rendered" : "source");
+    const card = el("article", "file-panel");
+    const fileHead = el("header", "file-panel-head");
+    const identity = el("div", "file-identity");
+    identity.appendChild(el("h2", "file-panel-title", file.name));
+    identity.appendChild(
+      el("span", "meta", `${file.kind} · ${file.bytes} b · ${file.lines} lines`),
+    );
+    fileHead.appendChild(identity);
+    const fileActions = el("div", "file-actions");
+    if (file.kind === "markdown" && file.text !== null) {
+      for (const option of ["rendered", "source"]) {
+        const toggle = el("button", "file-view", option);
+        toggle.type = "button";
+        toggle.setAttribute("aria-pressed", String(view === option));
+        toggle.addEventListener("click", () => {
+          state.fileViews[key] = option;
+          paint();
+        });
+        fileActions.appendChild(toggle);
+      }
+    }
+    if (file.text !== null) {
+      button(fileActions, "[ copy ]", () => copy(file.text), "action-quiet");
+      button(fileActions, "[ download ]", () => downloadText(file.name, file.text), "action-quiet");
+    }
+    fileHead.appendChild(fileActions);
+    card.appendChild(fileHead);
+    card.appendChild(trustBanner());
 
     const body = el("div", "read");
     if (file.text === null) {
       body.appendChild(
-        el("span", "warn", "This file is not text. Download it rather than rendering it."),
+        el(
+          "span",
+          "warn",
+          "This browser build cannot render or export this non-text file.",
+        ),
       );
-    } else if (file.kind === "markdown") {
+    } else if (file.kind === "markdown" && view === "rendered") {
       const preview = el("div", "preview");
       renderMarkdown(file.text, preview);
       body.appendChild(preview);
     } else {
-      body.textContent = file.text;
+      const pre = el("pre", "source-view", file.text);
+      body.appendChild(pre);
     }
-    frame.appendChild(body);
-  }
+    card.appendChild(body);
+    files.appendChild(card);
+  });
 
   if (drop.files.length === 0) {
-    frame.appendChild(
+    files.appendChild(
       el("div", "empty", "The revision ciphertext for this Drop has been removed from the service."),
     );
   }
+  grid.appendChild(files);
 
-  frame.appendChild(timeline(drop));
+  grid.appendChild(timeline(drop));
+  frame.appendChild(grid);
 
-  const foot = el("div", "frame-foot");
-  foot.appendChild(el("span", null, `${drop.rights}`));
+  const foot = el("div", "frame-foot drop-foot");
+  foot.appendChild(
+    el(
+      "span",
+      null,
+      `expires ${formatInstant(drop.expiry)} · absolute limit ${formatInstant(drop.maximumExpiry)}`,
+    ),
+  );
   foot.appendChild(el("span", "spacer"));
-  button(foot, "[ share ]", () => shareSheet(drop));
-  button(foot, "[ what is protected ]", () => securitySheet(drop));
-  if (drop.rights.includes("edit")) {
-    button(foot, "[ edit ]", () => beginEdit(drop));
-  }
-  if (drop.rights.includes("delegate")) {
-    button(foot, "[ install grant ]", () => installGrantSheet(drop));
-  }
   if (drop.rights.includes("delete")) {
     button(foot, "[ remove from service ]", () => removeSheet(drop), "action-danger");
   }
@@ -744,25 +937,35 @@ function dropView() {
 }
 
 function timeline(drop) {
-  const wrap = el("div", "timeline");
-  wrap.appendChild(el("div", "label", `${drop.revisions.length} revisions`));
+  const wrap = el("aside", "timeline");
+  const head = el("header", "timeline-head");
+  head.appendChild(el("span", "label", "history"));
+  head.appendChild(el("span", "meta", `${drop.revisions.length} revisions`));
+  wrap.appendChild(head);
   for (const revision of drop.revisions) {
-    const row = el("div", `revision ${revision.head ? "revision-head" : ""}`.trim());
-    row.appendChild(sigilNode(revision));
-    row.appendChild(el("span", null, revision.hash.slice(0, 10)));
-    row.appendChild(
-      el("span", null, revision.sigil ? revision.sigil.label : revision.attribution),
+    const card = el("article", `revision ${revision.head ? "revision-head" : ""}`.trim());
+    const identity = el("div", "revision-identity");
+    identity.appendChild(sigilNode(revision));
+    const who = el("div");
+    who.appendChild(
+      el("strong", null, revision.sigil ? revision.sigil.label : revision.attribution),
     );
-    row.appendChild(el("span", null, `${ago(revision.clientTime)} ago (claimed)`));
-    if (revision.merge) row.appendChild(el("span", "flag", "merge"));
-    if (revision.hidden) row.appendChild(el("span", "flag", "hidden"));
-    if (!revision.attested) row.appendChild(el("span", "flag-bad", "UNVERIFIED"));
-    wrap.appendChild(row);
+    who.appendChild(el("span", "revision-hash", revision.hash.slice(0, 12)));
+    identity.appendChild(who);
+    card.appendChild(identity);
+    const flags = el("div", "revision-flags");
+    if (revision.head) flags.appendChild(badge("head", "accent"));
+    if (revision.merge) flags.appendChild(badge("merge", "warn"));
+    if (revision.hidden) flags.appendChild(badge("hidden", "warn"));
+    if (!revision.attested) flags.appendChild(badge("unverified", "danger"));
+    card.appendChild(flags);
+    card.appendChild(el("span", "revision-time", `${ago(revision.clientTime)} ago · author-claimed`));
+    wrap.appendChild(card);
   }
   wrap.appendChild(
     el(
-      "div",
-      "row-detail",
+      "p",
+      "timeline-note",
       "Times are what the author's own device claimed. They are not evidence of when anything happened.",
     ),
   );
@@ -775,7 +978,6 @@ function sigilNode(revision) {
     grid.hidden = true;
     return grid;
   }
-  grid.style.setProperty("--sigil", revision.sigil.colour);
   const rows = revision.sigil.grid;
   for (const row of rows) {
     for (const cell of row) {
@@ -798,39 +1000,113 @@ function capabilityInfo(link) {
 /* --- shelf --------------------------------------------------------------- */
 
 function shelfView() {
-  const frame = el("div", "frame");
-  const head = el("div", "frame-head");
-  head.appendChild(el("span", "label label-accent", "shelf"));
-  head.appendChild(
-    el("span", "meta", state.shelf ? state.shelf.statement : "no Recovery Key on this device"),
+  const page = el("div", "page shelf-page");
+  const pageHead = el("header", "page-head");
+  const heading = el("div");
+  heading.appendChild(el("h1", "page-title", "[ shelf ]"));
+  heading.appendChild(
+    el(
+      "p",
+      "page-subtitle",
+      state.shelf ? state.shelf.statement : "No Recovery Key is active on this device.",
+    ),
   );
-  frame.appendChild(head);
+  pageHead.appendChild(heading);
+  const count = state.shelf?.count ?? 0;
+  pageHead.appendChild(badge(`${count} ${count === 1 ? "Drop" : "Drops"}`, "accent"));
+  page.appendChild(pageHead);
+
+  const summary = el("div", "shelf-summary");
+  summary.appendChild(
+    panel("shelf profile", (body) => {
+      const line = el("div", "profile-line");
+      line.appendChild(badge(state.shelf?.profile ?? "ephemeral", "accent"));
+      line.appendChild(el("span", null, state.shelf?.statement ?? "Not persisted."));
+      body.appendChild(line);
+      const actions = el("div", "panel-actions");
+      if (state.identity?.present) {
+        button(actions, "[ recover ]", () => recoverShelf());
+        button(actions, "[ export sealed Shelf ]", () => exportShelf());
+      } else {
+        button(actions, "[ create Recovery Key ]", () => identitySheet(), "action-primary");
+      }
+      body.appendChild(actions);
+    }),
+  );
+  summary.appendChild(
+    panel("Recovery Key", (body) => {
+      if (state.identity?.present) {
+        const key = el("div", "key-summary");
+        key.appendChild(el("strong", null, state.identity.fingerprint));
+        key.appendChild(el("span", null, "recognition check · not a trust proof"));
+        body.appendChild(key);
+        const actions = el("div", "panel-actions");
+        button(actions, "[ reveal / save ]", () => revealGateSheet());
+        button(actions, "[ clear this device ]", () => clearDeviceSheet(), "action-danger");
+        body.appendChild(actions);
+      } else {
+        note(body, "No Recovery Key is held in this tab. Drops created now are not recoverable.", "warn");
+        const actions = el("div", "panel-actions");
+        button(actions, "[ create ]", () => identitySheet(), "action-primary");
+        button(actions, "[ import existing ]", () => importSheet());
+        body.appendChild(actions);
+      }
+    }),
+  );
+  page.appendChild(summary);
+
+  const list = el("section", "shelf-list");
+  const listHead = el("header", "shelf-list-head");
+  listHead.appendChild(el("span", "label", "Drops on this Shelf"));
+  listHead.appendChild(el("span", "meta", "expiry is enforced by the service clock"));
+  list.appendChild(listHead);
 
   if (!state.shelf || state.shelf.count === 0) {
-    frame.appendChild(el("div", "empty", "Nothing here yet."));
-  }
-
-  for (const entry of state.shelf ? state.shelf.drops : []) {
-    const row = el("div", "shelf-row");
-    row.appendChild(el("span", null, entry.scope.slice(0, 10)));
-    const title = el("span", "shelf-title", entry.title ?? "untitled");
-    row.appendChild(title);
-    row.appendChild(el("span", null, entry.tier));
-    row.appendChild(el("span", null, `${humanize(entry.remaining)} left`));
-    row.addEventListener("click", () => openLink(`${location.origin}/#${entry.link}`));
-    frame.appendChild(row);
-  }
-
-  const foot = el("div", "frame-foot");
-  foot.appendChild(el("span", "spacer"));
-  if (state.identity && state.identity.present) {
-    button(foot, "[ recover from Recovery Key ]", () => recoverShelf());
-    button(foot, "[ show Recovery Key ]", () => revealSheet());
+    const empty = el("div", "shelf-empty");
+    empty.appendChild(el("strong", null, "Nothing here yet."));
+    empty.appendChild(
+      el("span", null, "Create a Drop or open a capability link to add it to this Shelf."),
+    );
+    list.appendChild(empty);
   } else {
-    button(foot, "[ create a Recovery Key ]", () => identitySheet());
+    const header = el("div", "shelf-row shelf-row-head");
+    for (const label of [
+      "locator",
+      "title",
+      "tier",
+      "rights",
+      "freshness",
+      "expires",
+      "created",
+      "",
+    ]) {
+      header.appendChild(el("span", null, label));
+    }
+    list.appendChild(header);
+    for (const entry of state.shelf.drops) list.appendChild(shelfEntry(entry));
   }
-  frame.appendChild(foot);
-  return frame;
+  page.appendChild(list);
+  return page;
+}
+
+function shelfEntry(entry) {
+  const row = el("div", "shelf-row");
+  row.appendChild(el("span", "scope", entry.scope.slice(0, 10)));
+  row.appendChild(el("span", "shelf-title", entry.title ?? "untitled"));
+  row.appendChild(badge(entry.tier, entry.tier === "root" ? "accent" : "neutral"));
+  row.appendChild(el("span", null, entry.rights || "none"));
+  row.appendChild(el("span", "freshness", entry.freshness));
+  row.appendChild(el("span", null, humanize(entry.remaining)));
+  row.appendChild(el("span", null, formatInstant(entry.createdAt)));
+  const actions = el("div", "shelf-entry-actions");
+  button(
+    actions,
+    "[ open ]",
+    () => openLink(`${location.origin}/#${entry.link}`),
+    "action-primary",
+  );
+  row.appendChild(actions);
+  return row;
 }
 
 /* ------------------------------------------------------------------ sheets */
@@ -839,11 +1115,11 @@ function shareSheet(drop) {
   sheet("share this drop", (body) => {
     note(
       body,
-      "Two links. One carries the key and opens the Drop; the other carries only the address, " +
-        "so the key has to reach the recipient some other way.",
+      "Both links carry the decryption key in the URL fragment. The full link keeps your current " +
+        "authority; the read link can open content but cannot write.",
     );
-    field(body, `${drop.tier} link — carries the key`, drop.link);
-    field(body, "read-only link — carries the key, cannot write", drop.readLink);
+    field(body, `${drop.tier} link · ${drop.rights}`, drop.link);
+    field(body, "read-only link · cannot write", drop.readLink);
     note(
       body,
       "Anyone with a link that carries the key can open this Drop. Browser history sync, " +
@@ -859,7 +1135,7 @@ function shareSheet(drop) {
 }
 
 function installGrantSheet(drop) {
-  sheet("install a countersigned grant", (body) => {
+  sheet("install a countersigned Grant", (body) => {
     note(
       body,
       "Paste the completed fbxgrt token returned by the recipient. The engine verifies the invitation, both signatures, policy, scope, epoch, and current Head before installing it.",
@@ -908,8 +1184,8 @@ function securitySheet(drop) {
       rows.appendChild(node);
     }
     body.appendChild(rows);
-    note(body, drop.security.honesty, "warn");
-  });
+    note(body, drop.security.honesty, "warn security-honesty");
+  }, "warn");
 }
 
 function removeSheet(drop) {
@@ -938,6 +1214,7 @@ function removeSheet(drop) {
           await publish();
           state.route = "shelf";
           state.drop = null;
+          location.hash = "/shelf";
           paint();
           toast("Removed from the service.");
         });
@@ -946,7 +1223,7 @@ function removeSheet(drop) {
     );
     button(buttons, "[ keep it ]", closeSheet);
     body.appendChild(buttons);
-  });
+  }, "danger");
 }
 
 function identitySheet() {
@@ -974,7 +1251,7 @@ function identitySheet() {
         }
         refreshIdentity();
         await persistShelf();
-        revealSheet();
+        revealSheet(true);
       }),
     );
     button(buttons, "[ I already have one ]", () => importSheet());
@@ -1011,14 +1288,43 @@ function importSheet() {
   });
 }
 
-function revealSheet() {
+function revealGateSheet() {
+  state.recoveryAcknowledged = false;
+  sheet("reveal Recovery Key", (body) => {
+    note(
+      body,
+      "Anyone who can see or copy this key can recover every Drop on this Shelf. Check your surroundings and stop screen sharing before continuing.",
+      "warn",
+    );
+    const acknowledge = el("button", "acknowledge");
+    acknowledge.type = "button";
+    acknowledge.setAttribute("aria-pressed", "false");
+    acknowledge.appendChild(el("span", "ack-box", "[ ]"));
+    acknowledge.appendChild(el("span", null, "I understand that revealing the key exposes the Shelf"));
+    body.appendChild(acknowledge);
+    const buttons = el("div", "buttons");
+    const reveal = button(buttons, "[ reveal ]", () => revealSheet(), "action-danger");
+    reveal.disabled = true;
+    acknowledge.addEventListener("click", () => {
+      state.recoveryAcknowledged = !state.recoveryAcknowledged;
+      acknowledge.setAttribute("aria-pressed", String(state.recoveryAcknowledged));
+      acknowledge.firstChild.textContent = state.recoveryAcknowledged ? "[x]" : "[ ]";
+      reveal.disabled = !state.recoveryAcknowledged;
+    });
+    button(buttons, "[ cancel ]", closeSheet);
+    body.appendChild(buttons);
+  }, "danger");
+}
+
+function revealSheet(generated = false) {
   const text = takeJson(wasm.fubix_identity_reveal(state.engine));
   if (typeof text !== "string") {
     toast("There is no Recovery Key on this device.", "warn");
     return;
   }
   sheet("your Recovery Key", (body) => {
-    field(body, "write this down", text, "warn");
+    const key = field(body, "write this down and store it offline", text, "recovery-value");
+    key.setAttribute("aria-label", "Recovery Key");
     field(body, "check word", state.identity ? state.identity.fingerprint : "");
     note(
       body,
@@ -1028,8 +1334,73 @@ function revealSheet() {
     );
     const buttons = el("div", "buttons");
     button(buttons, "[ copy ]", () => copy(text));
+    button(buttons, "[ download .txt ]", () => downloadText("fubix-recovery-key.txt", `${text}\n`));
     button(buttons, "[ I have written it down ]", closeSheet);
     body.appendChild(buttons);
+    if (generated) note(body, "The new Shelf was sealed only after this key was generated.", "ok");
+  }, "danger");
+}
+
+function clearDeviceSheet() {
+  const fingerprint = state.identity?.fingerprint ?? "clear";
+  sheet("clear this device", (body) => {
+    note(
+      body,
+      "This deletes the sealed Shelf and pending-operation journals from this browser, then forgets the session Recovery Key. It does not remove Drops from the service.",
+      "danger",
+    );
+    note(body, `Type ${fingerprint} to confirm.`);
+    const input = el("input", "field-value");
+    input.type = "text";
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", "Recovery Key fingerprint confirmation");
+    body.appendChild(input);
+    const buttons = el("div", "buttons");
+    const remove = button(
+      buttons,
+      "[ clear device ]",
+      async () => {
+        closeSheet();
+        await guard(async () => {
+          await durableRemove(STORAGE_SHELF, activeWriter);
+          await durableRemove(STORAGE_MUTATIONS, activeWriter);
+          await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
+          for (const key of [
+            LEGACY_PLAINTEXT_KEY,
+            STORAGE_SHELF,
+            STORAGE_MUTATIONS,
+            STORAGE_DESTRUCTIVE,
+          ]) {
+            localStorage.removeItem(key);
+          }
+          takeJson(wasm.fubix_identity_forget(state.engine));
+          refreshIdentity();
+          refreshShelf();
+          state.drop = null;
+          state.link = null;
+          resetEditorDraft();
+          state.route = "new";
+          history.replaceState(null, "", `${location.pathname}#/new`);
+          toast("This device no longer holds the Shelf or Recovery Key.", "warn");
+        });
+      },
+      "action-danger",
+    );
+    remove.disabled = true;
+    input.addEventListener("input", () => {
+      remove.disabled = input.value.trim() !== fingerprint;
+    });
+    button(buttons, "[ cancel ]", closeSheet);
+    body.appendChild(buttons);
+  }, "danger");
+}
+
+async function exportShelf() {
+  await guard(async () => {
+    const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
+    if (!sealed) throw new Error("the engine could not export this Shelf");
+    downloadBytes("fubix-shelf-v10.bin", sealed, "application/octet-stream");
+    toast("Exported the sealed Shelf. It still depends on the Recovery Key.");
   });
 }
 
@@ -1090,51 +1461,109 @@ function buildDocument() {
   return doc;
 }
 
-async function createDrop() {
+async function submitEditor() {
   if (state.files.every((file) => file.text.trim() === "")) {
-    toast("There is nothing to drop yet.", "warn");
+    toast(state.editingLink ? "There is nothing to save." : "There is nothing to drop yet.", "warn");
     return;
   }
+  if (state.editingLink) {
+    await saveRevision();
+    return;
+  }
+  await createDrop();
+}
+
+async function createDrop() {
   await guard(async () => {
     const doc = buildDocument();
     const ttl = BigInt(state.ttlDays * 86400);
     const reply = await run(() => wasm.fubix_op_create(state.engine, doc, ttl, 0));
     adopt(reply.drop);
+    resetEditorDraft();
     await publish();
     shareSheet(reply.drop);
   });
 }
 
-async function beginEdit(drop) {
+function beginEdit(drop) {
+  state.editingLink = drop.link;
+  state.editingDrop = drop;
   state.route = "new";
   state.title = drop.title ?? "";
   state.files = drop.files.map((file) => ({
     name: file.name,
-    kind: file.kind === "markdown" ? 1 : 0,
-    label: "",
+    kind: file.kind === "markdown" ? 1 : file.kind === "plain text" ? 0 : 2,
+    label: file.kind === "markdown" || file.kind === "plain text" ? "" : file.kind,
     text: file.text ?? "",
   }));
   if (state.files.length === 0) state.files = [{ name: "paste.txt", kind: 0, label: "", text: "" }];
   state.active = 0;
-  const link = drop.link;
+  state.mode = "edit";
+  history.replaceState(null, "", `${location.pathname}#/new`);
   paint();
+}
 
-  const foot = document.querySelector(".frame-foot");
-  if (foot) {
-    button(foot, "[ save revision ]", () =>
-      guard(async () => {
-        const doc = buildDocument();
-        const reply = await run(() =>
-          withText(link, (pointer, length) =>
-            wasm.fubix_op_edit(state.engine, pointer, length, doc),
-          ),
-        );
-        adopt(reply.drop);
-        await publish();
-        toast("New revision appended.");
-      }),
+async function saveRevision() {
+  const link = state.editingLink;
+  await guard(async () => {
+    const doc = buildDocument();
+    const reply = await run(() =>
+      withText(link, (pointer, length) => wasm.fubix_op_edit(state.engine, pointer, length, doc)),
     );
+    adopt(reply.drop);
+    resetEditorDraft();
+    await publish();
+    toast("New revision appended.");
+  });
+}
+
+function resetEditorDraft() {
+  state.title = "";
+  state.files = [{ name: "paste.txt", kind: 0, label: "", text: "" }];
+  state.active = 0;
+  state.mode = "edit";
+  state.ttlDays = 30;
+  state.editingLink = null;
+  state.editingDrop = null;
+}
+
+function clearEditorSheet() {
+  const isEdit = Boolean(state.editingLink);
+  const hasContent = state.title.trim() !== "" || state.files.some((file) => file.text.trim() !== "");
+  const finish = () => {
+    const previous = state.editingDrop;
+    resetEditorDraft();
+    closeSheet();
+    if (isEdit && previous) {
+      state.drop = previous;
+      state.link = previous.link;
+      state.route = "drop";
+      history.replaceState(null, "", `${location.pathname}#/drop`);
+    }
+    paint();
+  };
+  if (!hasContent) {
+    finish();
+    return;
   }
+  sheet(isEdit ? "abandon this revision" : "clear this draft", (body) => {
+    note(
+      body,
+      isEdit
+        ? "This revision has not been encrypted or sent. Abandoning it discards the local draft."
+        : "This content exists only in this tab. Clearing it cannot be undone.",
+      "warn",
+    );
+    const buttons = el("div", "buttons");
+    button(
+      buttons,
+      isEdit ? "[ abandon revision ]" : "[ clear draft ]",
+      finish,
+      "action-danger",
+    );
+    button(buttons, "[ keep editing ]", closeSheet);
+    body.appendChild(buttons);
+  }, "danger");
 }
 
 async function recoverShelf() {
@@ -1180,6 +1609,7 @@ function adopt(drop) {
   state.drop = drop;
   state.link = drop.link;
   state.route = "drop";
+  history.replaceState(null, "", `${location.pathname}#/drop`);
 }
 
 function refreshIdentity() {
@@ -1199,6 +1629,28 @@ async function copy(text) {
   }
 }
 
+function downloadText(name, text) {
+  downloadBytes(name, encoder.encode(text), "text/plain;charset=utf-8");
+}
+
+function downloadBytes(name, bytes, type) {
+  const blob = new Blob([bytes], { type });
+  const url = URL.createObjectURL(blob);
+  const link = el("a");
+  link.href = url;
+  link.download = safeDownloadName(name);
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function safeDownloadName(name) {
+  const safe = String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim();
+  return safe || "fubix-drop.txt";
+}
+
 /* ------------------------------------------------------------------ format */
 
 const humanize = (seconds) => {
@@ -1212,6 +1664,105 @@ const humanize = (seconds) => {
 
 const remaining = (expiry) => humanize(expiry - now());
 const ago = (instant) => humanize(Math.max(0, now() - instant));
+const formatInstant = (instant) =>
+  new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(instant * 1000));
+
+/* ----------------------------------------------------------- local files */
+
+let dragDepth = 0;
+
+function draggingFiles(event) {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+}
+
+async function acceptDroppedFiles(fileList) {
+  const incoming = Array.from(fileList ?? []);
+  if (incoming.length === 0) return;
+  if (incoming.length > 64) {
+    toast("A Drop may contain at most 64 files.", "error");
+    return;
+  }
+
+  const files = [];
+  for (const source of incoming) {
+    if (source.size > 4 * 1024 * 1024) {
+      toast(`${source.name} is larger than the 4 MiB per-file limit.`, "error");
+      return;
+    }
+    const bytes = new Uint8Array(await source.arrayBuffer());
+    if (bytes.includes(0)) {
+      toast(`${source.name} appears to be binary. This editor accepts text files only.`, "error");
+      return;
+    }
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      toast(`${source.name} is not valid UTF-8 text.`, "error");
+      return;
+    }
+    const extension = source.name.split(".").pop()?.toLowerCase() ?? "";
+    const markdown = ["md", "markdown", "mdown", "mkd"].includes(extension);
+    const sourceCode = [
+      "c", "cc", "cpp", "css", "diff", "go", "h", "html", "java", "js", "json", "jsx",
+      "kt", "php", "py", "rb", "rs", "sh", "sql", "swift", "toml", "ts", "tsx", "xml",
+      "yaml", "yml",
+    ].includes(extension);
+    files.push({
+      name: source.name || "file.txt",
+      kind: markdown ? 1 : sourceCode ? 2 : 0,
+      label: sourceCode ? extension : "",
+      text,
+    });
+  }
+
+  if (state.route !== "new") {
+    resetEditorDraft();
+    state.route = "new";
+    location.hash = "/new";
+  }
+  const onlyBlank =
+    state.files.length === 1 && state.files[0].text === "" && state.files[0].name === "paste.txt";
+  const firstIncoming = onlyBlank ? 0 : state.files.length;
+  if (onlyBlank) state.files = files;
+  else state.files.push(...files);
+  if (state.files.length > 64) {
+    state.files = state.files.slice(0, 64);
+    toast("Only the first 64 files were added.", "warn");
+  } else {
+    toast(`${files.length} ${files.length === 1 ? "file" : "files"} added locally.`);
+  }
+  state.active = Math.min(firstIncoming, state.files.length - 1);
+  state.mode = "edit";
+  paint();
+}
+
+function genericHonestySheet() {
+  sheet("what is and is not protected", (body) => {
+    note(body, byId("honesty-text").textContent, "warn security-honesty");
+    const rows = el("div", "rows");
+    for (const [label, value, detail] of [
+      ["content", "encrypted in this browser", "The service receives ciphertext, not file plaintext."],
+      ["metadata", "visible to the service", "Connection timing and padded object sizes remain visible."],
+      ["client", "trusted on every load", "This origin supplies the code that handles capability keys."],
+    ]) {
+      const row = el("div", "row");
+      row.appendChild(el("span", "row-label", label));
+      const copy = el("div");
+      copy.appendChild(el("div", null, value));
+      copy.appendChild(el("div", "row-detail", detail));
+      row.appendChild(copy);
+      rows.appendChild(row);
+    }
+    body.appendChild(rows);
+  }, "warn");
+}
 
 /* -------------------------------------------------------------------- boot */
 
@@ -1272,10 +1823,9 @@ async function boot() {
 
   const honesty = takeJson(wasm.fubix_honesty_statement());
   byId("honesty-text").textContent = honesty ?? "";
-  byId("honesty-text").hidden = true;
   byId("honesty-toggle").addEventListener("click", () => {
-    const text = byId("honesty-text");
-    text.hidden = !text.hidden;
+    if (state.drop) securitySheet(state.drop);
+    else genericHonestySheet();
   });
 
   if (localStorage.getItem(LEGACY_PLAINTEXT_KEY) !== null) {
@@ -1293,15 +1843,40 @@ async function boot() {
     if (event.target === byId("overlay")) closeSheet();
   });
   byId("identity-button").addEventListener("click", () => {
-    if (state.identity && state.identity.present) revealSheet();
+    if (state.identity && state.identity.present) revealGateSheet();
     else identitySheet();
+  });
+  document.addEventListener("dragenter", (event) => {
+    if (!draggingFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    byId("drop-overlay").hidden = false;
+  });
+  document.addEventListener("dragover", (event) => {
+    if (!draggingFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+  });
+  document.addEventListener("dragleave", (event) => {
+    if (!draggingFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) byId("drop-overlay").hidden = true;
+  });
+  document.addEventListener("drop", (event) => {
+    if (!draggingFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    byId("drop-overlay").hidden = true;
+    acceptDroppedFiles(event.dataTransfer?.files).catch((error) => {
+      toast(String(error.message ?? error), "error");
+    });
   });
   window.addEventListener("hashchange", route);
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeSheet();
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && state.route === "new") {
       event.preventDefault();
-      createDrop();
+      submitEditor();
     }
   });
 

@@ -126,6 +126,8 @@ report.painted = await evaluate("document.querySelector('.frame') !== null");
 report.barVisible = await evaluate("!document.getElementById('bar').hidden");
 report.tagline = await evaluate("document.querySelector('.tagline').textContent");
 report.honesty = await evaluate("document.getElementById('honesty-text').textContent.slice(0, 60)");
+report.honestyVisible = await evaluate("!document.getElementById('honesty-text').hidden");
+report.statusBar = await evaluate("document.querySelector('.status-bar')?.textContent ?? ''");
 report.editorLabel = await evaluate("document.querySelector('.label').textContent");
 report.trustedTypes = await evaluate("typeof window.trustedTypes !== 'undefined'");
 
@@ -193,6 +195,11 @@ await evaluate("document.getElementById('sheet-close').click()");
 await sleep(300);
 report.readBack = await evaluate("document.querySelector('.read').textContent.trim().slice(0, 60)");
 report.revisionCount = await evaluate("document.querySelectorAll('.revision').length");
+report.dropLayout = await evaluate(`({
+  header: document.querySelector('.drop-head') !== null,
+  trust: document.querySelector('.file-panel .content-trust') !== null,
+  history: document.querySelector('.timeline-head')?.textContent.includes('history') ?? false,
+})`);
 report.shelfCount = await evaluate("document.getElementById('shelf-count').textContent");
 report.persistence = await evaluate(`
   new Promise((resolve, reject) => {
@@ -319,7 +326,7 @@ report.openedContent = await evaluate(
   "document.querySelector('.read').textContent.trim().slice(0, 40)",
 );
 report.openedTier = await evaluate(
-  "document.querySelector('.frame-head .label')?.textContent ?? '(none)'",
+  "document.querySelector('.drop-eyebrow .badge')?.textContent ?? '(none)'",
 );
 report.afterOpenBody = await evaluate("document.body.innerText.slice(0, 200)");
 report.afterOpenErrors = await evaluate("JSON.stringify(window.__errors ?? [])");
@@ -399,11 +406,17 @@ chrome.kill();
 
 const failures = [];
 if (!report.painted) failures.push("the interface did not paint");
+if (!report.honestyVisible || !report.statusBar.includes("protocol v10")) {
+  failures.push("the persistent trust/status strip did not paint");
+}
 if (report.recoveryGate !== "your Recovery Key" || !report.recoveryKeyPresent) {
   failures.push("the Recovery Key gate was not completed");
 }
 if (!report.link.startsWith(`${ORIGIN}/#v10/`)) failures.push("no capability link was produced");
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
+if (!report.dropLayout?.header || !report.dropLayout?.trust || !report.dropLayout?.history) {
+  failures.push("the integrated Drop/history layout did not paint");
+}
 if (!report.persistence.shelf) failures.push("the Shelf did not commit to IndexedDB");
 if (report.persistence.mutations !== null) failures.push("the completed mutation journal remains");
 if (report.persistence.destructive !== null) failures.push("an unexpected destructive journal exists");
