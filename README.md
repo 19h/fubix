@@ -25,7 +25,7 @@ Recovery is possible only with the Recovery Key; losing it is permanent.
 | History | Public authenticated child semantics are the single topology authority; encrypted bodies cannot contradict them, and non-repair child relations must match the Head state observed at permit issue. Each semantic CAS consumes exact child/certificate permits, with one active transition reservation per child. |
 | Concurrent edits | A stale sequential writer rebases on the current tips; a genuine race preserves the losing revision as a reachable branch. All 32 reachable tips can be merged or rotated. |
 | Rollback | Every retained checkpoint must match the exact manifest and policy at its generation in the served authorization ancestry; a merely newer alternate fork fails. Rollback-safe repair requires local and independently witnessed ancestors before signing, and readers recheck committed evidence. The no-anchor API is explicitly destructive recovery. |
-| Purge | A controller first commits a parentless current-state snapshot, then signs one complete canonical target plan. The service atomically freezes the Head, derives bounded batches from durable state, records removed/missing dispositions with target deletion, resumes after restart without the initiator, and releases the freeze only with exact terminal accounting. Clean devices can still open the retained current document. |
+| Retained-Drop purge | Creation is disabled in v10.1. The former snapshot-first workflow could select a new history floor before the exact destructive intent and server freeze were durably recoverable, and targeted removal did not match that full-history visibility change. Client, CLI, RPC, and Store boundaries reject before side effects. Exact replay and autonomous completion of an already-durable operation remain enabled. |
 | Deletion | Whole-Drop Delete atomically freezes the Head and snapshots the service's authoritative inventory—not a client traversal—before removing persisted and pending children. Per-target dispositions make cross-shard retries exact; the Head is buried only with a request-bound terminal receipt and complete removed/missing accounting. This is not a signed third-party proof about replicas, backups, or recipient copies. |
 | Recovery | Recoverable Shelf scans are complete-or-error and are groupable by the service. |
 | Native client | One operating-system writer lease spans each command, and a monotonic transactional Shelf revision rejects stale read-modify-write saves. Deterministic manifest v2 binds the clean source commit/tree/repository, workflow hash, toolchain, and every asset. Multi-operator offline Ed25519 verification and two isolated CI-runner rebuild comparisons ship; same-administration CI is not independent. |
@@ -115,8 +115,9 @@ and rejects any byte mismatch. It also output-compares the executable v10 model,
 exhausts the checksum-pinned bounded TLA+ configuration, builds checksum-pinned
 ProVerif 2.05 and compares its proof results, and exercises offline release-policy
 regressions. Local verification cannot produce that hosted
-identity or independent offline signatures. The v9 findings and exact residual
-release gates are reported in
+identity or independent offline signatures. The latest addressed-2 collector and destructive-state review is reported in
+[`docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md`](docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md).
+Earlier v9/v10 findings remain in
 [`docs/FUBIX-v10-SECURITY-DISPOSITION.md`](docs/FUBIX-v10-SECURITY-DISPOSITION.md).
 
 ## What remains outside the code

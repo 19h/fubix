@@ -183,29 +183,32 @@ Every catalog write prunes expired descriptors. Slot expiry is the greatest
 live immutable Drop boundary plus one scan epoch; an empty removal slot is a
 one-epoch authenticated tombstone. Delete and forget publish removal.
 
-History purge first commits a controller-authorized parentless snapshot and
-verification floor, then removes the superseded semantic ciphertext. A retained
-Drop therefore remains independently openable on a clean device at its current
-document while the purged history cannot be reconstructed. Transition and
-authorization proofs required to authenticate the snapshot remain. Purge never
-buries the live Head.
+Creation of a retained-Drop Purge is disabled in v10.1. The former workflow
+selected a controller-authorized parentless snapshot before the exact Purge
+intent and server freeze shared a durable linearization point. A crash could
+therefore retain the history-floor cutover with no recoverable operation.
+Targeted Purge also changed visibility as full-history compaction while naming
+only a subset for physical removal. Neither behavior is a supported operation.
 
-Purge and Delete use a distinct encrypted `PendingDestructiveOperation`. Before
-the first transmission it contains the operation and Drop identity, exact
-predecessor generation/manifest/lifetime, capability, globally ordered complete
-target plan, the one canonical signed begin command, and the immutable identity
-expected in the terminal receipt. The client validates the complete target set,
-shape, commitment, and signature again before replay. A Head mutation and a
-destructive operation cannot coexist for one Drop except for the constrained
-handoff from an already locally anchored `HeadHistoricalImport`: its exact
-successor must be the Purge predecessor, and recovery publishes and retires that
-snapshot intent before replaying the destructive begin command.
+`NEW_RETAINED_DROP_PURGE_ALLOWED` is false. `Drop::purge`,
+`Drop::purge_history`, `Session::prepare_destructive`, the CLI, the generic
+Purge RPC, and direct Store authorization reject a new Purge before snapshot
+construction, Head mutation, local journaling, randomness, network I/O, server
+freeze, or deletion. Browser/WASM exports provide restoration of encrypted
+pre-existing destructive journals but no retained-purge creation operation.
+Whole-Drop Delete is separately typed and remains supported.
 
-The Head shard atomically persists the canonical signed begin command, exact
-predecessor/policy commitments, authorizing authority summary and Grant
-commitment, complete target inventory, cursor/counts, and terminal phase, and
-sets its mutation freeze before the first target deletion. From that point, the
-store derives bounded batches and cursors exclusively from the durable plan.
+An already-durable `PendingDestructiveOperation` or server operation is not
+stranded by the creation gate. The client may replay its exact canonical begin
+command, and the Store consults terminal and idempotency state before applying
+the new-operation policy. Autonomous server continuation also remains enabled.
+
+For such an existing operation, the Head-shard record contains the canonical
+signed begin command, exact predecessor/policy commitments, authorizing
+authority summary and Grant commitment, complete target inventory,
+cursor/counts, terminal phase, and a mutation freeze established before the
+first target deletion. From that point, the store derives bounded batches and
+cursors exclusively from the durable plan.
 Restart revalidates the signed command against the exact frozen evidence; it
 never reinterprets the operation against a later mutable policy. Each target
 shard commits a removed/missing
@@ -214,10 +217,28 @@ deletion and anchor progress replays the same accounting. The background
 collector autonomously resumes nonterminal operations after process restart
 without the initiating client or Grant.
 
-The operation and its dispositions survive through the Drop's immutable
+Terminalization leaves the operation in a durable work queue until its exact
+terminal receipt has been idempotently replicated to every participating target
+shard. The anchor records a bounded synchronization cursor and removes the work
+entry only after all target slices acknowledge the evidence. A target shard may
+reclaim dispositions after the immutable boundary only when that local receipt
+matches the operation identity, lifetime, and complete accounting. Thus a stuck
+operation cannot globally retain unrelated terminal state, while absence of an
+anchor record is never treated as proof of completion.
+
+Collector discovery and expiry scans are independently bounded and persist
+round-robin cursors. The configured per-shard budget is restricted to
+`1..=4096` and destructive continuation charges target units rather than whole
+operations. Errors are surfaced after other bounded work has had an opportunity
+to progress, and the collector backs off before retrying a faulty pass. An
+explicit destructive-state schema marker rejects unsafe legacy rows before the
+listener starts; startup repair checks operation/work/synchronized state,
+expiry/disposition/evidence relations, and persistent cursors.
+
+Existing operation state and its dispositions survive through the Drop's immutable
 `absolute_max_expiry`, rather than the shorter generic nonce window. After the
 frozen inventory is fully accounted, Delete atomically commits the Head
-tombstone's terminal commitment; Purge atomically releases the Head freeze. The
+tombstone's terminal commitment; an existing Purge atomically releases the Head freeze. The
 terminal receipt binds the operation, locator, predecessor, signed plan,
 complete authoritative inventory commitment, target count, removed count,
 missing count, request commitment, and immutable lifetime. The client replays
@@ -247,8 +268,9 @@ enter the source release.
 
 The v10 executable model enumerates crash cuts and the repaired mutation,
 recovery, freshness, catalog-merge/clock, quota, Grant-install, pruning, and
-post-purge deletion rules. The checked v10.1 purge transaction model places
-every mutation class and a restart at every durable operation boundary. The
+post-purge deletion rules. The checked v10.1 purge transaction model rejects
+new initiation and places every mutation class and a restart at every boundary
+of an already-durable operation. The
 supplied review models separately demonstrate the old partial-deletion
 counterexample and the corrected frozen restart path; Rust tests cover an
 actual database restart at the target-disposition/anchor-cursor crash boundary.

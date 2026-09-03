@@ -48,6 +48,7 @@ pub mod error;
 pub mod grants;
 pub mod join;
 pub mod mutation;
+pub mod retained_purge_guard;
 // Durable local state needs a filesystem, which the web does not have.
 #[cfg(not(target_family = "wasm"))]
 pub mod local;

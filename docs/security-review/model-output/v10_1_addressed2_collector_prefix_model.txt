@@ -1,0 +1,6 @@
+v10.1 addressed-2 frozen-prefix model
+vulnerable removed unrelated object: False
+vulnerable frozen prefix remains: True
+corrected removed unrelated object by pass 2: True
+corrected preserved frozen anchor: True
+corrected scans remained bounded to one entry: True

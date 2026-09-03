@@ -187,6 +187,7 @@ impl Store {
             max_batch: config.max_batch,
             durable: config.durable,
             cache_bytes: config.cache_bytes,
+            repair_on_open: config.repair_on_open,
         };
 
         let mut shards = Vec::with_capacity(config.shards);
@@ -369,6 +370,9 @@ impl Store {
         let authorization = primary.authorize_purge(command).await?;
         let outcome = authorization.outcome;
         if matches!(outcome, Outcome::Terminal(_)) {
+            if let Some(execution) = authorization.execution {
+                return Ok(Outcome::Terminal(self.drive_purge(execution).await?));
+            }
             return Ok(outcome);
         }
         if !outcome.is_accepted() {
@@ -381,31 +385,44 @@ impl Store {
         Ok(Outcome::Terminal(self.drive_purge(execution).await?))
     }
 
+    async fn drive_purge(&self, execution: PurgeExecution) -> Result<DestructiveReceipt> {
+        loop {
+            if let Some(receipt) = self.drive_purge_step(&execution, MAX_PURGE_TARGETS).await? {
+                return Ok(receipt);
+            }
+        }
+    }
+
+    /// Executes at most one server-derived destructive-operation batch.
+    ///
+    /// The public request path calls this repeatedly to obtain a terminal
+    /// receipt. The collector calls it once per discovered operation so its
+    /// configured budget bounds target work as well as operation discovery.
     #[expect(
         clippy::too_many_lines,
-        reason = "the driver keeps batch dispatch, durable progress, race reconciliation, and receipt checks visible in one state-machine loop"
+        reason = "one batch keeps dispatch, durable progress, and race reconciliation visible"
     )]
-    async fn drive_purge(&self, mut execution: PurgeExecution) -> Result<DestructiveReceipt> {
-        let primary_index = self.shard_index(execution.anchor);
+    async fn drive_purge_step(
+        &self,
+        expected: &PurgeExecution,
+        target_budget: usize,
+    ) -> Result<Option<DestructiveReceipt>> {
+        let primary_index = self.shard_index(expected.anchor);
         let primary = self
             .shards
             .get(primary_index)
             .ok_or(StoreError::Config("primary shard is unavailable"))?;
-        // Every dispatch starts from a fully validated durable record. This is
-        // both restart recovery and the fail-closed boundary for corrupted
-        // operation bytes; no target side effect may precede it.
-        let current = primary
-            .purge_execution(execution.anchor, execution.manifest.operation_id)
+        let execution = primary
+            .purge_execution(expected.anchor, expected.manifest.operation_id)
             .await?
             .ok_or(StoreError::Corrupt {
                 context: "purge operation disappeared before execution",
             })?;
-        if !current.same_operation(&execution) {
+        if !execution.same_operation(expected) {
             return Err(StoreError::Corrupt {
                 context: "purge operation identity changed before execution",
             });
         }
-        execution = current;
         if execution.terminal {
             let receipt = execution.receipt();
             if !receipt.accounting_valid() {
@@ -413,143 +430,228 @@ impl Store {
                     context: "terminal purge receipt has invalid accounting",
                 });
             }
-            return Ok(receipt);
-        }
-        loop {
-            let start = execution.next_index as usize;
+            let start = execution.terminal_sync_next as usize;
             if start > execution.targets.len() {
                 return Err(StoreError::Corrupt {
-                    context: "purge cursor exceeds target inventory",
+                    context: "terminal evidence cursor exceeds target inventory",
                 });
             }
+            let target_budget = target_budget.clamp(1, MAX_PURGE_TARGETS);
             let end = start
-                .saturating_add(MAX_PURGE_TARGETS)
+                .saturating_add(target_budget)
                 .min(execution.targets.len());
-            let batch = execution.targets[start..end].to_vec();
-            let mut grouped = std::collections::BTreeMap::<usize, Vec<Locator>>::new();
-            for target in &batch {
-                grouped
-                    .entry(self.shard_index(*target))
-                    .or_default()
-                    .push(*target);
+            let mut target_shards = std::collections::BTreeSet::new();
+            for target in &execution.targets[start..end] {
+                target_shards.insert(self.shard_index(*target));
             }
-            let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
-                Burial::Deleted
-            } else {
-                Burial::Purged
-            };
-            let mut report = PurgeTargetReport::default();
-            for (index, targets) in grouped {
-                let shard = self
-                    .shards
+            for index in target_shards {
+                self.shards
                     .get(index)
-                    .ok_or(StoreError::Config("target shard is unavailable"))?;
-                report.merge(
-                    shard
-                        .purge_operation_targets(
-                            execution.anchor,
-                            execution.manifest.operation_id,
-                            targets,
-                            execution.authorized_at,
-                            cause,
-                            execution.absolute_max_expiry,
-                        )
-                        .await?,
-                )?;
+                    .ok_or(StoreError::Config("target shard is unavailable"))?
+                    .mark_purge_terminal(execution.clone())
+                    .await?;
             }
-            if !primary
-                .complete_purge_batch(
-                    execution.clone(),
-                    batch.clone(),
-                    report.removed_count,
-                    report.missing_count,
-                )
+            let _ = primary
+                .advance_terminal_sync(execution.clone(), end.saturating_sub(start))
+                .await?;
+            let current = primary
+                .purge_execution(execution.anchor, execution.manifest.operation_id)
                 .await?
-            {
-                let current = primary
-                    .purge_execution(execution.anchor, execution.manifest.operation_id)
-                    .await?
-                    .ok_or(StoreError::Corrupt {
-                        context: "purge operation disappeared during execution",
-                    })?;
-                if !current.same_operation(&execution) {
-                    return Err(StoreError::Corrupt {
-                        context: "purge operation identity changed during execution",
-                    });
-                }
-                if current.terminal {
-                    let receipt = current.receipt();
-                    if !receipt.accounting_valid() {
-                        return Err(StoreError::Corrupt {
-                            context: "terminal purge receipt has invalid accounting",
-                        });
-                    }
-                    return Ok(receipt);
-                }
-                execution = current;
-                continue;
-            }
-            execution.next_index = u32::try_from(end).map_err(|_| StoreError::Corrupt {
-                context: "purge cursor exceeds u32",
-            })?;
-            execution.removed_count = execution
-                .removed_count
-                .checked_add(report.removed_count)
                 .ok_or(StoreError::Corrupt {
-                    context: "purge removed count overflow",
+                    context: "purge operation disappeared during terminal synchronization",
                 })?;
-            execution.missing_count = execution
-                .missing_count
-                .checked_add(report.missing_count)
-                .ok_or(StoreError::Corrupt {
-                    context: "purge missing count overflow",
-                })?;
-            if end == execution.targets.len() {
-                execution.terminal = true;
-                let receipt = execution.receipt();
-                if !receipt.accounting_valid() {
-                    return Err(StoreError::Corrupt {
-                        context: "terminal purge receipt has invalid accounting",
-                    });
-                }
-                return Ok(receipt);
+            if !current.same_operation(&execution) {
+                return Err(StoreError::Corrupt {
+                    context: "purge operation identity changed during terminal synchronization",
+                });
             }
+            if current.terminal_sync_next as usize == current.targets.len() {
+                return Ok(Some(current.receipt()));
+            }
+            if current.terminal_sync_next <= execution.terminal_sync_next {
+                return Err(StoreError::Corrupt {
+                    context: "terminal synchronization did not advance its durable cursor",
+                });
+            }
+            return Ok(None);
         }
+
+        let start = execution.next_index as usize;
+        if start > execution.targets.len() {
+            return Err(StoreError::Corrupt {
+                context: "purge cursor exceeds target inventory",
+            });
+        }
+        let target_budget = target_budget.clamp(1, MAX_PURGE_TARGETS);
+        let end = start
+            .saturating_add(target_budget)
+            .min(execution.targets.len());
+        let batch = execution.targets[start..end].to_vec();
+        let mut grouped = std::collections::BTreeMap::<usize, Vec<Locator>>::new();
+        for target in &batch {
+            grouped
+                .entry(self.shard_index(*target))
+                .or_default()
+                .push(*target);
+        }
+        let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
+            Burial::Deleted
+        } else {
+            Burial::Purged
+        };
+        let mut report = PurgeTargetReport::default();
+        for (index, targets) in grouped {
+            let shard = self
+                .shards
+                .get(index)
+                .ok_or(StoreError::Config("target shard is unavailable"))?;
+            report.merge(
+                shard
+                    .purge_operation_targets(
+                        execution.anchor,
+                        execution.manifest.operation_id,
+                        targets,
+                        execution.authorized_at,
+                        cause,
+                        execution.absolute_max_expiry,
+                    )
+                    .await?,
+            )?;
+        }
+        let _ = primary
+            .complete_purge_batch(
+                execution.clone(),
+                batch,
+                report.removed_count,
+                report.missing_count,
+            )
+            .await?;
+
+        // Always reload the committed source of truth. A racing driver may
+        // have advanced more than this caller, but stable operation identity
+        // must remain unchanged.
+        let current = primary
+            .purge_execution(execution.anchor, execution.manifest.operation_id)
+            .await?
+            .ok_or(StoreError::Corrupt {
+                context: "purge operation disappeared during execution",
+            })?;
+        if !current.same_operation(&execution) {
+            return Err(StoreError::Corrupt {
+                context: "purge operation identity changed during execution",
+            });
+        }
+        if current.terminal {
+            // Terminalization and evidence fan-out are deliberately separate
+            // durable steps. The next bounded iteration performs the fan-out.
+            return Ok(None);
+        }
+        if current.next_index <= execution.next_index {
+            return Err(StoreError::Corrupt {
+                context: "purge batch completed without advancing its durable cursor",
+            });
+        }
+        Ok(None)
     }
 
-    /// Resumes every durable nonterminal destructive operation without its
-    /// initiating client, grant, or original request process.
-    pub async fn resume_pending_purges(&self, budget_per_shard: usize) -> Result<usize> {
+    async fn resume_pending_purges_pass(
+        &self,
+        budget_per_shard: usize,
+    ) -> (usize, bool, Option<StoreError>) {
+        if budget_per_shard == 0 {
+            return (0, false, None);
+        }
+
         let mut resumed = 0usize;
+        let mut had_work = false;
+        let mut deferred_error = None;
         for shard in &self.shards {
-            for execution in shard.pending_purges(budget_per_shard).await? {
-                self.drive_purge(execution).await?;
-                resumed = resumed.saturating_add(1);
+            let scan = match shard.pending_purges(budget_per_shard).await {
+                Ok(scan) => scan,
+                Err(error) => {
+                    if deferred_error.is_none() {
+                        deferred_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+            had_work |= scan.had_work;
+            if scan.corrupt_records != 0 && deferred_error.is_none() {
+                deferred_error = Some(StoreError::Corrupt {
+                    context: "one or more pending purge operations are malformed",
+                });
+            }
+            let mut remaining = budget_per_shard;
+            for execution in scan.executions {
+                if remaining == 0 {
+                    break;
+                }
+                let pending_targets = execution
+                    .targets
+                    .len()
+                    .saturating_sub(execution.next_index as usize);
+                // A zero-target Delete still performs one durable terminalization
+                // step, so charge at least one unit of the collector budget.
+                let step_budget = pending_targets.min(remaining).clamp(1, MAX_PURGE_TARGETS);
+                // Charge the attempted step even when a target shard is currently
+                // unavailable. Otherwise one faulty operation could make a
+                // nominally bounded pass attempt every later operation at full
+                // cost as well.
+                remaining = remaining.saturating_sub(step_budget);
+                match self.drive_purge_step(&execution, step_budget).await {
+                    Ok(_) => resumed = resumed.saturating_add(1),
+                    Err(error) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(error);
+                        }
+                    }
+                }
             }
         }
-        Ok(resumed)
+        (resumed, had_work, deferred_error)
+    }
+
+    /// Resumes durable nonterminal destructive operations without their
+    /// initiating client, grant, or original request process.
+    ///
+    /// Work and errors are isolated by anchor shard: a malformed or unavailable
+    /// operation is surfaced after other shards have received their bounded
+    /// progress opportunity.
+    pub async fn resume_pending_purges(&self, budget_per_shard: usize) -> Result<usize> {
+        let (resumed, _, error) = self.resume_pending_purges_pass(budget_per_shard).await;
+        if let Some(error) = error {
+            Err(error)
+        } else {
+            Ok(resumed)
+        }
     }
 
     /// Runs one bounded collection pass across every shard.
     pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
-        self.resume_pending_purges(budget_per_shard).await?;
-        // Target-shard disposition indexes do not carry a second copy of the
-        // anchor's terminal bit. If the operation budget left any work, defer
-        // every ordinary expiry pass so no target shard can reclaim a cursor-
-        // lag disposition belonging to a still-frozen operation.
+        let (resumed, had_destructive_work, mut deferred_error) =
+            self.resume_pending_purges_pass(budget_per_shard).await;
+        let mut report = CollectReport {
+            destructive_progress: resumed > 0,
+            more_work: had_destructive_work,
+            ..CollectReport::default()
+        };
+        // One conservative follow-up observes whether this pass drained the
+        // queue; partial target work and terminal-evidence fan-out therefore
+        // continue immediately without a global cleanup dependency.
+
         for shard in &self.shards {
-            if !shard.pending_purges(1).await?.is_empty() {
-                return Ok(CollectReport {
-                    more_work: true,
-                    ..CollectReport::default()
-                });
-            }
-        }
-        let mut report = CollectReport::default();
-        for shard in &self.shards {
-            let mut partial = shard.collect(now, budget_per_shard).await?;
+            let mut partial = match shard.collect(now, budget_per_shard).await {
+                Ok(partial) => partial,
+                Err(error) => {
+                    if deferred_error.is_none() {
+                        deferred_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+
             for fence in core::mem::take(&mut partial.expired_child_fences) {
-                if !self
+                let target_fenced = match self
                     .shard(fence.child)
                     .purge_targets(
                         fence.anchor,
@@ -558,26 +660,55 @@ impl Store {
                         Burial::Expired,
                         fence.absolute_max_expiry,
                     )
-                    .await?
+                    .await
                 {
-                    return Err(StoreError::Engine(
-                        "expired child reservation could not fence its target locator".into(),
-                    ));
+                    Ok(accounted) => accounted,
+                    Err(error) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                if !target_fenced {
+                    if deferred_error.is_none() {
+                        deferred_error = Some(StoreError::Engine(
+                            "expired child reservation could not fence its target locator".into(),
+                        ));
+                    }
+                    continue;
                 }
-                if !self
+
+                match self
                     .shard(fence.anchor)
                     .account_purged_children(fence.anchor, vec![fence.child])
-                    .await?
+                    .await
                 {
-                    return Err(StoreError::Engine(
-                        "expired child reservation could not retire its inventory".into(),
-                    ));
+                    Ok(true) => {
+                        partial.child_permits_reclaimed =
+                            partial.child_permits_reclaimed.saturating_add(1);
+                    }
+                    Ok(false) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(StoreError::Engine(
+                                "expired child reservation could not retire its inventory".into(),
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        if deferred_error.is_none() {
+                            deferred_error = Some(error);
+                        }
+                    }
                 }
-                partial.child_permits_reclaimed = partial.child_permits_reclaimed.saturating_add(1);
             }
             report.merge(partial);
         }
-        Ok(report)
+        if let Some(error) = deferred_error {
+            Err(error)
+        } else {
+            Ok(report)
+        }
     }
 
     /// Checks cross-table consistency across every shard.

@@ -31,18 +31,19 @@ use fubix_client::{
 use fubix_proto::capability::Capability;
 use fubix_proto::codec::{Decode as _, Encode as _};
 use fubix_proto::crypto::{Digest, SigningKey, SymmetricKey};
-use fubix_proto::ids::{InvitationId, Locator, ROOT_GRANT_ID};
+use fubix_proto::ids::{InvitationId, Locator, ROOT_GRANT_ID, RequestNonce};
 use fubix_proto::keys::{DropSecrets, PersonaKeys, RecoveryKey};
 use fubix_proto::objects::{
     AttributionMode, Audience, Checkpoint, Document, DocumentFile, HeadTransition, ObjectKind,
     PriorHistoryPolicy, WitnessCheckpoint,
 };
 use fubix_proto::rights::Rights;
-use fubix_proto::suite::{Suite, Version};
+use fubix_proto::suite::{PROTOCOL_VERSION, Suite, Version};
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
 use fubix_proto::wire::{
-    CasRequest, DestructiveReceipt, Operation, PurgeRequest, RejectionCode, ResponseKind,
-    body_hash, purge_body,
+    CasRequest, DestructiveReceipt, Operation, PurgeManifest, PurgeRequest, RejectionCode,
+    RequestContext, ResponseKind, authority_set_hash, body_hash, destructive_request_commitment,
+    purge_body, purge_target_set_hash,
 };
 use fubix_proto::witness::MerkleLog;
 use fubix_server::config::{AdmissionConfig, Config, StorageConfig};
@@ -1407,7 +1408,7 @@ async fn quarantined_history_requires_a_fresh_controller_import() {
 }
 
 #[tokio::test]
-async fn targeted_purge_commits_an_openable_snapshot_before_removal() {
+async fn targeted_purge_is_rejected_before_snapshot_journal_or_removal() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let scope = secrets.scope;
@@ -1423,8 +1424,47 @@ async fn targeted_purge_commits_an_openable_snapshot_before_removal() {
     owner.edit(&document("two")).await.unwrap();
     let missing = owner.head().heads[0];
     let capability = owner.capability().clone();
-    owner.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
-    owner.purge(&[missing]).await.unwrap();
+    let original_head = owner.head().clone();
+    let original_history = owner
+        .history()
+        .into_iter()
+        .map(|revision| revision.hash)
+        .collect::<Vec<_>>();
+    let original_locators = owner.reachable_locators().unwrap();
+    let journal = Arc::new(RecordingMutationJournal::default());
+    owner.set_mutation_journal(journal.clone());
+    let result = owner.purge(&[missing]).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Verification(ref reason))
+            if reason == fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE
+    ));
+    assert_eq!(owner.head(), &original_head);
+    assert_eq!(
+        owner
+            .history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
+    for locator in original_locators {
+        assert!(harness.session.fetch(locator).await.unwrap().is_some());
+    }
+    assert!(
+        journal
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert!(
+        journal
+            .destructive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
 
     let reopened = Drop::open(
         &harness.session,
@@ -1434,7 +1474,14 @@ async fn targeted_purge_commits_an_openable_snapshot_before_removal() {
     .await
     .unwrap();
     assert_eq!(reopened.document().unwrap(), document("two"));
-    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(
+        reopened
+            .history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
 }
 
 /// `A-05`: recovery from the Recovery Key alone, on a device with no local state.
@@ -2372,7 +2419,7 @@ async fn native_delete_terminal_receipt_is_durable_before_journal_retirement() {
 }
 
 #[tokio::test]
-async fn native_purge_hands_off_from_its_exact_locally_anchored_snapshot() {
+async fn native_purge_rejection_leaves_local_state_unchanged() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let scope = secrets.scope;
@@ -2411,25 +2458,36 @@ async fn native_purge_hands_off_from_its_exact_locally_anchored_snapshot() {
         local.save_shelf(&shelf).unwrap();
     }
 
+    let original_head = drop.head().clone();
+    let original_history = drop
+        .history()
+        .into_iter()
+        .map(|revision| revision.hash)
+        .collect::<Vec<_>>();
     drop.set_mutation_journal(journal.clone());
-    drop.purge_history().await.unwrap();
+    let result = drop.purge_history().await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Verification(ref reason))
+            if reason == fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE
+    ));
+    assert_eq!(drop.head(), &original_head);
+    assert_eq!(
+        drop.history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
 
     let mut local = journal.local_store().unwrap();
     assert!(local.pending_destructive().unwrap().is_empty());
-    let pending = local.pending_mutations().unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(
-        pending[0].phase,
-        fubix_client::MutationPhase::LocallyAnchored
-    );
+    assert!(local.pending_mutations().unwrap().is_empty());
     let shelf = local
         .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
         .unwrap()
         .unwrap();
-    let receipt = shelf.destructive_receipt(scope).unwrap();
-    assert_eq!(receipt.operation, Operation::Purge);
-    assert!(receipt.accounting_valid());
-    local.complete_mutation(pending[0].request_nonce).unwrap();
+    assert!(shelf.destructive_receipt(scope).is_none());
     std::mem::drop(local);
 
     let reopened = Drop::open(
@@ -2440,12 +2498,22 @@ async fn native_purge_hands_off_from_its_exact_locally_anchored_snapshot() {
     .await
     .unwrap();
     assert_eq!(reopened.document().unwrap(), document("two"));
-    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(
+        reopened
+            .history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the journal regression constructs one complete legacy request and then mutates each bound target-set dimension"
+)]
 fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
-    let harness = harness();
     let (_, secrets, _) = owner_identity();
     let capability = Capability::owner(
         Version::CURRENT,
@@ -2462,31 +2530,61 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
         observed_at: T0,
         witness_tree_heads: Vec::new(),
     };
-    let prepared = harness
-        .session
-        .prepare_destructive(
-            Operation::Purge,
-            capability.head_locator().unwrap(),
-            vec![
-                Locator::from_bytes([0x83; 32]),
-                Locator::from_bytes([0x84; 32]),
-                Locator::from_bytes([0x85; 32]),
-            ],
-            predecessor.generation,
-            predecessor.manifest_digest,
-            predecessor.absolute_max_expiry,
-            &signer,
-            ROOT_GRANT_ID,
-        )
-        .unwrap();
+    let locator = capability.head_locator().unwrap();
+    let targets = vec![
+        Locator::from_bytes([0x83; 32]),
+        Locator::from_bytes([0x84; 32]),
+        Locator::from_bytes([0x85; 32]),
+    ];
+    let manifest = PurgeManifest {
+        operation_id: RequestNonce::from_bytes([0x87; 16]),
+        target_set_hash: purge_target_set_hash(&targets),
+        total_targets: u32::try_from(targets.len()).unwrap(),
+        batch_count: 1,
+    };
+    let context = RequestContext {
+        protocol_version: PROTOCOL_VERSION,
+        operation: Operation::Purge,
+        locator,
+        expected_generation: predecessor.generation,
+        request_nonce: RequestNonce::from_bytes([0x88; 16]),
+        body_hash: body_hash(&purge_body(&manifest, 0, true, &targets)),
+        authority_set_hash: authority_set_hash(None),
+        requested_expiry: Timestamp::EPOCH,
+        grant_id: ROOT_GRANT_ID,
+        key_epoch: 0,
+        control_anchor: None,
+        expected_manifest: Some(predecessor.manifest_digest),
+        object_kind: ObjectKind::Head,
+    };
+    let request = PurgeRequest {
+        request: context.sign(&signer),
+        targets,
+        manifest,
+        batch_index: 0,
+        finalize: true,
+    };
+    let expected_receipt = DestructiveReceipt {
+        operation: Operation::Purge,
+        locator,
+        expected_generation: predecessor.generation,
+        expected_manifest: predecessor.manifest_digest,
+        manifest,
+        request_commitment: destructive_request_commitment(&request),
+        absolute_max_expiry: predecessor.absolute_max_expiry,
+        target_count: manifest.total_targets,
+        removed_count: 0,
+        missing_count: 0,
+        terminal_manifest: manifest.target_set_hash,
+    };
     let operation = PendingDestructiveOperation {
-        operation_id: prepared.expected_receipt().manifest.operation_id,
+        operation_id: manifest.operation_id,
         operation: Operation::Purge,
         scope: capability.scope,
         capability: capability.to_fragment(),
         predecessor,
-        canonical_requests: prepared.canonical_requests(),
-        expected_receipt: prepared.expected_receipt(),
+        canonical_requests: vec![request.to_canonical()],
+        expected_receipt,
         phase: DestructivePhase::Prepared,
     };
     assert!(operation.prepared_requests().is_ok());
@@ -2752,10 +2850,10 @@ async fn expiry_moves_only_within_the_immutable_boundary() {
     assert_eq!(shortened, T0.saturating_add(Duration::from_days(1)));
 }
 
-/// §13.5: purge and delete are different operations with different consequences.
-/// Purging removes revision ciphertext and leaves the Drop; deleting removes it.
+/// Retained purge is fail-closed; whole-Drop deletion remains independently
+/// available and inventory-owned by the server.
 #[tokio::test]
-async fn purging_history_is_not_the_same_as_deleting_the_drop() {
+async fn unsupported_purge_preserves_history_while_delete_remains_available() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let deletion_persona = recovery.roots().persona(secrets.scope);
@@ -2773,28 +2871,47 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     drop.edit(&document("two")).await.unwrap();
     let history = drop.reachable_locators().unwrap();
     assert!(history.len() >= 2);
+    let original_head = drop.head().clone();
+    let original_history = drop
+        .history()
+        .into_iter()
+        .map(|revision| revision.hash)
+        .collect::<Vec<_>>();
 
-    drop.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
-    drop.purge_history().await.unwrap();
+    let journal = Arc::new(RecordingMutationJournal::default());
+    drop.set_mutation_journal(journal.clone());
+    let result = drop.purge_history().await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Verification(ref reason))
+            if reason == fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE
+    ));
+    assert_eq!(drop.head(), &original_head);
+    assert_eq!(
+        drop.history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
+    assert!(
+        journal
+            .destructive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
 
-    // The Drop still exists: its Head is intact and its address is still live.
+    // The Drop and every pre-existing history object remain intact.
     let head = harness
         .session
         .fetch(drop.locator().unwrap())
         .await
         .unwrap();
-    assert!(head.is_some(), "purging history must not remove the Drop");
-    // Prior content ciphertext is gone. Administrative authorization proofs
-    // and the new parentless snapshot remain.
-    let mut removed = 0;
+    assert!(head.is_some());
     for locator in &history {
-        if harness.session.fetch(*locator).await.unwrap().is_none() {
-            removed += 1;
-        }
+        assert!(harness.session.fetch(*locator).await.unwrap().is_some());
     }
-    assert!(removed >= 2, "semantic history survived a purge");
-    // A clean reader reconstructs the retained current document from the
-    // authenticated snapshot without any removed object.
     let reopened = Drop::open(
         &harness.session,
         drop.capability().clone(),
@@ -2803,7 +2920,14 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     .await
     .unwrap();
     assert_eq!(reopened.document().unwrap(), document("two"));
-    assert_eq!(reopened.history().len(), 1);
+    assert_eq!(
+        reopened
+            .history()
+            .into_iter()
+            .map(|revision| revision.hash)
+            .collect::<Vec<_>>(),
+        original_history
+    );
 
     // A fresh process can still authenticate the live administrative state
     // without accepting the now-missing semantic history, then delete it.
@@ -2815,9 +2939,6 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
     deletion.set_mutation_journal(Arc::new(RecordingMutationJournal::default()));
     deletion.delete().await.unwrap();
     assert!(harness.session.fetch(locator).await.unwrap().is_none());
-    // The earlier terminal Purge proof remains valid after a later Delete, so
-    // autonomous recovery/collection must not mistake the legitimate lifecycle
-    // transition for durable-operation corruption.
     harness
         .loopback
         .state
@@ -2827,75 +2948,42 @@ async fn purging_history_is_not_the_same_as_deleting_the_drop() {
         .unwrap();
 }
 
-/// Histories larger than one internal batch are transmitted as one complete
-/// signed plan and accounted before the operation reports success.
-#[tokio::test]
-async fn purge_manifests_span_more_than_256_history_objects() {
+/// The fail-closed policy applies before even a valid multi-batch manifest is
+/// constructed, independent of target-set size.
+#[test]
+fn multi_batch_purge_plans_are_rejected_at_the_creation_boundary() {
     let harness = harness();
-    let (_, secrets, persona) = owner_identity();
-    let mut drop = Drop::create(
-        &harness.session,
-        secrets,
-        persona,
-        &document("base"),
-        DropOptions::default(),
-    )
-    .await
-    .unwrap();
-
-    for index in 0..257 {
-        drop.append_only(&document(&format!("branch {index}")))
-            .await
-            .unwrap();
-    }
-    let targets = drop.reachable_locators().unwrap();
+    let (_, secrets, _) = owner_identity();
+    let capability = Capability::owner(
+        Version::CURRENT,
+        secrets.scope,
+        secrets.root,
+        secrets.authority,
+    );
+    let signer = capability.signing_key().unwrap();
+    let targets = (0..=fubix_proto::wire::MAX_PURGE_TARGETS)
+        .map(|index| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&u32::try_from(index).unwrap().to_be_bytes());
+            Locator::from_bytes(bytes)
+        })
+        .collect::<Vec<_>>();
     assert!(targets.len() > fubix_proto::wire::MAX_PURGE_TARGETS);
-
-    let journal = Arc::new(RecordingMutationJournal::default());
-    drop.set_mutation_journal(journal.clone());
-    drop.purge_history().await.unwrap();
-    {
-        let prepared = journal
-            .destructive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(prepared[0].canonical_requests.len(), 1);
-        assert!(prepared[0].expected_receipt.manifest.batch_count > 1);
-    }
-    {
-        let terminal = journal
-            .terminal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(terminal.len(), 1);
-        assert!(terminal[0].accounting_valid());
-        assert_eq!(terminal[0].target_count, terminal[0].removed_count);
-        assert_eq!(terminal[0].missing_count, 0);
-    }
-    let mut removed = 0;
-    let mut retained = 0;
-    for locator in targets {
-        if harness.session.fetch(locator).await.unwrap().is_none() {
-            removed += 1;
-        } else {
-            retained += 1;
-        }
-    }
-
-    assert!(removed > fubix_proto::wire::MAX_PURGE_TARGETS);
-    assert!(
-        retained > 0,
-        "administrative authorization proofs must survive"
+    let result = harness.session.prepare_destructive(
+        Operation::Purge,
+        capability.head_locator().unwrap(),
+        targets,
+        1,
+        Digest::from_bytes([0xD7; 32]),
+        T0.saturating_add(MAX_LIFETIME),
+        &signer,
+        ROOT_GRANT_ID,
     );
-    assert!(
-        harness
-            .session
-            .fetch(drop.locator().unwrap())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(matches!(
+        result,
+        Err(ClientError::Verification(ref reason))
+            if reason == fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE
+    ));
 }
 
 #[test]
@@ -2926,7 +3014,11 @@ fn purge_plans_over_the_server_inventory_bound_fail_before_transmission() {
         &signer,
         ROOT_GRANT_ID,
     );
-    assert!(matches!(result, Err(ClientError::Verification(_))));
+    assert!(matches!(
+        result,
+        Err(ClientError::Verification(ref reason))
+            if reason == fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE
+    ));
 }
 
 /// §6.2.29: an interrupted creation leaves a link the user can still reach.

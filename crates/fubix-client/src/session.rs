@@ -370,7 +370,10 @@ impl Session {
         )
     }
 
-    /// Purges ciphertext, or deletes objects outright.
+    /// Submits a destructive operation.
+    ///
+    /// New retained-Drop Purge is rejected during preparation; Delete and exact
+    /// replay of already-prepared operations remain separate supported paths.
     #[expect(
         clippy::too_many_arguments,
         reason = "a purge binds its full signed object, generation, manifest, grant, and signer context"
@@ -399,7 +402,10 @@ impl Session {
         self.submit_prepared_destructive(&prepared).await
     }
 
-    /// Constructs the exact signed purge/delete plan without transmitting it.
+    /// Constructs an exact signed destructive plan without transmitting it.
+    ///
+    /// New retained-Drop Purge is rejected before target normalization,
+    /// randomness, signing, persistence, or transport.
     #[expect(
         clippy::too_many_arguments,
         reason = "the journal binds the complete destructive authorization context"
@@ -418,6 +424,13 @@ impl Session {
         if !matches!(operation, Operation::Purge | Operation::Delete) {
             return Err(ClientError::Verification(
                 "unsupported destructive operation".into(),
+            ));
+        }
+        if operation == Operation::Purge
+            && !crate::retained_purge_guard::new_retained_drop_purge_allowed()
+        {
+            return Err(ClientError::Verification(
+                crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
             ));
         }
         targets.sort_unstable();

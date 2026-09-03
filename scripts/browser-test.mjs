@@ -146,12 +146,30 @@ report.recoveryGate = await evaluate("document.getElementById('sheet-title').tex
 report.recoveryKeyPresent = await evaluate(
   "document.querySelector('#sheet-body .field-value')?.textContent.startsWith('fbxrk1') ?? false",
 );
-const recoveryKey = await evaluate(
-  "document.querySelector('#sheet-body .field-value')?.textContent ?? ''",
-);
+report.recoveryGateNondismissible = await evaluate(`
+  (() => {
+    document.getElementById('sheet-close').click();
+    return !document.getElementById('overlay').hidden &&
+      document.getElementById('sheet-close').hidden;
+  })()
+`);
 await evaluate(`
+  document.querySelector('#sheet-body .acknowledge').click();
   [...document.querySelectorAll('#sheet-body .action')]
-    .find((button) => button.textContent.includes('written it down')).click()
+    .find((button) => button.textContent.includes('continue')).click()
+`);
+
+/* The active tab doubles as the mockup's inline filename/syntax control. */
+report.inlineRenameSyntax = await evaluate(`
+  (async () => {
+    document.querySelector('.file-name').click();
+    await Promise.resolve();
+    const rename = document.querySelector('.file-rename');
+    rename.value = 'README.md';
+    rename.dispatchEvent(new FocusEvent('blur'));
+    return document.querySelector('.file-name').textContent === 'README.md' &&
+      document.querySelector('select[aria-label="how this file is treated"]').value === 'markdown';
+  })()
 `);
 
 /* Create a Drop through the page's own code path. */
@@ -160,7 +178,7 @@ await evaluate(`
     const area = document.querySelector('textarea.body');
     area.value = '# from a real browser\\n\\n- created through the page\\n';
     area.dispatchEvent(new Event('input'));
-    document.querySelector('select').value = '1';
+    document.querySelector('select').value = 'markdown';
     document.querySelector('select').dispatchEvent(new Event('change'));
   })()
 `);
@@ -314,10 +332,26 @@ const fullLink = await evaluate(
 ).catch(() => report.link);
 await evaluate("document.getElementById('sheet-close').click()");
 
+const fetchResponsesBeforeOpen = events.filter(
+  (event) =>
+    event.method === "Network.responseReceived" &&
+    event.params.response.url.endsWith("/v10/object/fetch"),
+).length;
 await send("Page.navigate", { url: fullLink });
 for (let attempt = 0; attempt < 200; attempt += 1) {
-  const ready = await evaluate("document.querySelector('.read') !== null").catch(() => false);
-  if (ready) break;
+  const ready = await evaluate(`
+    (() => {
+      const remove = [...document.querySelectorAll('.drop-foot .action')]
+        .find((button) => button.textContent.includes('remove from service'));
+      return document.querySelector('.read') !== null && remove && !remove.disabled;
+    })()
+  `).catch(() => false);
+  const opened = events.filter(
+    (event) =>
+      event.method === "Network.responseReceived" &&
+      event.params.response.url.endsWith("/v10/object/fetch"),
+  ).length > fetchResponsesBeforeOpen;
+  if (ready && opened) break;
   await sleep(250);
 }
 report.fragmentAfterOpen = await evaluate("location.hash");
@@ -331,26 +365,11 @@ report.openedTier = await evaluate(
 report.afterOpenBody = await evaluate("document.body.innerText.slice(0, 200)");
 report.afterOpenErrors = await evaluate("JSON.stringify(window.__errors ?? [])");
 
-/* F10.1-03: a real Delete persists and retires its typed exact-request journal. */
-await evaluate("document.getElementById('identity-button').click()");
-await evaluate(`
-  [...document.querySelectorAll('#sheet-body .action')]
-    .find((button) => button.textContent.includes('already have one')).click()
-`);
-await evaluate(`
-  (() => {
-    const input = document.querySelector('#sheet-body input[aria-label="Recovery Key"]');
-    input.value = ${JSON.stringify(recoveryKey)};
-    input.dispatchEvent(new Event('input'));
-    [...document.querySelectorAll('#sheet-body .action')]
-      .find((button) => button.textContent.includes('use it')).click();
-  })()
-`);
-for (let attempt = 0; attempt < 120; attempt += 1) {
-  const closed = await evaluate("document.getElementById('overlay').hidden").catch(() => false);
-  if (closed) break;
-  await sleep(250);
-}
+/* F10.1-03: a same-document capability open retains the session key, and a
+ * real Delete persists and retires its typed exact-request journal. */
+report.sessionKeyRetained = await evaluate(
+  "document.getElementById('identity-button').textContent.includes('[ key ]')",
+);
 await evaluate(`
   [...document.querySelectorAll('.frame-foot .action')]
     .find((button) => button.textContent.includes('remove from service')).click()
@@ -412,6 +431,10 @@ if (!report.honestyVisible || !report.statusBar.includes("protocol v10")) {
 if (report.recoveryGate !== "your Recovery Key" || !report.recoveryKeyPresent) {
   failures.push("the Recovery Key gate was not completed");
 }
+if (!report.recoveryGateNondismissible) {
+  failures.push("the initial Recovery Key acknowledgement was dismissible");
+}
+if (!report.inlineRenameSyntax) failures.push("inline filename syntax detection failed");
 if (!report.link.startsWith(`${ORIGIN}/#v10/`)) failures.push("no capability link was produced");
 if (!report.readBack.includes("from a real browser")) failures.push("the Drop did not read back");
 if (!report.dropLayout?.header || !report.dropLayout?.trust || !report.dropLayout?.history) {
@@ -438,6 +461,7 @@ if (consoleErrors.length > 0) failures.push("console errors");
 if (report.fragmentAfterOpen !== "#/drop") failures.push("the fragment was not scrubbed");
 if (report.fragmentCarriesKey) failures.push("the capability is still in the visible URL");
 if (!report.openedContent.includes("from a real browser")) failures.push("the link did not open");
+if (!report.sessionKeyRetained) failures.push("same-document navigation lost the session key");
 if (report.deletedShelfCount !== "0") failures.push("the deleted Drop remains on the Shelf");
 if (!report.afterDeletePersistence?.shelf) failures.push("the terminal Shelf was not durable");
 if (report.afterDeletePersistence?.mutations !== null) {

@@ -25,7 +25,15 @@ for name in \
     protocol_v10_delete_journal_model \
     protocol_v10_descendant_anchor \
     protocol_v10_local_writer_model \
-    protocol_v10_purge_transaction_model
+    protocol_v10_purge_transaction_model \
+    v10_1_collector_starvation_model \
+    v10_1_retained_purge_transaction_model \
+    v10_1_addressed2_collector_prefix_model \
+    v10_1_addressed2_collector_failure_model \
+    v10_1_addressed2_collector_no_spin_model \
+    v10_1_addressed2_pending_index_model \
+    v10_1_addressed2_schema_upgrade_model \
+    v10_1_addressed2_terminal_cleanup_coupling_model
 do
     verify_model \
         "formal/executable/$name.py" \

@@ -515,6 +515,38 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
     };
     assert_eq!(object.payload, next);
 
+    // A custom client cannot bypass the retained-purge safety policy by
+    // invoking the RPC directly. The live Head is unchanged.
+    let targets = vec![Locator::from_bytes([0x42; 32])];
+    let retained_manifest = manifest(&targets);
+    let retained_body = fubix_proto::wire::purge_body(&retained_manifest, 0, true, &targets);
+    let retained_purge = PurgeRequest {
+        request: RequestContext {
+            protocol_version: fubix_proto::suite::PROTOCOL_VERSION,
+            operation: Operation::Purge,
+            locator,
+            expected_generation: 2,
+            request_nonce: RequestNonce::from_bytes([0x42; 16]),
+            body_hash: body_hash(&retained_body),
+            authority_set_hash: fubix_proto::wire::authority_set_hash(None),
+            requested_expiry: Timestamp::EPOCH,
+            grant_id: ROOT_GRANT_ID,
+            key_epoch: 0,
+            control_anchor: None,
+            expected_manifest: Some(next.header.head_manifest.unwrap().commitment()),
+            object_kind: ObjectKind::Head,
+        }
+        .sign(&key),
+        targets,
+        manifest: retained_manifest,
+        batch_index: 0,
+        finalize: true,
+    };
+    let (_, response) = call(&state, endpoint::PURGE, &retained_purge).await;
+    assert_eq!(response, ResponseKind::Unavailable);
+    let (_, response) = call(&state, endpoint::FETCH, &FetchRequest { locator }).await;
+    assert!(matches!(response, ResponseKind::Object(_)));
+
     // And it deletes, after which it is simply unavailable.
     let delete_manifest = manifest(&[]);
     let delete_body = fubix_proto::wire::purge_body(&delete_manifest, 0, true, &[]);

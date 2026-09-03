@@ -2,8 +2,11 @@
 # Download the pinned TLC command-line tool, verify it, and exhaust the v10 model.
 set -euo pipefail
 
-readonly version="1.8.0"
-readonly expected_sha256="dbcc75552f21978a4846688b8e23be1a6b6c0b3fcee35d78fec2df167958ec94"
+# v1.8.0 is a rolling prerelease tag whose asset is replaced by upstream
+# builds. Pin the immutable stable release so the verified digest remains a
+# reproducible supply-chain boundary.
+readonly version="1.7.4"
+readonly expected_sha256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 temporary="$(mktemp -d)"
 trap 'rm -r "$temporary"' EXIT
 jar="$temporary/tla2tools.jar"
@@ -21,4 +24,4 @@ java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
 grep -E '^(Model checking completed\. No error has been found\.|[0-9]+ states generated,|The depth of the complete state graph search is)' \
   "$temporary/full-output.txt" > "$temporary/result-lines.txt"
 diff -u docs/fubix-v10-tla-model-output.txt "$temporary/result-lines.txt"
-printf 'TLC 1.8.0: protocol v10 safety output matches the checked evidence\n'
+printf 'TLC %s: protocol v10 safety output matches the checked evidence\n' "$version"

@@ -1,0 +1,4 @@
+v10.1 addressed-2 terminal-cleanup coupling model
+global suppression removed unrelated terminal proof: False
+per-operation terminal evidence removed it: True
+cleanup retained terminal state without local evidence: True

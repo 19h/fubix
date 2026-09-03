@@ -78,6 +78,13 @@ pub const MAX_PURGE_BATCHES: u32 = 16;
 /// Largest complete target set one purge operation may register.
 pub const MAX_PURGE_TOTAL_TARGETS: u32 = 4_096;
 
+/// Protocol-v10.1 policy for creating a new retained-Drop Purge operation.
+///
+/// The snapshot cutover and destructive intent do not yet share one durable
+/// client/server linearization point. Existing server-owned operations remain
+/// replayable, but every new retained Purge must fail before side effects.
+pub const NEW_RETAINED_DROP_PURGE_ALLOWED: bool = false;
+
 /// The endpoint paths of §16.1.
 pub mod endpoint {
     /// Retrieve an object by locator.

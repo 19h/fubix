@@ -1,93 +1,49 @@
-# FUBIX v10.1 purge remediation disposition
+# FUBIX v10.1 addressed purge-review disposition
 
-Date: 2026-09-01
+Date: 2026-09-02
 
-Scope: the separately supplied `fubix-v10-1-*` multi-batch purge review bundle.
-This document does not replace or reinterpret the earlier 2DA transaction
-review whose finding identifiers overlap. The supplied review artifacts remain
-unaltered evidence inputs.
+Scope: `docs/fubix-v10-1-addressed-review-bundle`. The submitted archive and
+bundle manifests are retained as evidence; this disposition describes the live
+source after integration and does not claim independent production approval.
 
 ## Artifact intake
 
-- The attachment was a 1,024-byte truncated whitespace-separated path list; its
-  trailing `...modified-pa` fragment resolves to the separately supplied
-  `docs/fubix-v10-1-modified-paths.txt`. No standalone `ths.txt` exists.
-- `unzip -t docs/fubix-v10-1-modified-files.zip` passed.
-- All 13 ZIP members matched the exact names, byte counts, and SHA-256 digests in
-  `docs/fubix-v10-1-modified-paths.json`.
-- The ZIP review explicitly reported that its automatic patch made no
-  production-source changes. Findings were therefore reviewed against the live
-  repository rather than treated as already remediated.
+- The submitted `10-1-addressed.tar.xz` SHA-256 is
+  `49f949583344cb028fe73bbb79c8ae04678dba4d75c13cae3bc11888c8b8070a`,
+  matching the review metadata.
+- Every entry in `fubix-v10-1-addressed-review-manifest.sha256` verifies.
+- Both ZIP sidecar digests and both ZIP integrity tests verify.
+- Generated `__pycache__`/`.pyc` material listed by the correction workspace is
+  intentionally excluded from source integration.
+- The supplied direct correction guarded only one library method and did not
+  change the collector; closure therefore required independent source work.
 
 ## Finding disposition
 
-| Finding | Disposition | Implemented invariant |
+| Finding | Disposition | Enforcement |
 |---|---|---|
-| F10.1-01 | Remediated in source | The Head-shard transaction authenticates one complete plan, persists it, and sets the per-anchor mutation freeze before any target deletion. |
-| F10.1-02 | Remediated in source | Only the begin command is authorized. Every later batch and cursor is derived from the durable operation; current mutable Grant/Head state is not consulted again. |
-| F10.1-03 | Remediated in source | The durable record contains the canonical signed begin command, predecessor/policy commitments, authorizing authority summary and Grant commitment, full target inventory, cursor, counts, and terminal phase. `Store::collect` invokes autonomous resumption, so restart does not require the initiating process, capability, or Grant. |
-| F10.1-04 | Remediated in source | Terminal receipts bind the authoritative inventory commitment and exact target, removed, and missing counts. Accounting must sum exactly before terminal state. |
-| F10.1-05 | Remediated in repository tests and checked model; independent rerun still required | Rust tests cover every Head mutation class under freeze, malformed progress/manifests, expiry crossing, more than one internal batch, clean-device open, and a real database restart at the target-deletion/anchor-cursor cut. The checked model places every mutation class and a restart at every durable boundary; both supplied models also pass. |
-| R10.1-01 | Open architectural residual | Clean-device freshness still depends on retained local or independently witnessed monotonic anchors. Purge does not manufacture an independent freshness oracle. |
-| R10.1-02 | Open deployment residual | Browser integrity still trusts the serving origin. No source patch can prove an uncompromised deployment origin. |
+| F10.1A — cutover/intent linearization | Mitigated fail-closed; future protocol work remains | A shared protocol policy disables new retained-Drop Purge. Both Drop methods, Session preparation, CLI dispatch, RPC/Store authorization reject before local or remote side effects. |
+| F10.1B — targeted semantic mismatch | Mitigated fail-closed; semantics remain undefined | No selective or compaction operation is exposed. A future revision must use distinct typed operations whose visible and physical effects agree. |
+| F10.1C — global collector starvation | Remediated | A pending operation no longer returns from `Store::collect`. Ordinary bounded expiry continues on all shards; only purge-proof cleanup that cannot independently establish cross-shard terminal state is deferred, with `more_work` set. |
+| F10.1D — incomplete creation-path guard | Remediated | Library, CLI, server RPC, and direct Store boundaries enforce the same policy. Browser/WASM exposes journal restoration but no creation API. Valid custom-client tests exercise RPC and Store bypass attempts. |
 
-## Corrected transaction
+Exact terminal/idempotency replay is evaluated before the server creation gate,
+and server-owned pending operations continue autonomously. Whole-Drop Delete
+uses its distinct inventory-owned path and remains supported.
 
-1. A controller commits a parentless authenticated current-state snapshot and
-   verification floor. Purge-only authority is insufficient for this cutover.
-2. The client journals and signs one canonical complete target plan.
-3. In one Head-shard transaction the store verifies current authority,
-   generation, manifest, plan ordering/hash/counts, and target membership; it
-   then persists the canonical signed command, predecessor/policy commitments,
-   authorizing authority/Grant commitment, entire inventory/progress record,
-   and Head freeze.
-4. The store slices that record into bounded internal batches. Each target shard
-   atomically commits deletion or absence together with a durable per-target
-   disposition.
-5. The Head shard accepts only the exact next record-derived slice, removes its
-   inventory accounting, advances the cursor, and accumulates checked counts.
-6. At exact completion, Purge releases the Head freeze or Delete buries the Head
-   and binds the terminal receipt into its tombstone.
-7. An exact begin-command replay returns the durable terminal receipt. A
-   periodic collector drives any nonterminal record after restart.
+## Required future retained-purge protocol
 
-## Verification performed
+A future operation must atomically bind predecessor Head/policy, authenticated
+cutover, complete target inventory, operation identity, exact signed command,
+freeze, cursor, receipt semantics, history floor, and clean-client openability
+before either cutover selection or target removal. Selective revision removal,
+full-history compaction, and whole-Drop deletion must be distinct types.
 
-```text
-cargo test --workspace
-  518 passed; 0 failed
+## Evidence boundary and residual limits
 
-cargo clippy --workspace --all-targets -- -D warnings
-  passed
-
-python3 docs/fubix-v10-1-purge-linearization-model.py
-python3 docs/fubix-v10-1-purge-crash-resume-model.py
-  passed all embedded assertions
-
-./scripts/verify-executable-model.sh
-  Protocol v10 executable model outputs match the checked evidence
-```
-
-The checked set includes `protocol_v10_purge_transaction_model.py`.
-
-The Rust crash test rejects mutated durable authorization evidence, commits a
-target deletion and its disposition, omits anchor progress to model process
-loss, reloads the operation, recovers the same removed/missing result,
-terminalizes exactly once, and replays the same receipt after the surviving
-Head advances. The large-history test asserts that more than 256 targets are
-carried by one signed command while the store processes more than one internal
-batch.
-
-## Evidence and claim boundary
-
-This remediation provides active-store transaction safety and request-bound
-terminal evidence. It does not prove erasure from replicas, backups, logs,
-recipient devices, or other copies. The original review's independent-review
-and isolated reproducible-build requirements remain release-process gates; this
-implementation and its self-run tests are not independent approval.
-
-The v10.1 request and receipt shapes intentionally reject legacy client-defined
-chunk/finalizer journals. Deployment must be coordinated, and any pre-upgrade
-pending destructive journal must be reconciled with its matching pre-upgrade
-service before rollout. Silently converting a partially executed legacy plan
-would recreate the reviewed ambiguity and is forbidden.
+Checked Rust regressions and executable models test fail-before-side-effect,
+custom-client bypass, Delete independence, frozen-anchor collection, and
+already-durable continuation. They do not constitute an independent audit.
+Clean-device freshness still needs an independent monotonic anchor; browser code
+still trusts its origin; recipient plaintext cannot be revoked; and a malicious
+operator cannot be forced to erase undisclosed replicas, backups, or logs.

@@ -1649,12 +1649,14 @@ class Component extends DCLogic {
             this.appendVisibility(current, r.digest, true, 'readers');
             this.notify('info', 'hidden from readers', 'editors and controllers still see it listed, so collaborators can tell something was hidden.');
           },
-          canPurge: isEditor && !purged && !isHead && this.can(tier, 'purge'),
-          onPurge: () => this.setState({ confirm: { kind: 'purge', id: current.id, digest: r.digest } }),
-          note: purged || !!aud,
+          canPurge: false,
+          onPurge: () => this.notify('warn', 'purge unavailable', 'retained-Drop purge is disabled until cutover and destructive intent share one durable transaction.'),
+          note: purged || !!aud || (isEditor && !isHead && this.can(tier, 'purge')),
           noteText: purged
             ? 'the service removed this ciphertext from active storage. it does not reach anyone who already fetched it, or any backup the operator holds.'
-            : 'hiding is cosmetic and appends an event; it is not future-key redaction and it is not a purge.'
+            : (isEditor && !isHead && this.can(tier, 'purge'))
+              ? 'retained-Drop purge is currently unavailable; no snapshot, journal, or removal is started.'
+              : 'hiding is cosmetic and appends an event; it is not future-key redaction and it is not a purge.'
         };
       }) : [],
       noFiles: !!current && !!complete && (!head || !head.files),
@@ -1741,7 +1743,7 @@ class Component extends DCLogic {
       tierNote: st.grantDraft ? ({
         read: 'decrypt only. no bit in this tier mutates server-visible state.',
         edit: 'an editor can change what a Drop says. only a controller can change who may say it — delegate, revoke, rotate and delete are excluded.',
-        control: 'every right, including delegate, revoke, rotate, purge and delete. a subordinate Grant can never exceed it.'
+        control: 'every right, including delegate, revoke, rotate and delete; the reserved purge right cannot currently initiate retained-Drop purge. a subordinate Grant can never exceed it.'
       })[st.grantDraft.tier] : '',
       grantToken: st.grantDraft ? st.grantDraft.token : '',
       onGrantToken: e => this.setState(s => ({ grantDraft: Object.assign({}, s.grantDraft, { token: e.target.value }) })),
@@ -1779,7 +1781,7 @@ class Component extends DCLogic {
       confirmText: st.confirm ? ({
         wipe: 'this clears the Recovery Key and the sealed Shelf from this browser. without the key written down or an export, nothing here is reachable again — by you or by anyone. there is no reset.',
         remove: 'this removes ' + (st.confirm.title || 'the Drop') + ' and its revision ciphertext from this service. it does not reach anything a reader already downloaded, screenshotted, or copied, and it cannot reach backups the operator may still hold. the address stays reserved until the original 180-day boundary, so nobody can recreate this Drop in its place.',
-        purge: 'the service removes this revision\'s ciphertext from active storage. the public semantics stay, so history remains verifiable and the purge itself is visible. it is effective only against anyone who has not already fetched it.',
+        purge: 'retained-Drop purge is currently unavailable. nothing is changed until cutover and destructive intent can share one durable transaction.',
         revoke: 'future writes from this grantee stop immediately. their read access ends only after the content epoch is rotated and every link reissued. anything they already read is theirs permanently.'
       })[st.confirm.kind] : '',
       onConfirmCancel: () => this.setState({ confirm: null }),
@@ -1804,9 +1806,8 @@ class Component extends DCLogic {
           return;
         }
         if (c.kind === 'purge') {
-          this.updateDrops(d => (d.id === c.id ? Object.assign({}, d, { purged: [...d.purged, c.digest], revisions: d.revisions.map(r => (r.digest === c.digest ? Object.assign({}, r, { files: null }) : r)) }) : d));
           this.setState({ confirm: null });
-          this.notify('warn', 'purged', 'ciphertext removed from active storage. the public semantics stay verifiable.');
+          this.notify('warn', 'purge unavailable', 'no snapshot, journal, or removal was started.');
           return;
         }
         if (c.kind === 'revoke') {

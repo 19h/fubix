@@ -1,0 +1,5 @@
+v10.1 addressed-2 collector no-spin model
+vulnerable immediate passes within bound: 20
+vulnerable stopped within bound: False
+corrected immediate continuations: 3
+corrected reaches an interval wait: True

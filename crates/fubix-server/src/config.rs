@@ -69,6 +69,16 @@ impl Config {
                 "admission difficulty exceeds the protocol maximum",
             ));
         }
+        if self.collection.budget_per_shard == 0 {
+            return Err(ConfigError::Invalid(
+                "collection.budget_per_shard must be greater than zero",
+            ));
+        }
+        if self.collection.budget_per_shard > 4096 {
+            return Err(ConfigError::Invalid(
+                "collection.budget_per_shard exceeds the reviewed maximum of 4096",
+            ));
+        }
         if !self.listen.ip().is_loopback() {
             return Err(ConfigError::Invalid(
                 "public listeners are disabled until global storage/egress budgets and one-use admission are implemented",
@@ -282,6 +292,14 @@ mod tests {
 
         let mut config = Config::default();
         config.admission.proof_of_work_difficulty = 200;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.collection.budget_per_shard = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.collection.budget_per_shard = 4097;
         assert!(config.validate().is_err());
     }
 

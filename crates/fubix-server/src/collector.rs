@@ -32,7 +32,20 @@ pub async fn run(
             Ok(report) => report,
             Err(error) => {
                 tracing::error!(error = %error, "collection pass failed");
-                break;
+                // One malformed or temporarily unavailable destructive
+                // operation must not permanently disable the service's
+                // retention boundary. Store::collect still advances ordinary
+                // expiry work before returning a deferred operation error; wait
+                // before retrying so a persistent fault cannot busy-spin.
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+                continue;
             }
         };
 
@@ -47,7 +60,7 @@ pub async fn run(
         }
 
         // A backlog drains at full speed; an idle service waits.
-        let delay = if report.more_work {
+        let delay = if report.more_work && report.made_progress() {
             Duration::from_millis(0)
         } else {
             interval

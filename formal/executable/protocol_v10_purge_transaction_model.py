@@ -91,9 +91,11 @@ class Store:
     def restart(self) -> "Store":
         return deepcopy(self)
 
-    def begin(self, command: Command) -> bool:
+    def begin(self, command: Command, *, allow_new: bool = False) -> bool:
         if self.operation is not None:
             return self.operation.command.digest() == command.digest()
+        if not allow_new:
+            return False
         if self.frozen or self.head != command.predecessor:
             return False
         if tuple(sorted(set(command.targets))) != command.targets:
@@ -170,18 +172,28 @@ command = Command(
     signer_grant="controller",
 )
 
-# Crash before begin commit: neither an operation nor a destructive effect can
-# become visible. A retry starts from the same complete command.
+# New retained-Drop initiation is disabled: no operation, freeze, or destructive
+# effect can become visible even for an otherwise valid complete command.
 before_begin = Store().restart()
+new_begin_is_fail_closed = (
+    not before_begin.begin(command)
+    and before_begin.operation is None
+    and not before_begin.frozen
+    and before_begin.objects == {"r0", "r1", "live-snapshot"}
+)
+
+# Model an operation whose plan and freeze were durably committed by an earlier
+# compatible deployment. Exact replay and autonomous continuation remain live.
+store = Store(frozen=True, operation=Operation(command))
+existing_exact_replay_is_available = store.begin(command)
+existing_operation_has_no_initial_destructive_effect = (
+    store.objects == {"r0", "r1", "live-snapshot"}
+)
 crash_before_begin_is_clean = (
     before_begin.operation is None
     and not before_begin.frozen
     and before_begin.objects == {"r0", "r1", "live-snapshot"}
 )
-
-store = before_begin.restart()
-assert store.begin(command)
-begin_has_no_destructive_effect = store.objects == before_begin.objects
 mutation_checks = [all_mutations_denied(store)]
 
 # Operation-ID equality is insufficient. Each independently changed command
@@ -240,8 +252,10 @@ assert post_terminal_mutation.attempt_mutation("head-edit")
 terminal_replay_survives_later_mutation = post_terminal_mutation.receipt() == receipt
 all_nonterminal_mutations_denied = all(mutation_checks)
 
+assert new_begin_is_fail_closed
 assert crash_before_begin_is_clean
-assert begin_has_no_destructive_effect
+assert existing_exact_replay_is_available
+assert existing_operation_has_no_initial_destructive_effect
 assert changed_commands_rejected
 assert disposition_replays_are_exact
 assert all_nonterminal_mutations_denied
@@ -251,8 +265,15 @@ assert mutations_resume_only_after_terminal
 assert terminal_replay_survives_later_mutation
 
 print("protocol-v10.1 purge transaction model")
-print(f"crash before begin leaves no partial operation: {crash_before_begin_is_clean}")
-print(f"begin freezes before any destructive effect: {begin_has_no_destructive_effect}")
+print(f"new retained purge begin is fail-closed: {new_begin_is_fail_closed}")
+print(
+    "existing exact operation replay remains available: "
+    f"{existing_exact_replay_is_available}"
+)
+print(
+    "existing durable freeze precedes every destructive effect: "
+    f"{existing_operation_has_no_initial_destructive_effect}"
+)
 print(f"every changed begin-command field is rejected: {changed_commands_rejected}")
 print(
     "every mutation class is denied at every nonterminal boundary: "

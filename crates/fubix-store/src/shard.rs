@@ -42,7 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
 use crate::engine::{
     self, AuthorizedPurge, ChildPermit, CollectReport, ConsistencyReport, InvitationClaim,
-    PurgeExecution, PurgeTargetReport,
+    PendingPurgeScan, PurgeExecution, PurgeTargetReport,
 };
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, Outcome};
@@ -151,6 +151,15 @@ enum Job {
         missing_count: u32,
         reply: oneshot::Sender<Result<bool>>,
     },
+    MarkPurgeTerminal {
+        execution: PurgeExecution,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    AdvanceTerminalSync {
+        execution: PurgeExecution,
+        synchronized_count: usize,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     Collect {
         now: Timestamp,
         budget: usize,
@@ -158,7 +167,7 @@ enum Job {
     },
     PendingPurges {
         budget: usize,
-        reply: oneshot::Sender<Result<Vec<PurgeExecution>>>,
+        reply: oneshot::Sender<Result<PendingPurgeScan>>,
     },
     PurgeExecution {
         anchor: fubix_proto::ids::Locator,
@@ -193,10 +202,7 @@ enum Pending {
         oneshot::Sender<Result<PurgeTargetReport>>,
         PurgeTargetReport,
     ),
-    PurgeExecutions(
-        oneshot::Sender<Result<Vec<PurgeExecution>>>,
-        Vec<PurgeExecution>,
-    ),
+    PurgeExecutions(oneshot::Sender<Result<PendingPurgeScan>>, PendingPurgeScan),
     PurgeExecution(
         oneshot::Sender<Result<Option<PurgeExecution>>>,
         Option<PurgeExecution>,
@@ -264,6 +270,7 @@ pub(crate) struct ShardConfig {
     pub(crate) max_batch: usize,
     pub(crate) durable: bool,
     pub(crate) cache_bytes: usize,
+    pub(crate) repair_on_open: bool,
 }
 
 impl Shard {
@@ -281,6 +288,14 @@ impl Shard {
         {
             let txn = database.begin_write()?;
             engine::initialize(&txn)?;
+            if config.repair_on_open {
+                let _ = engine::check(&txn, true)?;
+                if !engine::check(&txn, false)?.is_consistent() {
+                    return Err(StoreError::Corrupt {
+                        context: "startup repair left an unsafe cross-table inconsistency",
+                    });
+                }
+            }
             txn.commit()?;
         }
 
@@ -456,12 +471,30 @@ impl Shard {
         .await
     }
 
+    pub(crate) async fn mark_purge_terminal(&self, execution: PurgeExecution) -> Result<bool> {
+        self.submit(|reply| Job::MarkPurgeTerminal { execution, reply })
+            .await
+    }
+
+    pub(crate) async fn advance_terminal_sync(
+        &self,
+        execution: PurgeExecution,
+        synchronized_count: usize,
+    ) -> Result<bool> {
+        self.submit(|reply| Job::AdvanceTerminalSync {
+            execution,
+            synchronized_count,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn collect(&self, now: Timestamp, budget: usize) -> Result<CollectReport> {
         self.submit(|reply| Job::Collect { now, budget, reply })
             .await
     }
 
-    pub(crate) async fn pending_purges(&self, budget: usize) -> Result<Vec<PurgeExecution>> {
+    pub(crate) async fn pending_purges(&self, budget: usize) -> Result<PendingPurgeScan> {
         self.submit(|reply| Job::PendingPurges { budget, reply })
             .await
     }
@@ -580,11 +613,15 @@ fn apply_batch(
                 | Job::ConfirmChild { reply, .. }
                 | Job::ClaimInvitation { reply, .. }
                 | Job::CancelChildAuthorization { reply, .. }
-                | Job::CompletePurgeBatch { reply, .. } => Pending::Bool(reply, false),
+                | Job::CompletePurgeBatch { reply, .. }
+                | Job::MarkPurgeTerminal { reply, .. }
+                | Job::AdvanceTerminalSync { reply, .. } => Pending::Bool(reply, false),
                 Job::PurgeOperationTargets { reply, .. } => {
                     Pending::PurgeTargetReport(reply, PurgeTargetReport::default())
                 }
-                Job::PendingPurges { reply, .. } => Pending::PurgeExecutions(reply, Vec::new()),
+                Job::PendingPurges { reply, .. } => {
+                    Pending::PurgeExecutions(reply, PendingPurgeScan::default())
+                }
                 Job::PurgeExecution { reply, .. } => Pending::PurgeExecution(reply, None),
                 Job::Collect { reply, .. } => Pending::Collect(reply, CollectReport::default()),
                 Job::Check { reply, .. } => Pending::Check(reply, ConsistencyReport::default()),
@@ -681,6 +718,16 @@ fn apply_batch(
                 missing_count,
             )
             .map(|completed| Pending::Bool(reply, completed)),
+            Job::MarkPurgeTerminal { execution, reply } => {
+                engine::mark_purge_terminal(&txn, &execution)
+                    .map(|marked| Pending::Bool(reply, marked))
+            }
+            Job::AdvanceTerminalSync {
+                execution,
+                synchronized_count,
+                reply,
+            } => engine::advance_terminal_sync(&txn, &execution, synchronized_count)
+                .map(|completed| Pending::Bool(reply, completed)),
             Job::Collect { now, budget, reply } => {
                 engine::collect(&txn, now, budget).map(|report| {
                     Counters::add(&counters.collected, report.objects_expired as u64);

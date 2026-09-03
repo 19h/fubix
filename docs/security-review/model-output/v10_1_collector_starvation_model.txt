@@ -1,0 +1,5 @@
+protocol-v10.1 collector starvation model
+global starvation is reproduced: True
+frozen anchor is preserved: True
+unrelated expired anchors progress: True
+deferred frozen work remains scheduled: True

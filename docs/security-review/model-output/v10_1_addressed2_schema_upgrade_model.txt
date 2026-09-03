@@ -1,0 +1,6 @@
+v10.1 addressed-2 schema-upgrade model
+vulnerable service accepted legacy row at startup: True
+vulnerable collector failed after listener start: True
+corrected service accepted legacy row: False
+corrected service migrated safe 19-field row: True
+corrected service accepted current 20-field row without migration: True

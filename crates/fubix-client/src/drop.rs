@@ -1895,13 +1895,17 @@ impl<'a> Drop<'a> {
         Ok(locators)
     }
 
-    /// Removes the ciphertext of selected revisions, leaving the Drop in place.
+    /// Requests retained-Drop removal of selected revision ciphertext.
     ///
-    /// §13.5: this is the operation that actually removes bytes from the service,
-    /// as distinct from hiding, which is cosmetic, and from future-key redaction,
-    /// which affects only recipients added later. It does not reach copies a
-    /// reader already holds.
+    /// Protocol v10.1 rejects this before any side effect because selective
+    /// removal semantics and a crash-atomic snapshot/intent transaction are not
+    /// yet defined.
     pub async fn purge(&mut self, revisions: &[Digest]) -> Result<()> {
+        if !crate::retained_purge_guard::new_retained_drop_purge_allowed() {
+            return Err(ClientError::Verification(
+                crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
+            ));
+        }
         self.capability.require(Rights::CONTROLLER)?;
         if revisions
             .iter()
@@ -1919,16 +1923,22 @@ impl<'a> Drop<'a> {
         if targets.is_empty() {
             return Ok(());
         }
-        // A retained Drop must remain independently openable after physical
-        // history deletion. Commit a parentless authenticated snapshot and
-        // verification floor before the destructive operation is prepared.
+        // Unreachable while the v10.1 policy gate is closed. A future protocol
+        // must replace this two-transaction sequence before enabling the gate.
         let document = self.document()?;
         self.historical_import(&document).await?;
         self.execute_destructive(Operation::Purge, targets).await
     }
 
-    /// Removes the ciphertext of every revision and event, leaving the Drop.
+    /// Requests removal of all retained history while keeping the Drop.
+    ///
+    /// Protocol v10.1 rejects this before any side effect; see [`Self::purge`].
     pub async fn purge_history(&mut self) -> Result<()> {
+        if !crate::retained_purge_guard::new_retained_drop_purge_allowed() {
+            return Err(ClientError::Verification(
+                crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
+            ));
+        }
         self.capability.require(Rights::CONTROLLER)?;
         let targets = self.semantic_history_locators()?;
         if targets.is_empty() {

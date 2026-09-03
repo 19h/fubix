@@ -1,0 +1,6 @@
+v10.1 addressed-2 collector-error model
+vulnerable collector remained running: False
+vulnerable unrelated objects collected: 0
+corrected collector remained running: True
+corrected unrelated objects collected: 7
+corrected fault retried: True

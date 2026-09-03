@@ -144,34 +144,23 @@ untrusted_record_cannot_advance = not record_checkpoint(predecessor, successor, 
 authenticated_record_can_advance = record_checkpoint(predecessor, successor, CHAIN[9:])
 
 
-def purge_may_begin(
-    *,
-    snapshot_anchored: bool,
-    pending_head_mutation: bool,
-    exact_snapshot_handoff: bool,
-) -> bool:
-    """Only the locally anchored snapshot intent may overlap destruction."""
-    return snapshot_anchored and (
-        not pending_head_mutation or exact_snapshot_handoff
-    )
+@dataclass(frozen=True)
+class RetainedPurgeEffects:
+    snapshot_selected: bool = False
+    head_mutated: bool = False
+    journal_written: bool = False
+    network_sent: bool = False
+    server_frozen: bool = False
 
 
-purge_snapshot_precedes_removal = (
-    purge_may_begin(
-        snapshot_anchored=True,
-        pending_head_mutation=True,
-        exact_snapshot_handoff=True,
-    )
-    and not purge_may_begin(
-        snapshot_anchored=False,
-        pending_head_mutation=False,
-        exact_snapshot_handoff=False,
-    )
-    and not purge_may_begin(
-        snapshot_anchored=True,
-        pending_head_mutation=True,
-        exact_snapshot_handoff=False,
-    )
+def create_retained_purge() -> tuple[bool, RetainedPurgeEffects]:
+    """v10.1 rejects before the first local or remote side effect."""
+    return False, RetainedPurgeEffects()
+
+
+retained_purge_accepted, retained_purge_effects = create_retained_purge()
+new_retained_purge_fails_before_every_side_effect = (
+    not retained_purge_accepted and retained_purge_effects == RetainedPurgeEffects()
 )
 
 
@@ -397,7 +386,7 @@ assert durable_success_correspondence
 assert recovery_state_machine_is_fail_closed
 assert response_distrust
 assert untrusted_record_cannot_advance and authenticated_record_can_advance
-assert purge_snapshot_precedes_removal
+assert new_retained_purge_fails_before_every_side_effect
 assert recovery_preserves_anchor and recovery_accepts_descendant
 assert same_service_never_claims_freshness
 assert catalog_non_downgrade and equal_generation_fork_rejected
@@ -414,7 +403,10 @@ print(f"predecessor recovery replays exact canonical request: {predecessor_recov
 print(f"successor/descendant recovery finalizes without replay: {exact_successor_recovery.accepted and descendant_recovery.accepted}")
 print(f"fork, unavailable, corrupt, and anchored-predecessor recovery preserve journal: {recovery_state_machine_is_fail_closed}")
 print(f"only authenticated Shelf recording may advance generation: {untrusted_record_cannot_advance and authenticated_record_can_advance}")
-print(f"purge anchors its parentless snapshot before removal: {purge_snapshot_precedes_removal}")
+print(
+    "new retained purge fails before snapshot, journal, network, or freeze: "
+    f"{new_retained_purge_fails_before_every_side_effect}"
+)
 print(f"recovery cannot replace an unproved retained anchor: {recovery_preserves_anchor}")
 print(f"same-service clean recovery stays unanchored: {same_service_never_claims_freshness}")
 print(f"catalog merge retains all authority and local metadata: {catalog_non_downgrade}")

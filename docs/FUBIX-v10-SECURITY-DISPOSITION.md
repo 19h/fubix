@@ -14,7 +14,7 @@ incompatible remediation boundary.
 | F9-07 | Closed: signed fair per-Grant/class quotas, nested-quota attenuation and shared subtree budgets, controller reserves, no-op coalescing, revoked-subtree compaction, expired failed-CAS child reclamation. |
 | F9-08 | Closed as an assurance claim: UI and protocol state the honest-store clock limitation and make no cryptographic real-time claim. |
 | F9-09 | Closed: prune on every catalog write, live-boundary retention, short empty tombstones, durable published removal. |
-| F9-10 | Closed: purge first commits a parentless current-state snapshot and verification floor, so a clean client can open the retained Drop without any removed history. |
+| F9-10 | Superseded by the v10.1 addressed review: new retained-Drop Purge is fail-closed. Snapshot cutover, exact destructive intent, freeze, and post-operation openability still require one future typed transaction. |
 | F9-11 | Closed: releases use the allowlisted clean committed `git archive` export; operational databases are prohibited. |
 | F9-12 | Closed: recovery-share output describes the fail-closed threshold, set, index, and key-commitment checks. |
 
@@ -30,7 +30,7 @@ implemented source changes and locally executed regressions below.
 | F10-01 | Closed: the journal stores the complete canonical signed CAS request before send. Recovery validates its signature and all request/predecessor/successor bindings and replays those identical bytes only when the authenticated service state is the exact predecessor. Exact successor and descendant states finalize without reconstruction or replay; unavailable, malformed, corrupt, and forked states preserve the journal. |
 | F10-02 | Closed: successor anchoring is idempotent. An already anchored exact successor or newer proven descendant is preserved, the mutation phase can advance again safely, and an anchored-predecessor contradiction fails closed. |
 | F10-03 | Closed: equality-only untrusted `Shelf::record` remains strict. Forward advancement uses `AuthenticatedObservation`, an opaque value carrying the exact authorization-manifest lineage produced during authenticated open. CLI, browser, and recovery paths use that API. |
-| F10-04 | Closed by the stronger v10.1 transaction: purge deliberately creates a parentless snapshot Head mutation, the CLI durably finishes that mutation, and only then does the separate destructive journal authorize physical removal. |
+| F10-04 | Fail-closed in v10.1: the snapshot-first sequence did not make cutover and destructive intent one crash-atomic transaction. Every supported initiation boundary now rejects new retained-Drop Purge before side effects; whole-Drop Delete and existing-operation continuation remain supported. |
 
 Residual limits remain explicit: same-service recovery is not independent
 freshness evidence; transport ambiguity permits at-least-once delivery but the

@@ -2670,9 +2670,11 @@ async fn a_payload_that_does_not_match_its_signature_is_refused() {
     assert_eq!(outcome, Outcome::Rejected(RejectionCode::Malformed));
 }
 
-/// A purge removes the objects the requester is authorized for, and only those.
+/// A protocol-valid custom client cannot bypass the retained-purge policy at
+/// the direct Store boundary. Rejection leaves every object intact, while the
+/// separately typed whole-Drop Delete remains available.
 #[tokio::test]
-async fn purge_removes_only_authorized_targets_across_shards() {
+async fn direct_retained_purge_is_fail_closed_without_blocking_delete() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(&directory, 4, false);
     let owner = key(1);
@@ -2799,20 +2801,13 @@ async fn purge_removes_only_authorized_targets_across_shards() {
         })
         .await
         .unwrap();
-    let Outcome::Terminal(receipt) = outcome else {
-        panic!("complete signed purge plan did not terminalize: {outcome:?}");
-    };
-    let target_count = u32::try_from(targets.len()).unwrap();
-    assert_eq!(receipt.target_count, target_count);
-    assert_eq!(receipt.removed_count, target_count);
-    assert_eq!(receipt.missing_count, 0);
-    assert!(receipt.accounting_valid());
+    assert_eq!(outcome, Outcome::Unavailable);
 
     assert!(store.fetch(head, T0).await.unwrap().is_some());
     for locator in revisions {
         assert!(
-            store.fetch(locator, T0).await.unwrap().is_none(),
-            "authorized target survived"
+            store.fetch(locator, T0).await.unwrap().is_some(),
+            "rejected purge removed an authorized target"
         );
     }
     assert!(
@@ -2820,42 +2815,34 @@ async fn purge_removes_only_authorized_targets_across_shards() {
         "naming a locator must not confer authority over it"
     );
 
-    // Purging a child must also remove its still-live authorization permit.
-    // Otherwise a transition certificate could later publish the now-missing
-    // revision. Only the unrelated foreign child's permit remains to expire.
-    let collected = store
-        .collect(T0.saturating_add(Duration::from_secs(601)), 128)
-        .await
-        .unwrap();
-    assert_eq!(collected.child_permits_reclaimed, 1);
-
-    let foreign_targets = vec![foreign];
-    let foreign_manifest = manifest(&foreign_targets);
-    let refused = store
+    let delete_manifest = manifest(&[]);
+    let deleted = store
         .purge(PurgeCommand {
             locator: head,
-            targets: foreign_targets.clone(),
+            targets: Vec::new(),
             request: request_for_current_head(
                 &store,
                 &owner,
-                Operation::Purge,
+                Operation::Delete,
                 head,
                 1,
                 141,
                 Timestamp::EPOCH,
                 ROOT_GRANT_ID,
-                &fubix_proto::wire::purge_body(&foreign_manifest, 0, true, &foreign_targets),
+                &fubix_proto::wire::purge_body(&delete_manifest, 0, true, &[]),
                 T0,
             )
             .await,
             now: T0,
-            manifest: foreign_manifest,
+            manifest: delete_manifest,
             batch_index: 0,
             finalize: true,
         })
         .await
         .unwrap();
-    assert_eq!(refused, Outcome::Unavailable);
+    assert!(matches!(deleted, Outcome::Terminal(_)));
+    assert!(store.fetch(head, T0).await.unwrap().is_none());
+    assert!(store.fetch(foreign, T0).await.unwrap().is_some());
 }
 
 /// Collection reclaims expired objects and leaves a tombstone in their place.

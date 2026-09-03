@@ -1,0 +1,6 @@
+protocol-v10.1 retained-purge boundary model
+snapshot cutover without recoverable intent is reproduced: True
+targeted purge visibility/removal mismatch is reproduced: True
+every public creation path fails closed: True
+rejected creation has no local, network, or server side effect: True
+existing durable operation still reaches a terminal receipt: True

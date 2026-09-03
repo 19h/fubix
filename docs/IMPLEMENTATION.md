@@ -8,6 +8,8 @@ v10.1 transaction-review disposition is
 [`security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md`](security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md),
 the later purge-state-machine disposition is
 [`security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md`](security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md),
+the addressed-tree follow-up is
+[`FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md`](FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md),
 and the normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 
 ## Load-bearing invariants
@@ -38,7 +40,8 @@ and the normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 | Storage is resource-bounded | Pending permits expire; committed and pending history are separate; Drop/Grant byte/object/permit ceilings and controller reserves are transactional. Per-Grant class ceilings are signed and fair by default; nested quotas attenuate, and descendants are also charged to their top-level delegation-subtree budget. | quota, nested-budget, expiry, collector, large-history, and model tests |
 | Releases bind immutable source | Staging requires clean committed `HEAD`; manifest v2 binds commit, tree, repository, workflow hash, toolchain, epoch, versions, and assets. Source export allowlists roots from `git archive HEAD` and refuses committed caches/databases. | release-policy and clean-export regressions |
 | Whole-Drop deletion is inventory-driven and exactly recoverable | Delete atomically freezes the Head with a server-owned inventory, cancels reservations, fences cross-shard locators, records per-target dispositions, and buries the Head only after exact removed/missing accounting. The store autonomously resumes durable operations after restart and retains terminal replay state through `absolute_max_expiry`; the client persists the authoritative receipt before retiring its journal. | deletion, lost/falsified-reply replay, target-disposition crash boundary, terminal-retention, native/browser journal, tombstone, collision, and model tests |
-| Purge is one frozen, resumable transaction | The client signs one complete canonical target plan after committing a parentless snapshot. Native recovery permits only the exact locally-anchored-snapshot/Purge journal handoff and publishes that snapshot before destructive replay. The store atomically freezes the Head, derives every bounded batch/cursor from durable state, records target-shard dispositions with deletion, resumes without the initiator, releases the freeze only at terminal accounting, and never buries the live Head. | native snapshot handoff, clean-device post-purge open, >256-target plan, exact-replay, freeze/expiry, crash-resume, and mutation-class regressions |
+| New retained-Drop purge is fail-closed | `NEW_RETAINED_DROP_PURGE_ALLOWED` is false. `Drop::purge`, `Drop::purge_history`, `Session::prepare_destructive`, CLI dispatch, the generic Purge RPC, and direct Store authorization reject new Purge creation before snapshot construction, Head mutation, journal persistence, randomness, network I/O, freeze, or deletion. Exact replay and server-owned completion of already-durable operations run before or independently of the creation gate. Delete is a distinct inventory-owned operation and remains enabled. | no-side-effect client tests; CLI source-order test; direct RPC and Store custom-client tests; existing-operation crash/replay test; retained-purge boundary model |
+| Collection is bounded, fair, recoverable, and cleanup-isolated | Persistent cursors rotate object, permit, destructive-work, and purge-expiry scans past frozen or unavailable prefixes. Budgets are validated and charged in target units. Pass errors are deferred across unrelated work and retried after backoff. Terminal receipts are recoverably replicated to participating target shards, so local cleanup requires exact evidence but is never globally gated by another operation. Startup repair validates and repairs every derived destructive index/cursor relation. | frozen-prefix, no-spin, corrupt-operation rotation, target-budget, terminal-evidence isolation, consistency-repair, schema-migration, and executable-model tests |
 | Populated legacy state is never reinterpreted | Protocol, endpoint, envelope, link, local-state, release-manifest, store-schema, and cryptographic-domain namespaces are v10. | schema, label uniqueness/suffix, envelope/link, and release tests |
 
 ## Protocol and deployment truth
@@ -64,7 +67,7 @@ and the normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
   custody. Same-administration CI rebuild jobs are not independent trust roots.
 - The executable v10, false-rejection, descendant-anchor, local-writer,
   delete-journal, and browser-durability models are checked in verification.
-  Checksum-pinned TLC 1.8.0 exhausts 12,336,121 generated / 894,648 distinct
+  Checksum-pinned TLC 1.7.4 exhausts 12,336,121 generated / 894,648 distinct
   states at depth 23 with no
   error. Checksum-pinned ProVerif 2.05 proves both v10 correspondence queries;
   neither result is inherited from v9.

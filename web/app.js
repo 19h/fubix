@@ -128,6 +128,7 @@ const state = {
   editingDrop: null,
   fileViews: Object.create(null),
   recoveryAcknowledged: false,
+  renamingFile: null,
 };
 
 let activeWriter = null;
@@ -335,18 +336,25 @@ function toast(message, kind) {
   }, kind === "error" ? 9000 : 5000);
 }
 
-function sheet(title, build, kind = "neutral") {
+let sheetDismissible = true;
+
+function sheet(title, build, kind = "neutral", dismissible = true) {
+  sheetDismissible = dismissible;
   byId("sheet-title").textContent = title;
   byId("sheet").dataset.kind = kind;
+  byId("sheet-close").hidden = !dismissible;
   const body = clear(byId("sheet-body"));
   build(body);
   byId("overlay").hidden = false;
   queueMicrotask(() => body.querySelector("button, input, textarea, select")?.focus());
 }
 
-const closeSheet = () => {
+const closeSheet = (force = false) => {
+  if (!sheetDismissible && force !== true) return;
+  sheetDismissible = true;
   byId("overlay").hidden = true;
   byId("sheet").dataset.kind = "neutral";
+  byId("sheet-close").hidden = false;
 };
 
 function field(parent, label, value, className) {
@@ -547,6 +555,54 @@ const totalBytes = () =>
 
 let draggedFileIndex = null;
 
+const syntaxForName = (name) => {
+  const extension = String(name).split(".").pop()?.toLowerCase() ?? "";
+  if (["md", "markdown", "mdown", "mkd"].includes(extension)) {
+    return { kind: 1, label: "" };
+  }
+  if (["txt", "log", "toml", "ini", "csv", "yml", "yaml"].includes(extension)) {
+    return { kind: 0, label: "" };
+  }
+  const aliases = {
+    bash: "shell",
+    js: "javascript",
+    mjs: "javascript",
+    patch: "diff",
+    py: "python",
+    rs: "rust",
+    sh: "shell",
+    ts: "javascript",
+    zsh: "shell",
+  };
+  const sourceKinds = new Set(["diff", "javascript", "json", "lua", "python", "rust", "shell"]);
+  const label = aliases[extension] ?? extension;
+  if (sourceKinds.has(label)) return { kind: 2, label };
+  return null;
+};
+
+const syntaxValue = (file) => {
+  if (file.kind === 1) return "markdown";
+  if (file.kind === 2) return file.label || "source code";
+  return "plain text";
+};
+
+function setFileSyntax(file, value) {
+  if (value === "plain text") Object.assign(file, { kind: 0, label: "" });
+  else if (value === "markdown") Object.assign(file, { kind: 1, label: "" });
+  else Object.assign(file, { kind: 2, label: value });
+}
+
+function commitFileRename(index, value) {
+  const file = state.files[index];
+  if (!file) return;
+  file.name = value.trim() || `file${index + 1}.txt`;
+  const detected = syntaxForName(file.name);
+  if (detected) Object.assign(file, detected);
+  state.renamingFile = null;
+  if (file.kind !== 1) state.mode = "edit";
+  paint();
+}
+
 function fileTabs() {
   const bar = el("div", "files");
   state.files.forEach((file, index) => {
@@ -577,22 +633,65 @@ function fileTabs() {
       draggedFileIndex = null;
       tab.classList.remove("file-dragging");
     });
-    const name = el("span", "file-name", file.name);
-    name.addEventListener("click", () => {
-      state.active = index;
-      paint();
+    tab.addEventListener("auxclick", (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      if (file.text.trim() === "") removeEditorFile(index);
+      else confirmFileRemoval(index);
     });
-    tab.appendChild(name);
-    if (state.files.length > 1) {
-      const close = el("button", "file-close", "x");
-      close.type = "button";
-      close.setAttribute("aria-label", `remove ${file.name}`);
-      close.addEventListener("click", () => {
-        if (file.text.trim() === "") removeEditorFile(index);
-        else confirmFileRemoval(index);
+    if (state.renamingFile === index) {
+      const rename = el("input", "file-rename");
+      rename.type = "text";
+      rename.value = file.name;
+      rename.spellcheck = false;
+      rename.setAttribute("aria-label", `rename ${file.name}`);
+      rename.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          rename.blur();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          rename.dataset.cancelled = "true";
+          state.renamingFile = null;
+          paint();
+        }
       });
-      tab.appendChild(close);
+      rename.addEventListener(
+        "blur",
+        () => {
+          if (rename.dataset.cancelled !== "true") commitFileRename(index, rename.value);
+        },
+        { once: true },
+      );
+      tab.appendChild(rename);
+      queueMicrotask(() => {
+        rename.focus();
+        rename.select();
+      });
+    } else {
+      const name = el("button", "file-name", file.name);
+      name.type = "button";
+      name.title = "click the active tab again to rename";
+      if (file.text.trim() !== "") name.appendChild(el("span", "file-dirty", "•"));
+      name.addEventListener("click", () => {
+        if (state.active === index) state.renamingFile = index;
+        else {
+          state.active = index;
+          state.renamingFile = null;
+        }
+        paint();
+      });
+      tab.appendChild(name);
     }
+    const close = el("button", "file-close", "×");
+    close.type = "button";
+    close.setAttribute("aria-label", `close ${file.name}`);
+    close.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (file.text.trim() === "") removeEditorFile(index);
+      else confirmFileRemoval(index);
+    });
+    tab.appendChild(close);
     bar.appendChild(tab);
   });
   const add = el("button", "file-add", "+");
@@ -600,6 +699,7 @@ function fileTabs() {
   add.addEventListener("click", () => {
     state.files.push({ name: `file${state.files.length + 1}.txt`, kind: 0, label: "", text: "" });
     state.active = state.files.length - 1;
+    state.renamingFile = null;
     paint();
   });
   bar.appendChild(add);
@@ -622,68 +722,37 @@ function editorBar() {
   const bar = el("div", "editor-bar");
   const file = state.files[state.active];
 
-  const name = el("input", "control");
-  name.type = "text";
-  name.value = file.name;
-  name.setAttribute("aria-label", "file name");
-  name.addEventListener("input", () => {
-    file.name = name.value;
-    const activeTab = byId("main").querySelector('.file[aria-selected="true"] .file-name');
-    if (activeTab) activeTab.textContent = file.name;
-  });
-  bar.appendChild(name);
   bar.appendChild(el("span", "control-label", "treated as"));
 
   const kind = el("select");
   kind.setAttribute("aria-label", "how this file is treated");
-  for (const [value, label] of [
-    [0, "plain text"],
-    [1, "markdown"],
-    [2, "source code"],
-  ]) {
-    const option = el("option", null, label);
-    option.value = String(value);
-    if (file.kind === value) option.selected = true;
+  const syntaxOptions = [
+    "plain text",
+    "markdown",
+    "python",
+    "rust",
+    "lua",
+    "javascript",
+    "shell",
+    "json",
+    "diff",
+  ];
+  const currentSyntax = syntaxValue(file);
+  if (!syntaxOptions.includes(currentSyntax)) syntaxOptions.push(currentSyntax);
+  for (const value of syntaxOptions) {
+    const option = el("option", null, value);
+    option.value = value;
+    if (currentSyntax === value) option.selected = true;
     kind.appendChild(option);
   }
   kind.addEventListener("change", () => {
-    file.kind = Number(kind.value);
-    if (file.kind === 2 && !file.label) file.label = "text";
+    setFileSyntax(file, kind.value);
     if (file.kind !== 1) state.mode = "edit";
     paint();
   });
   bar.appendChild(kind);
 
-  if (file.kind === 2) {
-    const language = el("input", "control");
-    language.type = "text";
-    language.value = file.label;
-    language.placeholder = "language";
-    language.setAttribute("aria-label", "language");
-    language.addEventListener("input", () => {
-      file.label = language.value;
-    });
-    bar.appendChild(language);
-  }
-
-  if (file.kind === 1) {
-    const modes = el("div", "modes");
-    for (const mode of ["edit", "split", "preview"]) {
-      const node = el("button", "mode", mode);
-      node.type = "button";
-      node.setAttribute("aria-pressed", String(state.mode === mode));
-      node.addEventListener("click", () => {
-        state.mode = mode;
-        paint();
-      });
-      modes.appendChild(node);
-    }
-    bar.appendChild(el("span", "spacer"));
-    bar.appendChild(modes);
-  }
-
   if (!state.editingLink) {
-    if (file.kind !== 1) bar.appendChild(el("span", "spacer"));
     bar.appendChild(el("span", "control-label", "lives for"));
     const ttl = el("select");
     ttl.setAttribute("aria-label", "how long this Drop lives");
@@ -697,7 +766,23 @@ function editorBar() {
       state.ttlDays = Number(ttl.value);
     });
     bar.appendChild(ttl);
-    bar.appendChild(el("span", "service-clock", "service-enforced clock"));
+    bar.appendChild(el("span", "service-clock", "service-enforced wall clock"));
+  }
+
+  bar.appendChild(el("span", "spacer"));
+  if (file.kind === 1) {
+    const modes = el("div", "modes");
+    for (const mode of ["edit", "split", "preview"]) {
+      const node = el("button", "mode", mode);
+      node.type = "button";
+      node.setAttribute("aria-pressed", String(state.mode === mode));
+      node.addEventListener("click", () => {
+        state.mode = mode;
+        paint();
+      });
+      modes.appendChild(node);
+    }
+    bar.appendChild(modes);
   }
   return bar;
 }
@@ -728,6 +813,17 @@ function panes() {
       if (meta) {
         meta.textContent = `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${totalBytes()} b`;
       }
+    });
+    area.addEventListener("scroll", () => {
+      pane.firstChild.scrollTop = area.scrollTop;
+    });
+    area.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return;
+      event.preventDefault();
+      const start = area.selectionStart;
+      const end = area.selectionEnd;
+      area.setRangeText("  ", start, end, "end");
+      area.dispatchEvent(new Event("input"));
     });
     pane.appendChild(area);
     wrap.appendChild(pane);
@@ -785,8 +881,14 @@ function editorFoot() {
 }
 
 function removeEditorFile(index) {
-  state.files.splice(index, 1);
-  state.active = Math.min(state.active, state.files.length - 1);
+  if (state.files.length === 1) {
+    state.files[0] = { name: "paste.txt", kind: 0, label: "", text: "" };
+    state.active = 0;
+  } else {
+    state.files.splice(index, 1);
+    state.active = Math.min(state.active, state.files.length - 1);
+  }
+  state.renamingFile = null;
   paint();
 }
 
@@ -930,7 +1032,13 @@ function dropView() {
   );
   foot.appendChild(el("span", "spacer"));
   if (drop.rights.includes("delete")) {
-    button(foot, "[ remove from service ]", () => removeSheet(drop), "action-danger");
+    const remove = button(
+      foot,
+      "[ remove from service ]",
+      () => removeSheet(drop),
+      "action-danger",
+    );
+    remove.disabled = state.busy;
   }
   frame.appendChild(foot);
   return frame;
@@ -1091,20 +1199,30 @@ function shelfView() {
 
 function shelfEntry(entry) {
   const row = el("div", "shelf-row");
-  row.appendChild(el("span", "scope", entry.scope.slice(0, 10)));
-  row.appendChild(el("span", "shelf-title", entry.title ?? "untitled"));
+  const href = `${location.origin}/#${entry.link}`;
+  const locator = el("button", "scope shelf-link", entry.scope.slice(0, 10));
+  locator.type = "button";
+  locator.title = entry.scope;
+  locator.addEventListener("click", () => openLink(href));
+  row.appendChild(locator);
+  const title = el("button", "shelf-title shelf-link", entry.title ?? "untitled");
+  title.type = "button";
+  title.addEventListener("click", () => openLink(href));
+  row.appendChild(title);
   row.appendChild(badge(entry.tier, entry.tier === "root" ? "accent" : "neutral"));
   row.appendChild(el("span", null, entry.rights || "none"));
   row.appendChild(el("span", "freshness", entry.freshness));
   row.appendChild(el("span", null, humanize(entry.remaining)));
   row.appendChild(el("span", null, formatInstant(entry.createdAt)));
   const actions = el("div", "shelf-entry-actions");
-  button(
-    actions,
-    "[ open ]",
-    () => openLink(`${location.origin}/#${entry.link}`),
-    "action-primary",
-  );
+  if (entry.rights.includes("delete")) {
+    button(
+      actions,
+      "remove from service",
+      () => removeSheet({ link: entry.link }),
+      "action-danger",
+    );
+  }
   row.appendChild(actions);
   return row;
 }
@@ -1322,6 +1440,7 @@ function revealSheet(generated = false) {
     toast("There is no Recovery Key on this device.", "warn");
     return;
   }
+  state.recoveryAcknowledged = false;
   sheet("your Recovery Key", (body) => {
     const key = field(body, "write this down and store it offline", text, "recovery-value");
     key.setAttribute("aria-label", "Recovery Key");
@@ -1335,10 +1454,33 @@ function revealSheet(generated = false) {
     const buttons = el("div", "buttons");
     button(buttons, "[ copy ]", () => copy(text));
     button(buttons, "[ download .txt ]", () => downloadText("fubix-recovery-key.txt", `${text}\n`));
-    button(buttons, "[ I have written it down ]", closeSheet);
+    if (generated) {
+      const acknowledge = el("button", "acknowledge");
+      acknowledge.type = "button";
+      acknowledge.setAttribute("aria-pressed", "false");
+      acknowledge.appendChild(el("span", "ack-box", "[ ]"));
+      acknowledge.appendChild(
+        el(
+          "span",
+          null,
+          "I have stored the Recovery Key off this device and checked it against the check word. I understand that losing it permanently loses every Drop on this Shelf, with no recovery or reset.",
+        ),
+      );
+      body.appendChild(acknowledge);
+      const proceed = button(buttons, "[ continue ]", () => closeSheet(true), "action-primary");
+      proceed.disabled = true;
+      acknowledge.addEventListener("click", () => {
+        state.recoveryAcknowledged = !state.recoveryAcknowledged;
+        acknowledge.setAttribute("aria-pressed", String(state.recoveryAcknowledged));
+        acknowledge.firstChild.textContent = state.recoveryAcknowledged ? "[x]" : "[ ]";
+        proceed.disabled = !state.recoveryAcknowledged;
+      });
+    } else {
+      button(buttons, "[ close ]", closeSheet);
+    }
     body.appendChild(buttons);
     if (generated) note(body, "The new Shelf was sealed only after this key was generated.", "ok");
-  }, "danger");
+  }, "danger", !generated);
 }
 
 function clearDeviceSheet() {
@@ -1525,6 +1667,7 @@ function resetEditorDraft() {
   state.ttlDays = 30;
   state.editingLink = null;
   state.editingDrop = null;
+  state.renamingFile = null;
 }
 
 function clearEditorSheet() {
@@ -1707,17 +1850,10 @@ async function acceptDroppedFiles(fileList) {
       toast(`${source.name} is not valid UTF-8 text.`, "error");
       return;
     }
-    const extension = source.name.split(".").pop()?.toLowerCase() ?? "";
-    const markdown = ["md", "markdown", "mdown", "mkd"].includes(extension);
-    const sourceCode = [
-      "c", "cc", "cpp", "css", "diff", "go", "h", "html", "java", "js", "json", "jsx",
-      "kt", "php", "py", "rb", "rs", "sh", "sql", "swift", "toml", "ts", "tsx", "xml",
-      "yaml", "yml",
-    ].includes(extension);
+    const syntax = syntaxForName(source.name) ?? { kind: 0, label: "" };
     files.push({
       name: source.name || "file.txt",
-      kind: markdown ? 1 : sourceCode ? 2 : 0,
-      label: sourceCode ? extension : "",
+      ...syntax,
       text,
     });
   }

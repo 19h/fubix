@@ -1,0 +1,11 @@
+v10.1 addressed-2 pending-index model
+vulnerable rows decoded for one pending operation: 10001
+indexed rows decoded for one pending operation: 1
+both discovered the pending operation: True
+vulnerable target work under operation budget 2: 8192
+corrected target work under target budget 256: 256
+round-robin schedule: [1, 2, 1, 2]
+sole failing operation remains retryable: True
+vulnerable corrupt-first scan reached later valid operation: False
+corrected corrupt-first scan reached later valid operation: True
+corrected corruption remained observable: True
