@@ -54,6 +54,9 @@ cp web/fubix_web.wasm "$output/web/fubix_web.wasm"
 
 cp "$target_root/release/fubix" "$output/fubix"
 cp "$target_root/release/fubixd" "$output/fubixd"
+if [[ "$(uname -s)" == Darwin ]]; then
+  python3 scripts/normalize-macho.py "$output/fubix" "$output/fubixd"
+fi
 cp web/app.css web/app.js web/favicon.svg web/index.html web/storage.js "$output/web/"
 cp release/security-headers.txt "$output/web/security-headers.txt"
 

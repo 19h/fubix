@@ -101,6 +101,7 @@ cargo audit --deny warnings
 cargo deny --locked check
 ./scripts/test-release-verification.py
 ./scripts/test-source-export.py
+python3 scripts/test-macho-normalization.py
 ./scripts/verify-web-build.sh
 ./scripts/test-browser.py # Set FUBIX_CHROME if Chromium is not on PATH.
 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
