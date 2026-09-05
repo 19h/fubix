@@ -1,0 +1,3 @@
+# Preserve the supplied evidence and patch byte-for-byte, including context lines.
+docs/fubix-archive2-source-evidence.txt -whitespace
+docs/fubix-terminal-cleanup-isolation.patch -whitespace
