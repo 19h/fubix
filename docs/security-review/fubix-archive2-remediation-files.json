@@ -1,0 +1,48 @@
+{
+  "implementation_revision": "ddd154dcf764932d9b2bf10f5c8b009f02f3b815",
+  "base_revision": "c2c16e53937e0cea3345ea0857f25c30449b8bb8",
+  "input_sha256": {
+    "docs/fubix-archive2-review.md": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+    "docs/fubix-archive2-source-evidence.txt": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+    "docs/fubix-archive2-verification.txt": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+    "docs/fubix-terminal-cleanup-isolation.patch": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8"
+  },
+  "files": {
+    ".gitattributes": "b3d58f0ac03f5a6c27683920e5fdd8d363cd818ba76d10102038bc2ced3d4c3c",
+    ".github/workflows/security.yml": "03f8e801e6c976558edb669682e85afa11ff9a18aefdf0df51ac0772b0669ed2",
+    ".gitignore": "c57eca1fddf6bd9a81af838c4e4b2b236e74e3ea493383eaaf24225ef4ae7207",
+    "Cargo.lock": "bc5605b56c50c1f0ab37422ad1831b4961e0e01b5311aa719d0bbe924a19e8d0",
+    "Cargo.toml": "11219d8d292aeeb881dda5b37ae3a4f8abc77c64a3622d01b6989923485ceb1b",
+    "README.md": "d38837dfcada1bb76a072e773dc08b562af18b20e431502abd122b429fc85adf",
+    "crates/fubix-cli/src/keyfile.rs": "cdd5466c0d29d06016ba75228ec4e632bbe33e16f341adc8c632cc2cb03e8acb",
+    "crates/fubix-proto/src/wire.rs": "c5afee65a2ef3ff202d9009dc7441b95e5dad293f84655a79d1b81953ab02434",
+    "crates/fubix-store/src/engine.rs": "bae2f0fc90723bc05b3ac71c31d0cb201107ee01699b37095ec68182e2523cb6",
+    "crates/fubix-store/src/shard.rs": "128a18df2ee664eca7eec520e2723ea734ebcf0df660c48b53e61a377825fa1f",
+    "crates/fubix-store/src/store.rs": "a597cb1e2feaa6e49bb637703f68cdcfc94e74b4aaad322ed4e60b52876f95f5",
+    "docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md": "e9ae42c6c7d334bc7971759628048c6e9434252c3a22a22fc6399b28dc1a4fba",
+    "docs/fubix-archive2-review.md": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+    "docs/fubix-archive2-source-evidence.txt": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+    "docs/fubix-archive2-verification.txt": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+    "docs/fubix-terminal-cleanup-isolation.patch": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+    "docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt": "115673cc7bf2f8c1667f4509c1d0a0eb29678e43016bfca7e5213ed234fcf06b",
+    "rust-toolchain.toml": "ef994db2f5b4d597d6641f1c9d1a39224b2a3cd2476de2723680394e010bf2be",
+    "scripts/adversarial_tests/test_terminal_purge_decoupling.py": "309bfedcf9e715684bb81cde60a7d8b3dbe687d1275aca1e94659b01f00c6171",
+    "scripts/build-web.sh": "37df10a2891c96c4e65f6073e2af95a327a5a5090e744eb1cd59231332f422af",
+    "scripts/export-source.sh": "1292b99ae0d663b5c4a2b641dc56936a8b692ca20300b47a301f3709da74aeb8",
+    "scripts/normalize-macho.py": "83447acdf9fd5344a209a52cf7e658981d7386da6f9efcc64c5da5637dc8e646",
+    "scripts/reproducible-build.sh": "c943961770d6544dae38fc6a728f63be67ecc986de8d3129927f62b4a218e9ed",
+    "scripts/stage-release.sh": "95469314fc64b8e6c04b53a344c6e57eefb9828d3f6633fc9920927d8c1948b8",
+    "scripts/test-browser.py": "c630651d3e7f4bd67e05fc85ed9364f2dfb662ed1e463f468363e013c93fefe8",
+    "scripts/test-macho-normalization.py": "81f589c9fca8fd55b7a666f740c0cf1c6341b5149bf422dd236504d74c1e59a3",
+    "scripts/test-source-export.py": "7cbaf06fd80ee2215d7ea9dc4f51782e95d093737cc8b9b4ff2b3560ae7c6f62",
+    "scripts/verify-executable-model.sh": "99c016b792b0ad7b63338a7a73d02cf9de7e892cb3ec0d1e9bf5960fe39be412",
+    "scripts/verify-tla-model.sh": "01b6ef5942afd141c43d21d6e8b4cdb3144988402c53ddf560b1671d85714ed3",
+    "scripts/verify-web-build.sh": "de4bb286044694487e410965125b0d5741cc643ed4aa369e99bd101d5e82a583",
+    "web/fubix_web.wasm": "88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3"
+  },
+  "removed_paths": [
+    "docs/fubix-v10-postremediation-security-review.md"
+  ],
+  "native_test_count": 530,
+  "wasm_sha256": "88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3"
+}
