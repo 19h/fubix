@@ -43,7 +43,7 @@ target_root="${CARGO_TARGET_DIR:-$root/target}"
 export CARGO_INCREMENTAL=0
 remap_flag="--remap-path-prefix=$root=/usr/src/fubix"
 case "$(uname -s)" in
-  Darwin) export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,-no_uuid" ;;
+  Darwin) export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,-reproducible" ;;
   *) export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,--build-id=none" ;;
 esac
 export RUSTFLAGS="$FUBIX_REPRO_FLAGS"
