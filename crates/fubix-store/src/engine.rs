@@ -488,6 +488,10 @@ pub(crate) const OBJECT_EXPIRY_CURSOR: TableDefinition<'static, u8, &[u8; 40]> =
 pub(crate) const CHILD_PERMIT_EXPIRY_CURSOR: TableDefinition<'static, u8, &[u8; 56]> =
     TableDefinition::new("child_permit_expiry_cursor_v10_1");
 /// Persistent bounded-scan cursor for destructive-operation expiry.
+///
+/// This is an exclusive scan boundary, not a reference to a live index row.
+/// Collection and repair may remove that row without invalidating the boundary.
+/// A complete sweep wraps it; a boundary beyond the horizon starts a new sweep.
 pub(crate) const PURGE_BATCH_EXPIRY_CURSOR: TableDefinition<'static, u8, &[u8; 60]> =
     TableDefinition::new("purge_batch_expiry_cursor_v10_1");
 const COLLECT_CURSOR_KEY: u8 = 0;
@@ -4618,6 +4622,12 @@ pub struct CollectReport {
     pub(crate) scan_progress: bool,
     /// A durable destructive-operation cursor advanced during this pass.
     pub(crate) destructive_progress: bool,
+    /// Malformed destructive-cleanup records skipped during this bounded pass.
+    ///
+    /// These are reported to the facade only after the transaction commits, so
+    /// one poisoned operation cannot roll back unrelated terminal cleanup on the
+    /// same shard. Storage and I/O errors still abort the transaction normally.
+    pub(crate) corrupt_purge_cleanup_entries: usize,
     /// Internal cross-shard fences. The facade drains these before returning.
     pub(crate) expired_child_fences: Vec<ExpiredChildFence>,
 }
@@ -4665,6 +4675,9 @@ impl CollectReport {
             .saturating_add(other.purge_batches_reclaimed);
         self.scan_progress |= other.scan_progress;
         self.destructive_progress |= other.destructive_progress;
+        self.corrupt_purge_cleanup_entries = self
+            .corrupt_purge_cleanup_entries
+            .saturating_add(other.corrupt_purge_cleanup_entries);
         self.expired_child_fences
             .append(&mut other.expired_child_fences);
         self.more_work |= other.more_work;
@@ -4869,9 +4882,9 @@ fn selectable_expired_purge_batches(
     txn: &WriteTransaction,
     horizon: &[u8; 60],
     budget: usize,
-) -> Result<(Vec<[u8; 60]>, bool, bool)> {
+) -> Result<(Vec<[u8; 60]>, bool, bool, usize)> {
     if budget == 0 {
-        return Ok((Vec::new(), false, false));
+        return Ok((Vec::new(), false, false, 0));
     }
     let previous_cursor = txn
         .open_table(PURGE_BATCH_EXPIRY_CURSOR)?
@@ -4885,6 +4898,7 @@ fn selectable_expired_purge_batches(
     let mut selected = Vec::with_capacity(budget);
     let mut examined = 0usize;
     let mut last_examined = None;
+    let mut corrupt_entries = 0usize;
     for entry in index.range::<&[u8; 60]>(&start..horizon)? {
         let (key, _) = entry?;
         let key = *key.value();
@@ -4896,8 +4910,17 @@ fn selectable_expired_purge_batches(
         }
         examined = examined.saturating_add(1);
         last_examined = Some(key);
-        if purge_cleanup_ready(txn, &key)? {
-            selected.push(key);
+        match purge_cleanup_ready(txn, &key) {
+            Ok(true) => selected.push(key),
+            Ok(false) => {}
+            Err(StoreError::Corrupt { .. }) => {
+                // Keep the row and surface corruption after this transaction
+                // commits. Failing here would roll back every unrelated cleanup
+                // selected earlier in the same bounded pass and would leave the
+                // cursor pinned forever on this poisoned prefix.
+                corrupt_entries = corrupt_entries.saturating_add(1);
+            }
+            Err(error) => return Err(error),
         }
     }
     let exhausted_budget = examined == budget;
@@ -4910,7 +4933,7 @@ fn selectable_expired_purge_batches(
     } else {
         cursor.remove(&COLLECT_CURSOR_KEY)?;
     }
-    Ok((selected, exhausted_budget, examined > 0))
+    Ok((selected, exhausted_budget, examined > 0, corrupt_entries))
 }
 
 /// Reclaims expired objects, lapsed tombstones, and stale nonces.
@@ -5268,10 +5291,13 @@ pub(crate) fn collect(
     // or a zero-delay all-blocked loop.
     let mut purge_horizon = [0u8; 60];
     purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
-    let (reclaimable, purge_work_remains, purge_scan_progress) =
+    let (reclaimable, purge_work_remains, purge_scan_progress, corrupt_purge_cleanup_entries) =
         selectable_expired_purge_batches(txn, &purge_horizon, budget)?;
     report.more_work |= purge_work_remains;
     report.scan_progress |= purge_scan_progress;
+    report.corrupt_purge_cleanup_entries = report
+        .corrupt_purge_cleanup_entries
+        .saturating_add(corrupt_purge_cleanup_entries);
     for key in reclaimable {
         let batch_key = <[u8; 52]>::try_from(key.get(8..).ok_or(StoreError::Corrupt {
             context: "purge expiry index key",
@@ -5289,23 +5315,8 @@ pub(crate) fn collect(
         report.purge_batches_reclaimed = report.purge_batches_reclaimed.saturating_add(1);
     }
 
-    let stale_purge_cursor = {
-        let cursors = txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?;
-        let cursor = cursors
-            .get(&COLLECT_CURSOR_KEY)?
-            .map(|stored| *stored.value());
-        drop(cursors);
-        if let Some(cursor) = cursor {
-            txn.open_table(PURGE_BATCH_EXPIRY)?.get(&cursor)?.is_none()
-        } else {
-            false
-        }
-    };
-    if stale_purge_cursor {
-        txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?
-            .remove(&COLLECT_CURSOR_KEY)?;
-    }
-
+    // Keep the exclusive boundary even when the last examined row was
+    // reclaimed. Resetting here would repeatedly rescan the blocked prefix.
     Ok(report)
 }
 
@@ -5612,7 +5623,6 @@ fn check_purge_state(
     let mut stale_object_cursor = false;
     let mut stale_permit_cursor = false;
     let mut stale_pending_cursor = false;
-    let mut stale_purge_cursor = false;
     {
         let cursors = txn.open_table(OBJECT_EXPIRY_CURSOR)?;
         if let Some(cursor) = cursors.get(&COLLECT_CURSOR_KEY)?
@@ -5646,18 +5656,8 @@ fn check_purge_state(
             stale_pending_cursor = true;
         }
     }
-    {
-        let cursors = txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?;
-        if let Some(cursor) = cursors.get(&COLLECT_CURSOR_KEY)?
-            && txn
-                .open_table(PURGE_BATCH_EXPIRY)?
-                .get(cursor.value())?
-                .is_none()
-        {
-            report.stale_collection_cursors = report.stale_collection_cursors.saturating_add(1);
-            stale_purge_cursor = true;
-        }
-    }
+    // PURGE_BATCH_EXPIRY_CURSOR is an exclusive key boundary. An absent row
+    // is valid, including after repair below removes an orphan expiry entry.
 
     if repair {
         for (key, record) in rewrite_operations {
@@ -5689,26 +5689,6 @@ fn check_purge_state(
         }
         if stale_pending_cursor {
             txn.open_table(PURGE_PENDING_CURSOR)?
-                .remove(&COLLECT_CURSOR_KEY)?;
-        }
-        if stale_purge_cursor {
-            txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?
-                .remove(&COLLECT_CURSOR_KEY)?;
-        }
-        let purge_cursor_became_stale = {
-            let cursors = txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?;
-            let cursor = cursors
-                .get(&COLLECT_CURSOR_KEY)?
-                .map(|stored| *stored.value());
-            drop(cursors);
-            if let Some(cursor) = cursor {
-                txn.open_table(PURGE_BATCH_EXPIRY)?.get(&cursor)?.is_none()
-            } else {
-                false
-            }
-        };
-        if purge_cursor_became_stale {
-            txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?
                 .remove(&COLLECT_CURSOR_KEY)?;
         }
     }
@@ -7155,6 +7135,438 @@ mod tests {
         );
         assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
         assert!(check(&txn, false).unwrap().is_consistent());
+    }
+
+    #[test]
+    fn malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let database =
+            Database::create(directory.path().join("purge-cleanup-corruption.redb")).unwrap();
+        let expiry = Timestamp::from_secs(100);
+        let poison_anchor = Locator::from_bytes([0x10; 32]);
+        let poison_id = RequestNonce::from_bytes([0x11; 16]);
+        let terminal_anchor = Locator::from_bytes([0x20; 32]);
+        let terminal_id = RequestNonce::from_bytes([0x21; 16]);
+        let terminal_target = Locator::from_bytes([0x22; 32]);
+        let terminal_targets = [terminal_target];
+        let target_set_hash = purge_target_set_hash(&terminal_targets);
+        let receipt = DestructiveReceipt {
+            operation: Operation::Purge,
+            locator: terminal_anchor,
+            expected_generation: 7,
+            expected_manifest: Digest::from_bytes([0x23; 32]),
+            manifest: PurgeManifest {
+                operation_id: terminal_id,
+                target_set_hash,
+                total_targets: 1,
+                batch_count: 1,
+            },
+            request_commitment: Digest::from_bytes([0x24; 32]),
+            absolute_max_expiry: expiry,
+            target_count: 1,
+            removed_count: 1,
+            missing_count: 0,
+            terminal_manifest: target_set_hash,
+        };
+        assert!(receipt.accounting_valid());
+
+        let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
+        let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
+        let poison_expiry_key = purge_batch_expiry_key(expiry, poison_key);
+        let terminal_expiry_key = purge_batch_expiry_key(expiry, terminal_key);
+        assert!(poison_expiry_key < terminal_expiry_key);
+
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(PURGE_BATCH)
+            .unwrap()
+            .insert(&poison_key, &[0xff_u8][..])
+            .unwrap();
+        for key in [poison_expiry_key, terminal_expiry_key] {
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .insert(&key, ())
+                .unwrap();
+        }
+        txn.open_table(PURGE_TERMINAL_EVIDENCE)
+            .unwrap()
+            .insert(&terminal_key, receipt.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(PURGE_DISPOSITION)
+            .unwrap()
+            .insert(
+                &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
+                1,
+            )
+            .unwrap();
+
+        let report = collect(&txn, Timestamp::from_secs(101), 16).unwrap();
+        assert_eq!(report.corrupt_purge_cleanup_entries, 1);
+        assert_eq!(report.purge_batches_reclaimed, 1);
+        assert!(
+            txn.open_table(PURGE_BATCH)
+                .unwrap()
+                .get(&poison_key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&poison_expiry_key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            txn.open_table(PURGE_TERMINAL_EVIDENCE)
+                .unwrap()
+                .get(&terminal_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&terminal_expiry_key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+    }
+
+    fn cleanup_test_receipt(anchor: Locator, expiry: Timestamp) -> DestructiveReceipt {
+        let target_set_hash = purge_target_set_hash(&[Locator::from_bytes([0x55; 32])]);
+        DestructiveReceipt {
+            operation: Operation::Purge,
+            locator: anchor,
+            expected_generation: 7,
+            expected_manifest: Digest::from_bytes([0x23; 32]),
+            manifest: PurgeManifest {
+                operation_id: RequestNonce::from_bytes([0x42; 16]),
+                target_set_hash,
+                total_targets: 1,
+                batch_count: 1,
+            },
+            request_commitment: Digest::from_bytes([0x24; 32]),
+            absolute_max_expiry: expiry,
+            target_count: 1,
+            removed_count: 1,
+            missing_count: 0,
+            terminal_manifest: target_set_hash,
+        }
+    }
+
+    fn seed_cleanup_schedule(
+        txn: &WriteTransaction,
+        kinds: [u8; 4],
+        malformed_evidence: bool,
+    ) -> [[u8; 60]; 4] {
+        let expiry = Timestamp::from_secs(100);
+        core::array::from_fn(|index| {
+            let anchor = Locator::from_bytes([u8::try_from(index + 1).unwrap(); 32]);
+            let mut receipt = cleanup_test_receipt(anchor, expiry);
+            let batch = purge_batch_key(anchor, receipt.manifest.operation_id, 0);
+            let key = purge_batch_expiry_key(expiry, batch);
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .insert(&key, ())
+                .unwrap();
+            // Every row has retained state; absent or malformed evidence must
+            // never authorize removal of that state's disposition.
+            txn.open_table(PURGE_DISPOSITION)
+                .unwrap()
+                .insert(
+                    &purge_disposition_key(
+                        anchor,
+                        receipt.manifest.operation_id,
+                        Locator::from_bytes([0x55; 32]),
+                    ),
+                    1,
+                )
+                .unwrap();
+            match kinds[index] {
+                0 => {
+                    txn.open_table(PURGE_BATCH)
+                        .unwrap()
+                        .insert(&batch, &[0xff_u8][..])
+                        .unwrap();
+                }
+                1 => {
+                    receipt.absolute_max_expiry = Timestamp::from_secs(102);
+                    let bytes = if malformed_evidence {
+                        vec![0xff]
+                    } else {
+                        receipt.to_canonical()
+                    };
+                    txn.open_table(PURGE_TERMINAL_EVIDENCE)
+                        .unwrap()
+                        .insert(&batch, bytes.as_slice())
+                        .unwrap();
+                }
+                2 => {} // A target disposition awaiting local terminal evidence.
+                3 => {
+                    txn.open_table(PURGE_TERMINAL_EVIDENCE)
+                        .unwrap()
+                        .insert(&batch, receipt.to_canonical().as_slice())
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            key
+        })
+    }
+
+    fn assert_cleanup_schedule(kinds: [u8; 4], budget: usize, malformed_evidence: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("schedule.redb");
+        let database = Database::create(&path).unwrap();
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        let keys = seed_cleanup_schedule(&txn, kinds, malformed_evidence);
+        txn.commit().unwrap();
+
+        let txn = database.begin_write().unwrap();
+        assert_eq!(
+            collect(&txn, Timestamp::from_secs(100), 4).unwrap(),
+            CollectReport::default()
+        );
+        let zero_budget = collect(&txn, Timestamp::from_secs(101), 0).unwrap();
+        assert!(!zero_budget.made_progress());
+        assert_eq!(zero_budget.corrupt_purge_cleanup_entries, 0);
+        let candidate = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+        assert_eq!(candidate.purge_batches_reclaimed, 1);
+        assert_eq!(candidate.corrupt_purge_cleanup_entries, 2);
+        txn.abort().unwrap();
+        drop(database);
+
+        let mut reclaimed = 0;
+        let mut corrupt = 0;
+        let mut finished = false;
+        // At most four budget-one passes plus one
+        // horizon pass; reopening verifies durable cursor progress.
+        for pass in 0..5 {
+            let database = Database::open(&path).unwrap();
+            let txn = database.begin_write().unwrap();
+            if pass == 0 {
+                assert_eq!(
+                    txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+                    4
+                );
+                assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 4);
+                assert!(
+                    txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                        .unwrap()
+                        .get(&COLLECT_CURSOR_KEY)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let report = collect(&txn, Timestamp::from_secs(101), budget).unwrap();
+            assert!(
+                report.corrupt_purge_cleanup_entries + report.purge_batches_reclaimed <= budget
+            );
+            reclaimed += report.purge_batches_reclaimed;
+            corrupt += report.corrupt_purge_cleanup_entries;
+            finished = !report.more_work;
+            let cursor = txn
+                .open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .map(|value| *value.value());
+            assert_eq!(cursor.is_some(), report.more_work);
+            // A zero-budget retry must preserve an existing cursor.
+            let zero_budget = collect(&txn, Timestamp::from_secs(101), 0).unwrap();
+            assert!(!zero_budget.made_progress());
+            assert_eq!(zero_budget.corrupt_purge_cleanup_entries, 0);
+            assert_eq!(
+                txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                    .unwrap()
+                    .get(&COLLECT_CURSOR_KEY)
+                    .unwrap()
+                    .map(|value| *value.value()),
+                cursor
+            );
+            txn.commit().unwrap();
+            if finished {
+                break;
+            }
+        }
+        assert!(finished, "bounded sweep did not reach its horizon");
+        assert_eq!(reclaimed, 1);
+        assert_eq!(corrupt, 2);
+        let database = Database::open(&path).unwrap();
+        let txn = database.begin_write().unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(
+                txn.open_table(PURGE_BATCH_EXPIRY)
+                    .unwrap()
+                    .get(key)
+                    .unwrap()
+                    .is_some(),
+                kinds[index] != 3
+            );
+        }
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 3);
+        // The cursor wraps and reports retained corruption again.
+        let report = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+        assert_eq!(report.corrupt_purge_cleanup_entries, 2);
+        assert_eq!(report.purge_batches_reclaimed, 0);
+        assert!(!report.more_work);
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn poisoned_cleanup_cursor_commits_and_wraps_across_all_schedules() {
+        let mut schedules = 0;
+        // Enumerate all 4^4 assignments and keep exactly the 4! permutations.
+        for encoded in 0..256usize {
+            let kinds =
+                core::array::from_fn(|index| u8::try_from((encoded >> (2 * index)) & 3).unwrap());
+            if (0..4).any(|i| (i + 1..4).any(|j| kinds[i] == kinds[j])) {
+                continue;
+            }
+            for budget in 1..=4 {
+                for malformed_evidence in [false, true] {
+                    assert_cleanup_schedule(kinds, budget, malformed_evidence);
+                    schedules += 1;
+                }
+            }
+        }
+        assert_eq!(schedules, 192);
+    }
+
+    #[test]
+    fn cleanup_boundary_survives_removal_and_consistency_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("removed-boundary.redb")).unwrap();
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        let keys = seed_cleanup_schedule(&txn, [3, 2, 2, 2], false);
+        let first = collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+        assert_eq!(first.purge_batches_reclaimed, 1);
+        assert!(first.more_work);
+        assert!(check(&txn, false).unwrap().is_consistent());
+        assert!(check(&txn, true).unwrap().is_consistent());
+        assert_eq!(
+            *txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .unwrap()
+                .value(),
+            keys[0]
+        );
+        txn.commit().unwrap();
+        let txn = database.begin_write().unwrap();
+        collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+        assert_eq!(
+            *txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .unwrap()
+                .value(),
+            keys[1]
+        );
+    }
+
+    #[test]
+    fn cleanup_sweep_revisits_insertions_behind_the_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("new-expiry.redb")).unwrap();
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        seed_cleanup_schedule(&txn, [3, 2, 2, 2], false);
+        collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+        let receipt = cleanup_test_receipt(Locator::from_bytes([0; 32]), Timestamp::from_secs(100));
+        let batch = purge_batch_key(receipt.locator, receipt.manifest.operation_id, 0);
+        let key = purge_batch_expiry_key(receipt.absolute_max_expiry, batch);
+        txn.open_table(PURGE_TERMINAL_EVIDENCE)
+            .unwrap()
+            .insert(&batch, receipt.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(PURGE_BATCH_EXPIRY)
+            .unwrap()
+            .insert(&key, ())
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = database.begin_write().unwrap();
+        let tail = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+        assert_eq!(tail.purge_batches_reclaimed, 0);
+        assert!(!tail.more_work);
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .is_some()
+        );
+        txn.commit().unwrap();
+        let txn = database.begin_write().unwrap();
+        assert_eq!(
+            collect(&txn, Timestamp::from_secs(101), 4)
+                .unwrap()
+                .purge_batches_reclaimed,
+            1
+        );
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .is_none()
+        );
+        // An arbitrary future boundary is derived scan state, not deletion
+        // authority: the next pass ignores it and starts at the current horizon.
+        txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+            .unwrap()
+            .insert(&COLLECT_CURSOR_KEY, &[0xff; 60])
+            .unwrap();
+        let restarted = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+        assert_eq!(restarted.purge_batches_reclaimed, 0);
+        assert!(!restarted.more_work);
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn purge_cleanup_storage_errors_remain_transaction_fatal() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("storage-error.redb")).unwrap();
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        seed_cleanup_schedule(&txn, [3, 0, 1, 2], false);
+        txn.commit().unwrap();
+
+        let txn = database.begin_write().unwrap();
+        // Real redb TableAlreadyOpen failure: only record corruption is deferred.
+        let held_table = txn.open_table(PURGE_TERMINAL_EVIDENCE).unwrap();
+        assert!(matches!(
+            collect(&txn, Timestamp::from_secs(101), 4),
+            Err(StoreError::Engine(_))
+        ));
+        drop(held_table);
+        txn.abort().unwrap();
+        let txn = database.begin_write().unwrap();
+        assert_eq!(
+            txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+            4
+        );
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 4);
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

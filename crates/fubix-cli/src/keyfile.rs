@@ -329,7 +329,9 @@ mod tests {
     use super::*;
 
     fn private_path(directory: &tempfile::TempDir, name: &str) -> PathBuf {
-        let parent = directory.path().join("private");
+        // macOS temporary paths may begin with the system /var symlink.
+        // Use a real ancestor so each test exercises its intended condition.
+        let parent = directory.path().canonicalize().unwrap().join("private");
         std::fs::create_dir_all(&parent).unwrap();
         #[cfg(unix)]
         {
@@ -503,7 +505,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let directory = tempfile::tempdir().unwrap();
-        let parent = directory.path().join("shared");
+        let parent = directory.path().canonicalize().unwrap().join("shared");
         std::fs::create_dir(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = parent.join("recovery.key");
@@ -524,10 +526,11 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let directory = tempfile::tempdir().unwrap();
-        let real_parent = directory.path().join("real");
+        let base = directory.path().canonicalize().unwrap();
+        let real_parent = base.join("real");
         std::fs::create_dir(&real_parent).unwrap();
         std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let linked_parent = directory.path().join("linked");
+        let linked_parent = base.join("linked");
         symlink(&real_parent, &linked_parent).unwrap();
 
         assert!(matches!(

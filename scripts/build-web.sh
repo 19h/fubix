@@ -13,11 +13,15 @@ cd "$root"
 
 target_root="${CARGO_TARGET_DIR:-$root/target}"
 output="${FUBIX_WEB_OUTPUT:-$root/web/fubix_web.wasm}"
-export RUSTFLAGS="${FUBIX_REPRO_FLAGS:-} --cfg getrandom_backend=\"custom\""
+# Panic locations in dependencies otherwise embed the builder's Cargo home.
+# Normalize embedded source paths. The release verifier additionally fixes the
+# compilation host and build paths; remapping alone is not cross-host determinism.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+export RUSTFLAGS="${FUBIX_REPRO_FLAGS:-} --remap-path-prefix=$root=/usr/src/fubix --remap-path-prefix=$cargo_home=/usr/local/cargo --cfg getrandom_backend=\"custom\""
 cargo build -p fubix-web --target wasm32-unknown-unknown --release "$@"
 cp "$target_root/wasm32-unknown-unknown/release/fubix_web.wasm" "$output"
 
-size=$(stat -c %s "$output")
+size=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).stat().st_size)' "$output")
 printf '%s  %s bytes\n' "$output" "$size"
 
 # The engine must import exactly one thing from its host: randomness. Anything

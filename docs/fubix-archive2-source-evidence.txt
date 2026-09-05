@@ -1,0 +1,385 @@
+Source excerpts from Archive(2).zip
+Archive SHA-256: a4376fe1c2fe44dc30c68819589cd6cf5cecd4c87f653dbc2d9f45d7ca17655b
+Git HEAD: c2c16e53937e0cea3345ea0857f25c30449b8bb8
+Line numbers refer to the uploaded source, before any patch.
+
+--- crates/fubix-store/src/engine.rs:4826-4865 ---
+4826: fn purge_cleanup_ready(txn: &WriteTransaction, key: &[u8; 60]) -> Result<bool> {
+4827:     let batch_key = <[u8; 52]>::try_from(&key[8..]).map_err(|_| StoreError::Corrupt {
+4828:         context: "purge expiry index key",
+4829:     })?;
+4830:     let expiry = Timestamp::from_secs(u64::from_be_bytes(key[..8].try_into().map_err(|_| {
+4831:         StoreError::Corrupt {
+4832:             context: "purge expiry index expiry",
+4833:         }
+4834:     })?));
+4835:     if let Some(stored) = txn.open_table(PURGE_BATCH)?.get(&batch_key)? {
+4836:         let record: PurgeOperationRecord = decode(stored.value(), "purge operation")?;
+4837:         let anchor = Locator::from_slice(&batch_key[..32]).ok_or(StoreError::Corrupt {
+4838:             context: "purge operation anchor key",
+4839:         })?;
+4840:         if batch_key[32..48] != *record.manifest.operation_id.as_bytes()
+4841:             || batch_key[48..] != 0u32.to_be_bytes()
+4842:             || record.absolute_max_expiry != expiry
+4843:             || !purge_record_is_executable(anchor, &record)
+4844:             || (!record.terminal && !purge_anchor_state_valid(txn, anchor, &record)?)
+4845:         {
+4846:             return Err(StoreError::Corrupt {
+4847:                 context: "purge operation is malformed at collection boundary",
+4848:             });
+4849:         }
+4850:         return Ok(record.terminal && txn.open_table(PURGE_SYNCED)?.get(&batch_key)?.is_some());
+4851:     }
+4852:     let evidence = txn.open_table(PURGE_TERMINAL_EVIDENCE)?;
+4853:     let Some(stored) = evidence.get(&batch_key)? else {
+4854:         // A target disposition may be committed before its anchor operation
+4855:         // terminalizes. Absence of local terminal evidence is never authority
+4856:         // to reclaim it.
+4857:         return Ok(false);
+4858:     };
+4859:     let receipt: DestructiveReceipt = decode(stored.value(), "terminal purge evidence")?;
+4860:     if !terminal_evidence_matches(&batch_key, &receipt, expiry) {
+4861:         return Err(StoreError::Corrupt {
+4862:             context: "terminal purge evidence does not match its expiry index",
+4863:         });
+4864:     }
+4865:     Ok(true)
+
+--- crates/fubix-store/src/engine.rs:4868-4914 ---
+4868: fn selectable_expired_purge_batches(
+4869:     txn: &WriteTransaction,
+4870:     horizon: &[u8; 60],
+4871:     budget: usize,
+4872: ) -> Result<(Vec<[u8; 60]>, bool, bool)> {
+4873:     if budget == 0 {
+4874:         return Ok((Vec::new(), false, false));
+4875:     }
+4876:     let previous_cursor = txn
+4877:         .open_table(PURGE_BATCH_EXPIRY_CURSOR)?
+4878:         .get(&COLLECT_CURSOR_KEY)?
+4879:         .map(|stored| *stored.value());
+4880:     let resumed = previous_cursor.is_some_and(|cursor| cursor < *horizon);
+4881:     let start = previous_cursor
+4882:         .filter(|cursor| cursor < horizon)
+4883:         .unwrap_or([0; 60]);
+4884:     let index = txn.open_table(PURGE_BATCH_EXPIRY)?;
+4885:     let mut selected = Vec::with_capacity(budget);
+4886:     let mut examined = 0usize;
+4887:     let mut last_examined = None;
+4888:     for entry in index.range::<&[u8; 60]>(&start..horizon)? {
+4889:         let (key, _) = entry?;
+4890:         let key = *key.value();
+4891:         if resumed && key == start {
+4892:             continue;
+4893:         }
+4894:         if examined == budget {
+4895:             break;
+4896:         }
+4897:         examined = examined.saturating_add(1);
+4898:         last_examined = Some(key);
+4899:         if purge_cleanup_ready(txn, &key)? {
+4900:             selected.push(key);
+4901:         }
+4902:     }
+4903:     let exhausted_budget = examined == budget;
+4904:     drop(index);
+4905:     let mut cursor = txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?;
+4906:     if exhausted_budget {
+4907:         if let Some(last_examined) = last_examined {
+4908:             cursor.insert(&COLLECT_CURSOR_KEY, &last_examined)?;
+4909:         }
+4910:     } else {
+4911:         cursor.remove(&COLLECT_CURSOR_KEY)?;
+4912:     }
+4913:     Ok((selected, exhausted_budget, examined > 0))
+4914: }
+
+--- crates/fubix-store/src/engine.rs:5265-5289 ---
+5265:     // Terminal operations and target dispositions are independently reclaimable
+5266:     // only after this shard holds exact durable terminal evidence. A persistent
+5267:     // cursor rotates past not-yet-terminal entries without a global cleanup gate
+5268:     // or a zero-delay all-blocked loop.
+5269:     let mut purge_horizon = [0u8; 60];
+5270:     purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+5271:     let (reclaimable, purge_work_remains, purge_scan_progress) =
+5272:         selectable_expired_purge_batches(txn, &purge_horizon, budget)?;
+5273:     report.more_work |= purge_work_remains;
+5274:     report.scan_progress |= purge_scan_progress;
+5275:     for key in reclaimable {
+5276:         let batch_key = <[u8; 52]>::try_from(key.get(8..).ok_or(StoreError::Corrupt {
+5277:             context: "purge expiry index key",
+5278:         })?)
+5279:         .map_err(|_| StoreError::Corrupt {
+5280:             context: "purge expiry index key",
+5281:         })?;
+5282:         clear_purge_dispositions(txn, &batch_key)?;
+5283:         remove_pending_purge(txn, &batch_key)?;
+5284:         txn.open_table(PURGE_SYNCED)?.remove(&batch_key)?;
+5285:         txn.open_table(PURGE_TERMINAL_EVIDENCE)?
+5286:             .remove(&batch_key)?;
+5287:         txn.open_table(PURGE_BATCH)?.remove(&batch_key)?;
+5288:         txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
+5289:         report.purge_batches_reclaimed = report.purge_batches_reclaimed.saturating_add(1);
+
+--- crates/fubix-store/src/engine.rs:5409-5413 ---
+5409: fn check_purge_state(
+5410:     txn: &WriteTransaction,
+5411:     repair: bool,
+5412:     report: &mut ConsistencyReport,
+5413: ) -> Result<()> {
+
+--- crates/fubix-store/src/engine.rs:5662-5697 ---
+5662:     if repair {
+5663:         for (key, record) in rewrite_operations {
+5664:             txn.open_table(PURGE_BATCH)?
+5665:                 .insert(&key, record.to_canonical().as_slice())?;
+5666:         }
+5667:         for key in add_expiry {
+5668:             txn.open_table(PURGE_BATCH_EXPIRY)?.insert(&key, ())?;
+5669:         }
+5670:         for key in add_work {
+5671:             txn.open_table(PURGE_PENDING)?.insert(&key, ())?;
+5672:         }
+5673:         for key in remove_work {
+5674:             remove_pending_purge(txn, &key)?;
+5675:         }
+5676:         for key in remove_synced {
+5677:             txn.open_table(PURGE_SYNCED)?.remove(&key)?;
+5678:         }
+5679:         for key in remove_expiry {
+5680:             txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
+5681:         }
+5682:         if stale_object_cursor {
+5683:             txn.open_table(OBJECT_EXPIRY_CURSOR)?
+5684:                 .remove(&COLLECT_CURSOR_KEY)?;
+5685:         }
+5686:         if stale_permit_cursor {
+5687:             txn.open_table(CHILD_PERMIT_EXPIRY_CURSOR)?
+5688:                 .remove(&COLLECT_CURSOR_KEY)?;
+5689:         }
+5690:         if stale_pending_cursor {
+5691:             txn.open_table(PURGE_PENDING_CURSOR)?
+5692:                 .remove(&COLLECT_CURSOR_KEY)?;
+5693:         }
+5694:         if stale_purge_cursor {
+5695:             txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?
+5696:                 .remove(&COLLECT_CURSOR_KEY)?;
+5697:         }
+
+--- crates/fubix-store/src/engine.rs:5789-5794 ---
+5789:         }
+5790:     }
+5791: 
+5792:     check_purge_state(txn, repair, &mut report)?;
+5793: 
+5794:     Ok(report)
+
+--- crates/fubix-store/src/shard.rs:288-299 ---
+288:         {
+289:             let txn = database.begin_write()?;
+290:             engine::initialize(&txn)?;
+291:             if config.repair_on_open {
+292:                 let _ = engine::check(&txn, true)?;
+293:                 if !engine::check(&txn, false)?.is_consistent() {
+294:                     return Err(StoreError::Corrupt {
+295:                         context: "startup repair left an unsafe cross-table inconsistency",
+296:                     });
+297:                 }
+298:             }
+299:             txn.commit()?;
+
+--- crates/fubix-store/src/shard.rs:731-735 ---
+731:             Job::Collect { now, budget, reply } => {
+732:                 engine::collect(&txn, now, budget).map(|report| {
+733:                     Counters::add(&counters.collected, report.objects_expired as u64);
+734:                     Pending::Collect(reply, report)
+735:                 })
+
+--- crates/fubix-store/src/shard.rs:751-770 ---
+751:         match applied {
+752:             Ok(item) => pending.push(item),
+753:             Err(error) => failure = Some(error),
+754:         }
+755:     }
+756: 
+757:     if let Some(error) = failure {
+758:         txn.abort()?;
+759:         for item in pending {
+760:             item.fail(&error);
+761:         }
+762:         return Err(error);
+763:     }
+764: 
+765:     match txn.commit() {
+766:         Ok(()) => {
+767:             for item in pending {
+768:                 item.release();
+769:             }
+770:             Ok(())
+
+--- crates/fubix-store/src/store.rs:629-651 ---
+629:     /// Runs one bounded collection pass across every shard.
+630:     pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
+631:         let (resumed, had_destructive_work, mut deferred_error) =
+632:             self.resume_pending_purges_pass(budget_per_shard).await;
+633:         let mut report = CollectReport {
+634:             destructive_progress: resumed > 0,
+635:             more_work: had_destructive_work,
+636:             ..CollectReport::default()
+637:         };
+638:         // One conservative follow-up observes whether this pass drained the
+639:         // queue; partial target work and terminal-evidence fan-out therefore
+640:         // continue immediately without a global cleanup dependency.
+641: 
+642:         for shard in &self.shards {
+643:             let mut partial = match shard.collect(now, budget_per_shard).await {
+644:                 Ok(partial) => partial,
+645:                 Err(error) => {
+646:                     if deferred_error.is_none() {
+647:                         deferred_error = Some(error);
+648:                     }
+649:                     continue;
+650:                 }
+651:             };
+
+--- crates/fubix-proto/src/wire.rs:79-87 ---
+79: pub const MAX_PURGE_TOTAL_TARGETS: u32 = 4_096;
+80: 
+81: /// Protocol-v10.1 policy for creating a new retained-Drop Purge operation.
+82: ///
+83: /// The snapshot cutover and destructive intent do not yet share one durable
+84: /// client/server linearization point. Existing server-owned operations remain
+85: /// replayable, but every new retained Purge must fail before side effects.
+86: pub const NEW_RETAINED_DROP_PURGE_ALLOWED: bool = false;
+87: 
+
+--- crates/fubix-proto/src/wire.rs:983-1015 ---
+983: 
+984: /// Request-bound record of one exact purge/delete operation's terminal state.
+985: ///
+986: /// The receipt is bound to the client's already authenticated signed request;
+987: /// a client accepts it only when every field and request commitment equals its
+988: /// crash-surviving journal. For Delete, its commitment is also stored in the
+989: /// active store's locator tombstone through the original lifetime boundary. It
+990: /// is not a server-signed third-party erasure attestation.
+991: #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+992: pub struct DestructiveReceipt {
+993:     /// Destructive operation that reached its terminal state.
+994:     pub operation: Operation,
+995:     /// Head anchor against which it was authorized.
+996:     pub locator: Locator,
+997:     /// Exact predecessor generation.
+998:     pub expected_generation: u64,
+999:     /// Exact predecessor Head manifest.
+1000:     pub expected_manifest: Digest,
+1001:     /// Complete operation identity and signed Purge target-set commitment.
+1002:     pub manifest: PurgeManifest,
+1003:     /// Commitment to the exact signed complete-plan request.
+1004:     pub request_commitment: Digest,
+1005:     /// Immutable lifetime through which the terminal proof is retained.
+1006:     pub absolute_max_expiry: Timestamp,
+1007:     /// Complete authoritative target inventory processed by the operation.
+1008:     pub target_count: u32,
+1009:     /// Targets physically removed by this operation.
+1010:     pub removed_count: u32,
+1011:     /// Targets already absent under an authenticated operation disposition.
+1012:     pub missing_count: u32,
+1013:     /// Commitment to the exact authoritative target inventory processed.
+1014:     ///
+1015:     /// For Purge this equals the signed manifest target-set hash. For Delete,
+
+--- scripts/verify-executable-model.sh:1-43 ---
+1: #!/usr/bin/env bash
+2: set -euo pipefail
+3: 
+4: root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+5: scratch="$(mktemp -d)"
+6: trap 'rm -rf -- "$scratch"' EXIT
+7: 
+8: verify_model() {
+9:     model="$1"
+10:     expected="$2"
+11:     actual="$scratch/$(basename "$expected")"
+12:     python3 "$root/$model" > "$actual"
+13:     diff -u "$root/$expected" "$actual"
+14: }
+15: 
+16: verify_model \
+17:     formal/fubix-v10-executable-model.py \
+18:     docs/fubix-v10-executable-model-output.txt
+19: verify_model \
+20:     formal/fubix_v10_false_rejection_journal_model.py \
+21:     docs/fubix-v10-false-rejection-journal-checked-output.txt
+22: 
+23: for name in \
+24:     protocol_v10_browser_durability_model \
+25:     protocol_v10_delete_journal_model \
+26:     protocol_v10_descendant_anchor \
+27:     protocol_v10_local_writer_model \
+28:     protocol_v10_purge_transaction_model \
+29:     v10_1_collector_starvation_model \
+30:     v10_1_retained_purge_transaction_model \
+31:     v10_1_addressed2_collector_prefix_model \
+32:     v10_1_addressed2_collector_failure_model \
+33:     v10_1_addressed2_collector_no_spin_model \
+34:     v10_1_addressed2_pending_index_model \
+35:     v10_1_addressed2_schema_upgrade_model \
+36:     v10_1_addressed2_terminal_cleanup_coupling_model
+37: do
+38:     verify_model \
+39:         "formal/executable/$name.py" \
+40:         "docs/security-review/model-output/$name.txt"
+41: done
+42: 
+43: printf 'Protocol v10 executable model outputs match the checked evidence\n'
+
+--- scripts/export-source.sh:1-48 ---
+1: #!/usr/bin/env bash
+2: # Export exactly the committed source tree, without VCS or operational state.
+3: set -euo pipefail
+4: 
+5: root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+6: if [[ $# -ne 1 ]]; then
+7:   printf 'usage: %s OUTPUT_DIRECTORY\n' "$0" >&2
+8:   exit 2
+9: fi
+10: output="$(realpath -m "$1")"
+11: if [[ -e "$output" ]] && [[ -n "$(find "$output" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+12:   printf 'refusing to overwrite non-empty export directory: %s\n' "$output" >&2
+13:   exit 2
+14: fi
+15: cd "$root"
+16: if ! git diff --quiet --ignore-submodules -- ||
+17:    ! git diff --cached --quiet --ignore-submodules -- ||
+18:    [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+19:   printf 'source export requires a clean, committed source tree\n' >&2
+20:   exit 2
+21: fi
+22: 
+23: # Keep the export surface explicit. A newly committed operator file or
+24: # top-level data directory is not silently promoted into a source release.
+25: allow=(
+26:   .cargo .github .gitignore Cargo.lock Cargo.toml README.md crates deny.toml
+27:   docs formal mockup release rust-toolchain.toml scripts web
+28: )
+29: selected=()
+30: for path in "${allow[@]}"; do
+31:   if git cat-file -e "HEAD:$path" 2>/dev/null; then
+32:     selected+=("$path")
+33:   fi
+34: done
+35: if [[ ${#selected[@]} -eq 0 ]]; then
+36:   printf 'source tree contains no allowlisted paths\n' >&2
+37:   exit 2
+38: fi
+39: while IFS= read -r -d '' path; do
+40:   case "$path" in
+41:     __pycache__/*|*/__pycache__/*|*.pyc|*.pyo|fubix-data/*|*/fubix-data/*|*.redb|*.sqlite|*.sqlite3)
+42:       printf 'source tree contains prohibited generated or operational state: %s\n' "$path" >&2
+43:       exit 2
+44:       ;;
+45:   esac
+46: done < <(git ls-tree -r -z --name-only HEAD -- "${selected[@]}")
+47: mkdir -p "$output"
+48: git archive --format=tar HEAD -- "${selected[@]}" | tar -xf - -C "$output"
+

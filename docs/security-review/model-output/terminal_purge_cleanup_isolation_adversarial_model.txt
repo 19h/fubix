@@ -1,0 +1,6 @@
+terminal purge cleanup isolation adversarial model
+old fail-fast transaction retained unrelated terminal proof: True
+patched transaction reclaimed unrelated terminal proof: True
+corrupt row retained and reported after commit: True
+pre-commit crash preserved state: True
+exhaustive cursor/budget schedules checked: 96

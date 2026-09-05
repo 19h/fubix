@@ -90,9 +90,10 @@ countersigned Grant workflow; it is never produced by relabelling a Control Link
 ## Verification
 
 ```sh
-cargo test --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+cargo fmt --all -- --check
+cargo test --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ./scripts/verify-executable-model.sh
 ./scripts/verify-tla-model.sh
 ./scripts/verify-proverif-model.sh
@@ -100,16 +101,22 @@ cargo audit --deny warnings
 cargo deny --locked check
 ./scripts/test-release-verification.py
 ./scripts/test-source-export.py
-./scripts/build-web.sh
+./scripts/verify-web-build.sh
+./scripts/test-browser.py # Set FUBIX_CHROME if Chromium is not on PATH.
 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
 FUBIX_SOURCE_REVISION="$(git rev-parse HEAD)" \
 FUBIX_SOURCE_REPOSITORY="$(git config --get remote.origin.url)" \
 ./scripts/reproducible-build.sh dist
-node scripts/browser-test.mjs http://127.0.0.1:8788
 ```
 
-The WebAssembly build verifies its host import surface. The browser test needs a
-Chromium-compatible browser. The SHA-pinned CI workflow generates CycloneDX
+The WebAssembly verifier compares two fresh locked builds with the checked-in
+engine using a digest-pinned Linux/amd64 Rust builder in Docker at a fixed source
+path. Python 3 is used for artifact checks; network access fetches the pinned
+Rust target and locked dependencies. After an intentional browser
+engine change, `./scripts/verify-web-build.sh --update` replaces the checked-in
+bytes only after the two builds agree. `build-web.sh --locked` remains a local
+development build; its bytes may differ across hosts. The browser runner starts a loopback
+service with temporary databases and a temporary Chromium profile. The SHA-pinned CI workflow generates CycloneDX
 SBOMs, attests the canonical release manifest, rebuilds on two isolated runners,
 and rejects any byte mismatch. It also output-compares the executable v10 model,
 exhausts the checksum-pinned bounded TLA+ configuration, builds checksum-pinned
@@ -117,6 +124,9 @@ ProVerif 2.05 and compares its proof results, and exercises offline release-poli
 regressions. Local verification cannot produce that hosted
 identity or independent offline signatures. The latest addressed-2 collector and destructive-state review is reported in
 [`docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md`](docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md).
+The Archive(2) integration fixes, native fault-injection coverage, and portable
+source-export verification are recorded in
+[`docs/fubix-archive2-remediation.md`](docs/fubix-archive2-remediation.md).
 Earlier v9/v10 findings remain in
 [`docs/FUBIX-v10-SECURITY-DISPOSITION.md`](docs/FUBIX-v10-SECURITY-DISPOSITION.md).
 

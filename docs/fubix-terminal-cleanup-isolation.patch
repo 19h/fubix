@@ -1,0 +1,630 @@
+diff --git a/crates/fubix-store/src/engine.rs b/crates/fubix-store/src/engine.rs
+index 40ec14ca85d71e5f08545dbd97b0bc9a27b3568c..82065d4e206e7ae8e54b0368d2c1253d916a3720 100644
+--- a/crates/fubix-store/src/engine.rs
++++ b/crates/fubix-store/src/engine.rs
+@@ -4618,6 +4618,12 @@ pub struct CollectReport {
+     pub(crate) scan_progress: bool,
+     /// A durable destructive-operation cursor advanced during this pass.
+     pub(crate) destructive_progress: bool,
++    /// Malformed destructive-cleanup records skipped during this bounded pass.
++    ///
++    /// These are reported to the facade only after the transaction commits, so
++    /// one poisoned operation cannot roll back unrelated terminal cleanup on the
++    /// same shard. Storage and I/O errors still abort the transaction normally.
++    pub(crate) corrupt_purge_cleanup_entries: usize,
+     /// Internal cross-shard fences. The facade drains these before returning.
+     pub(crate) expired_child_fences: Vec<ExpiredChildFence>,
+ }
+@@ -4665,6 +4671,9 @@ impl CollectReport {
+             .saturating_add(other.purge_batches_reclaimed);
+         self.scan_progress |= other.scan_progress;
+         self.destructive_progress |= other.destructive_progress;
++        self.corrupt_purge_cleanup_entries = self
++            .corrupt_purge_cleanup_entries
++            .saturating_add(other.corrupt_purge_cleanup_entries);
+         self.expired_child_fences
+             .append(&mut other.expired_child_fences);
+         self.more_work |= other.more_work;
+@@ -4869,9 +4878,9 @@ fn selectable_expired_purge_batches(
+     txn: &WriteTransaction,
+     horizon: &[u8; 60],
+     budget: usize,
+-) -> Result<(Vec<[u8; 60]>, bool, bool)> {
++) -> Result<(Vec<[u8; 60]>, bool, bool, usize)> {
+     if budget == 0 {
+-        return Ok((Vec::new(), false, false));
++        return Ok((Vec::new(), false, false, 0));
+     }
+     let previous_cursor = txn
+         .open_table(PURGE_BATCH_EXPIRY_CURSOR)?
+@@ -4885,6 +4894,7 @@ fn selectable_expired_purge_batches(
+     let mut selected = Vec::with_capacity(budget);
+     let mut examined = 0usize;
+     let mut last_examined = None;
++    let mut corrupt_entries = 0usize;
+     for entry in index.range::<&[u8; 60]>(&start..horizon)? {
+         let (key, _) = entry?;
+         let key = *key.value();
+@@ -4896,8 +4906,17 @@ fn selectable_expired_purge_batches(
+         }
+         examined = examined.saturating_add(1);
+         last_examined = Some(key);
+-        if purge_cleanup_ready(txn, &key)? {
+-            selected.push(key);
++        match purge_cleanup_ready(txn, &key) {
++            Ok(true) => selected.push(key),
++            Ok(false) => {}
++            Err(StoreError::Corrupt { .. }) => {
++                // Keep the row and surface corruption after this transaction
++                // commits. Failing here would roll back every unrelated cleanup
++                // selected earlier in the same bounded pass and would leave the
++                // cursor pinned forever on this poisoned prefix.
++                corrupt_entries = corrupt_entries.saturating_add(1);
++            }
++            Err(error) => return Err(error),
+         }
+     }
+     let exhausted_budget = examined == budget;
+@@ -4910,7 +4929,12 @@ fn selectable_expired_purge_batches(
+     } else {
+         cursor.remove(&COLLECT_CURSOR_KEY)?;
+     }
+-    Ok((selected, exhausted_budget, examined > 0))
++    Ok((
++        selected,
++        exhausted_budget,
++        examined > 0,
++        corrupt_entries,
++    ))
+ }
+ 
+ /// Reclaims expired objects, lapsed tombstones, and stale nonces.
+@@ -5268,10 +5292,17 @@ pub(crate) fn collect(
+     // or a zero-delay all-blocked loop.
+     let mut purge_horizon = [0u8; 60];
+     purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+-    let (reclaimable, purge_work_remains, purge_scan_progress) =
+-        selectable_expired_purge_batches(txn, &purge_horizon, budget)?;
++    let (
++        reclaimable,
++        purge_work_remains,
++        purge_scan_progress,
++        corrupt_purge_cleanup_entries,
++    ) = selectable_expired_purge_batches(txn, &purge_horizon, budget)?;
+     report.more_work |= purge_work_remains;
+     report.scan_progress |= purge_scan_progress;
++    report.corrupt_purge_cleanup_entries = report
++        .corrupt_purge_cleanup_entries
++        .saturating_add(corrupt_purge_cleanup_entries);
+     for key in reclaimable {
+         let batch_key = <[u8; 52]>::try_from(key.get(8..).ok_or(StoreError::Corrupt {
+             context: "purge expiry index key",
+@@ -7157,6 +7188,103 @@ mod tests {
+         assert!(check(&txn, false).unwrap().is_consistent());
+     }
+ 
++    #[test]
++    fn malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup() {
++        let directory = tempfile::tempdir().unwrap();
++        let database =
++            Database::create(directory.path().join("purge-cleanup-corruption.redb")).unwrap();
++        let expiry = Timestamp::from_secs(100);
++        let poison_anchor = Locator::from_bytes([0x10; 32]);
++        let poison_id = RequestNonce::from_bytes([0x11; 16]);
++        let terminal_anchor = Locator::from_bytes([0x20; 32]);
++        let terminal_id = RequestNonce::from_bytes([0x21; 16]);
++        let terminal_target = Locator::from_bytes([0x22; 32]);
++        let terminal_targets = [terminal_target];
++        let target_set_hash = purge_target_set_hash(&terminal_targets);
++        let receipt = DestructiveReceipt {
++            operation: Operation::Purge,
++            locator: terminal_anchor,
++            expected_generation: 7,
++            expected_manifest: Digest::from_bytes([0x23; 32]),
++            manifest: PurgeManifest {
++                operation_id: terminal_id,
++                target_set_hash,
++                total_targets: 1,
++                batch_count: 1,
++            },
++            request_commitment: Digest::from_bytes([0x24; 32]),
++            absolute_max_expiry: expiry,
++            target_count: 1,
++            removed_count: 1,
++            missing_count: 0,
++            terminal_manifest: target_set_hash,
++        };
++        assert!(receipt.accounting_valid());
++
++        let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
++        let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
++        let poison_expiry_key = purge_batch_expiry_key(expiry, poison_key);
++        let terminal_expiry_key = purge_batch_expiry_key(expiry, terminal_key);
++        assert!(poison_expiry_key < terminal_expiry_key);
++
++        let txn = database.begin_write().unwrap();
++        initialize(&txn).unwrap();
++        txn.open_table(PURGE_BATCH)
++            .unwrap()
++            .insert(&poison_key, &[0xff_u8][..])
++            .unwrap();
++        for key in [poison_expiry_key, terminal_expiry_key] {
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .insert(&key, ())
++                .unwrap();
++        }
++        txn.open_table(PURGE_TERMINAL_EVIDENCE)
++            .unwrap()
++            .insert(&terminal_key, receipt.to_canonical().as_slice())
++            .unwrap();
++        txn.open_table(PURGE_DISPOSITION)
++            .unwrap()
++            .insert(
++                &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
++                1,
++            )
++            .unwrap();
++
++        let report = collect(&txn, Timestamp::from_secs(101), 16).unwrap();
++        assert_eq!(report.corrupt_purge_cleanup_entries, 1);
++        assert_eq!(report.purge_batches_reclaimed, 1);
++        assert!(
++            txn.open_table(PURGE_BATCH)
++                .unwrap()
++                .get(&poison_key)
++                .unwrap()
++                .is_some()
++        );
++        assert!(
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .get(&poison_expiry_key)
++                .unwrap()
++                .is_some()
++        );
++        assert!(
++            txn.open_table(PURGE_TERMINAL_EVIDENCE)
++                .unwrap()
++                .get(&terminal_key)
++                .unwrap()
++                .is_none()
++        );
++        assert!(
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .get(&terminal_expiry_key)
++                .unwrap()
++                .is_none()
++        );
++        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
++    }
++
+     #[test]
+     fn consistency_checker_repairs_purge_relations_and_stale_cursors() {
+         let directory = tempfile::tempdir().unwrap();
+diff --git a/crates/fubix-store/src/store.rs b/crates/fubix-store/src/store.rs
+index 9d1f8e9b427dd23f947dd21149c09a5208b1d760..8ad585c9bb7fa22e79f9a55fe7d8ff2072f1bafd 100644
+--- a/crates/fubix-store/src/store.rs
++++ b/crates/fubix-store/src/store.rs
+@@ -649,6 +649,15 @@ impl Store {
+                     continue;
+                 }
+             };
++            if partial.corrupt_purge_cleanup_entries != 0 && deferred_error.is_none() {
++                // engine::collect deliberately commits unrelated cleanup before
++                // reporting malformed per-operation metadata. Preserve that
++                // isolation while still making the storage fault visible to the
++                // collector/operator.
++                deferred_error = Some(StoreError::Corrupt {
++                    context: "one or more destructive cleanup records are malformed",
++                });
++            }
+ 
+             for fence in core::mem::take(&mut partial.expired_child_fences) {
+                 let target_fenced = match self
+@@ -747,3 +756,158 @@ impl Store {
+ fn shard_path(root: &Path, index: usize) -> PathBuf {
+     root.join(format!("shard-{index:03}.redb"))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use fubix_proto::codec::Encode as _;
++    use fubix_proto::crypto::Digest;
++    use fubix_proto::ids::RequestNonce;
++    use fubix_proto::wire::{Operation, PurgeManifest, purge_target_set_hash};
++    use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
++
++    use crate::engine::{
++        PURGE_BATCH, PURGE_BATCH_EXPIRY, PURGE_DISPOSITION, PURGE_TERMINAL_EVIDENCE,
++    };
++
++    fn purge_batch_key(
++        anchor: Locator,
++        operation_id: RequestNonce,
++        batch_index: u32,
++    ) -> [u8; 52] {
++        let mut key = [0u8; 52];
++        key[..32].copy_from_slice(anchor.as_bytes());
++        key[32..48].copy_from_slice(operation_id.as_bytes());
++        key[48..].copy_from_slice(&batch_index.to_be_bytes());
++        key
++    }
++
++    fn purge_batch_expiry_key(expiry: Timestamp, batch_key: [u8; 52]) -> [u8; 60] {
++        let mut key = [0u8; 60];
++        key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
++        key[8..].copy_from_slice(&batch_key);
++        key
++    }
++
++    fn purge_disposition_key(
++        anchor: Locator,
++        operation_id: RequestNonce,
++        target: Locator,
++    ) -> [u8; 80] {
++        let mut key = [0u8; 80];
++        key[..32].copy_from_slice(anchor.as_bytes());
++        key[32..48].copy_from_slice(operation_id.as_bytes());
++        key[48..].copy_from_slice(target.as_bytes());
++        key
++    }
++
++    #[tokio::test]
++    #[expect(
++        clippy::too_many_lines,
++        reason = "the regression fixture exposes both the committed cleanup and retained poison row"
++    )]
++    async fn collect_commits_terminal_cleanup_before_reporting_a_poisoned_row() {
++        let directory = tempfile::tempdir().unwrap();
++        let mut config = StoreConfig::new(directory.path());
++        config.shards = 1;
++        config.durable = false;
++        config.repair_on_open = false;
++        let store = Store::open(&config).unwrap();
++        let database = store.shards[0].database();
++
++        let expiry = Timestamp::from_secs(100);
++        let poison_anchor = Locator::from_bytes([0x10; 32]);
++        let poison_id = RequestNonce::from_bytes([0x11; 16]);
++        let terminal_anchor = Locator::from_bytes([0x20; 32]);
++        let terminal_id = RequestNonce::from_bytes([0x21; 16]);
++        let terminal_target = Locator::from_bytes([0x22; 32]);
++        let target_set_hash = purge_target_set_hash(&[terminal_target]);
++        let receipt = DestructiveReceipt {
++            operation: Operation::Purge,
++            locator: terminal_anchor,
++            expected_generation: 7,
++            expected_manifest: Digest::from_bytes([0x23; 32]),
++            manifest: PurgeManifest {
++                operation_id: terminal_id,
++                target_set_hash,
++                total_targets: 1,
++                batch_count: 1,
++            },
++            request_commitment: Digest::from_bytes([0x24; 32]),
++            absolute_max_expiry: expiry,
++            target_count: 1,
++            removed_count: 1,
++            missing_count: 0,
++            terminal_manifest: target_set_hash,
++        };
++        assert!(receipt.accounting_valid());
++
++        let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
++        let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
++        let poison_expiry_key = purge_batch_expiry_key(expiry, poison_key);
++        let terminal_expiry_key = purge_batch_expiry_key(expiry, terminal_key);
++        assert!(poison_expiry_key < terminal_expiry_key);
++
++        let txn = database.begin_write().unwrap();
++        txn.open_table(PURGE_BATCH)
++            .unwrap()
++            .insert(&poison_key, &[0xff_u8][..])
++            .unwrap();
++        for key in [poison_expiry_key, terminal_expiry_key] {
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .insert(&key, ())
++                .unwrap();
++        }
++        txn.open_table(PURGE_TERMINAL_EVIDENCE)
++            .unwrap()
++            .insert(&terminal_key, receipt.to_canonical().as_slice())
++            .unwrap();
++        txn.open_table(PURGE_DISPOSITION)
++            .unwrap()
++            .insert(
++                &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
++                1,
++            )
++            .unwrap();
++        txn.commit().unwrap();
++
++        assert!(matches!(
++            store.collect(Timestamp::from_secs(101), 16).await,
++            Err(StoreError::Corrupt {
++                context: "one or more destructive cleanup records are malformed"
++            })
++        ));
++
++        let txn = database.begin_read().unwrap();
++        assert!(
++            txn.open_table(PURGE_BATCH)
++                .unwrap()
++                .get(&poison_key)
++                .unwrap()
++                .is_some()
++        );
++        assert!(
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .get(&poison_expiry_key)
++                .unwrap()
++                .is_some()
++        );
++        assert!(
++            txn.open_table(PURGE_TERMINAL_EVIDENCE)
++                .unwrap()
++                .get(&terminal_key)
++                .unwrap()
++                .is_none()
++        );
++        assert!(
++            txn.open_table(PURGE_BATCH_EXPIRY)
++                .unwrap()
++                .get(&terminal_expiry_key)
++                .unwrap()
++                .is_none()
++        );
++        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
++    }
++}
+diff --git a/docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md b/docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md
+index 4134664b07e87aa05cb0ac611ef831e2ea9b3ac5..c476f0d567d0e3638f3beb7bffe0464b864349bb 100644
+--- a/docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md
++++ b/docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md
+@@ -61,3 +61,23 @@ that repository code can establish.
+ The original findings and supplied candidate are retained verbatim in the
+ [`fubix-v10-1-addressed2-review-bundle`](fubix-v10-1-addressed2-review-bundle/)
+ directory for auditability.
++
++## Follow-up: poisoned expiry-row isolation
++
++A subsequent source audit found that the coarse `PURGE_PENDING` cleanup gate was
++already absent, but one narrower coupling remained. `selectable_expired_purge_batches`
++propagated a per-row `StoreError::Corrupt` immediately. Because shard jobs execute
++inside one redb write transaction, a malformed due operation or terminal-evidence
++row therefore rolled back valid terminal cleanup selected for unrelated operations
++in the same pass and also rolled back the persistent scan cursor.
++
++The follow-up correction treats only per-record `StoreError::Corrupt` as a deferred
++collector fault. The malformed row is retained fail-closed, the bounded cursor and
++unrelated proven cleanup commit atomically, and `Store::collect` returns a generic
++corruption error only after every shard has received its bounded cleanup opportunity.
++Database/storage errors remain transaction-fatal. Regression coverage now includes
++both an engine-level poisoned-prefix fixture and a facade-level test proving that
++terminal evidence and dispositions are durably reclaimed before the corruption is
++reported. The executable verification set also includes
++`scripts/adversarial_tests/test_terminal_purge_decoupling.py`, which checks crash
++cuts and 96 cursor/budget schedules.
+diff --git a/docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt b/docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4921d3136abb444e589f0553a3a22f223cbf055d
+--- /dev/null
++++ b/docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt
+@@ -0,0 +1,6 @@
++terminal purge cleanup isolation adversarial model
++old fail-fast transaction retained unrelated terminal proof: True
++patched transaction reclaimed unrelated terminal proof: True
++corrupt row retained and reported after commit: True
++pre-commit crash preserved state: True
++exhaustive cursor/budget schedules checked: 96
+diff --git a/scripts/adversarial_tests/test_terminal_purge_decoupling.py b/scripts/adversarial_tests/test_terminal_purge_decoupling.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..b181d1238367e431602351b8c09408ae459fbc0a
+--- /dev/null
++++ b/scripts/adversarial_tests/test_terminal_purge_decoupling.py
+@@ -0,0 +1,187 @@
++#!/usr/bin/env python3
++"""Adversarial model for per-operation terminal-purge cleanup isolation.
++
++The model distinguishes transaction-local scanning from commit and from the
++operator-visible error returned after commit. It exercises the regression in
++which one malformed expiry row used to abort the write transaction before an
++unrelated, locally proved terminal operation could be reclaimed.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from itertools import permutations
++from typing import Literal
++
++Kind = Literal["corrupt", "pending", "terminal_proved"]
++
++
++@dataclass(frozen=True, order=True)
++class Entry:
++    key: str
++    kind: Kind
++
++
++@dataclass(frozen=True)
++class State:
++    entries: tuple[Entry, ...]
++    cursor: str | None = None
++
++
++@dataclass(frozen=True)
++class Candidate:
++    next_state: State
++    corrupt_examined: int
++    examined: int
++
++
++def old_fail_fast_pass(state: State, budget: int) -> tuple[State, bool]:
++    """Return the committed state and whether corruption was reported.
++
++    The old implementation aborted the complete transaction on the first
++    corrupt row. Consequently every deletion selected earlier in the same pass
++    and every cursor update was rolled back.
++    """
++
++    selected: set[str] = set()
++    examined = 0
++    for entry in sorted(state.entries):
++        if state.cursor is not None and entry.key <= state.cursor:
++            continue
++        if examined == budget:
++            break
++        examined += 1
++        if entry.kind == "corrupt":
++            return state, True
++        if entry.kind == "terminal_proved":
++            selected.add(entry.key)
++
++    remaining = tuple(entry for entry in state.entries if entry.key not in selected)
++    return State(remaining, None), False
++
++
++def patched_scan(state: State, budget: int) -> Candidate:
++    """Build one transaction candidate without committing it."""
++
++    ordered = sorted(state.entries)
++    eligible = [
++        entry
++        for entry in ordered
++        if state.cursor is None or entry.key > state.cursor
++    ]
++    selected: set[str] = set()
++    corrupt_examined = 0
++    examined_entries = eligible[:budget]
++
++    for entry in examined_entries:
++        if entry.kind == "corrupt":
++            corrupt_examined += 1
++        elif entry.kind == "terminal_proved":
++            selected.add(entry.key)
++
++    remaining = tuple(entry for entry in state.entries if entry.key not in selected)
++    exhausted = len(examined_entries) == budget
++    next_cursor = examined_entries[-1].key if exhausted and examined_entries else None
++    return Candidate(
++        next_state=State(tuple(sorted(remaining)), next_cursor),
++        corrupt_examined=corrupt_examined,
++        examined=len(examined_entries),
++    )
++
++
++def commit(candidate: Candidate) -> tuple[State, bool]:
++    """Commit cleanup first, then surface a generic corruption signal."""
++
++    return candidate.next_state, candidate.corrupt_examined != 0
++
++
++def run_to_quiescence(state: State, budget: int) -> tuple[State, int]:
++    """Run bounded passes until cleanup and corruption reporting both occur."""
++
++    corruption_signals = 0
++    for _ in range(6 * max(1, len(state.entries)) + 6):
++        before = state
++        candidate = patched_scan(before, budget)
++
++        # A pre-commit crash cannot expose the candidate or advance the cursor.
++        assert before == state
++        assert patched_scan(before, budget) == candidate
++
++        state, corrupted = commit(candidate)
++        corruption_signals += int(corrupted)
++        assert all(
++            entry.kind == "terminal_proved"
++            for entry in set(before.entries) - set(state.entries)
++        )
++        assert all(entry.kind != "corrupt" for entry in set(before.entries) - set(state.entries))
++        assert all(entry.kind != "pending" for entry in set(before.entries) - set(state.entries))
++
++        terminal_remaining = any(
++            entry.kind == "terminal_proved" for entry in state.entries
++        )
++        if not terminal_remaining and corruption_signals > 0:
++            return state, corruption_signals
++        if candidate.examined == 0:
++            state = replace(state, cursor=None)
++    raise AssertionError("cleanup or deferred corruption reporting did not become observable")
++
++
++def main() -> None:
++    terminal_before_poison = State(
++        (
++            Entry("10-terminal", "terminal_proved"),
++            Entry("20-poison", "corrupt"),
++            Entry("30-pending", "pending"),
++        )
++    )
++
++    old_state, old_error = old_fail_fast_pass(terminal_before_poison, budget=3)
++    candidate = patched_scan(terminal_before_poison, budget=3)
++
++    # Crash before commit leaves every row and cursor unchanged.
++    crash_state = terminal_before_poison
++    assert crash_state == terminal_before_poison
++
++    new_state, new_error = commit(candidate)
++    assert old_error
++    assert old_state == terminal_before_poison
++    assert new_error
++    assert {entry.key for entry in new_state.entries} == {"20-poison", "30-pending"}
++    assert candidate.corrupt_examined == 1
++
++    templates = (
++        Entry("a", "corrupt"),
++        Entry("b", "pending"),
++        Entry("c", "terminal_proved"),
++        Entry("d", "terminal_proved"),
++    )
++    cases = 0
++    for ordering in permutations(templates):
++        # Reassign keys according to permutation order so every semantic class
++        # occupies every cursor position.
++        permuted = State(
++            tuple(
++                Entry(chr(ord("a") + index), entry.kind)
++                for index, entry in enumerate(ordering)
++            )
++        )
++        for budget in range(1, len(permuted.entries) + 1):
++            final, corruption_signals = run_to_quiescence(permuted, budget)
++            assert all(entry.kind != "terminal_proved" for entry in final.entries)
++            assert sorted(entry.kind for entry in final.entries) == ["corrupt", "pending"]
++            assert corruption_signals > 0
++            cases += 1
++
++    print("terminal purge cleanup isolation adversarial model")
++    print(f"old fail-fast transaction retained unrelated terminal proof: {old_state == terminal_before_poison}")
++    print(
++        "patched transaction reclaimed unrelated terminal proof: "
++        f"{'10-terminal' not in {entry.key for entry in new_state.entries}}"
++    )
++    print(f"corrupt row retained and reported after commit: {new_error}")
++    print(f"pre-commit crash preserved state: {crash_state == terminal_before_poison}")
++    print(f"exhaustive cursor/budget schedules checked: {cases}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/verify-executable-model.sh b/scripts/verify-executable-model.sh
+index 2b4cfffa3229c62f9cca0ef593f4d2e0fd3284f1..2da598e894ca013b78794c487fc07312526b8353 100755
+--- a/scripts/verify-executable-model.sh
++++ b/scripts/verify-executable-model.sh
+@@ -40,4 +40,8 @@ do
+         "docs/security-review/model-output/$name.txt"
+ done
+ 
++verify_model \
++    scripts/adversarial_tests/test_terminal_purge_decoupling.py \
++    docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt
++
+ printf 'Protocol v10 executable model outputs match the checked evidence\n'

@@ -40,4 +40,8 @@ do
         "docs/security-review/model-output/$name.txt"
 done
 
+verify_model \
+    scripts/adversarial_tests/test_terminal_purge_decoupling.py \
+    docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt
+
 printf 'Protocol v10 executable model outputs match the checked evidence\n'

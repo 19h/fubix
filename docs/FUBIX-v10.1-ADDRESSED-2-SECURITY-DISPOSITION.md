@@ -49,8 +49,9 @@ The real-browser workflow passes create, same-document open, fragment scrubbing,
 writer fencing, and Delete without console errors. TLC 1.7.4 exhausts the
 checked configuration with 12,336,121 generated states, 894,648 distinct states,
 and depth 23; ProVerif 2.05 proves both checked correspondence queries. The
-repository has no fuzz targets, and Miri is unavailable for its pinned Rust 1.90
-toolchain, so neither is represented as locally executed evidence.
+repository has no fuzz targets. Miri is unavailable for its pinned stable Rust
+1.90 toolchain; the Archive(2) follow-up separately runs selected storage
+regressions under the installed nightly Miri interpreter, as recorded below.
 
 This is a source-and-local-verification disposition, not an independent
 production approval. Hosted release identity, offline signatures, operator
@@ -61,3 +62,33 @@ that repository code can establish.
 The original findings and supplied candidate are retained verbatim in the
 [`fubix-v10-1-addressed2-review-bundle`](fubix-v10-1-addressed2-review-bundle/)
 directory for auditability.
+
+## Follow-up: poisoned expiry-row isolation
+
+A subsequent source audit found that the coarse `PURGE_PENDING` cleanup gate was
+already absent, but one narrower coupling remained. `selectable_expired_purge_batches`
+propagated a per-row `StoreError::Corrupt` immediately. Because shard jobs execute
+inside one redb write transaction, a malformed due operation or terminal-evidence
+row therefore rolled back valid terminal cleanup selected for unrelated operations
+in the same pass and also rolled back the persistent scan cursor.
+
+The follow-up correction treats only per-record `StoreError::Corrupt` as a deferred
+collector fault. The malformed row is retained fail-closed, the bounded cursor and
+unrelated proven cleanup commit atomically, and `Store::collect` returns a generic
+corruption error only after every shard has received its bounded cleanup opportunity.
+Database/storage errors remain transaction-fatal. Regression coverage now includes
+both an engine-level poisoned-prefix fixture and a facade-level test proving that
+terminal evidence and dispositions are durably reclaimed before the corruption is
+reported. The executable verification set also includes
+`scripts/adversarial_tests/test_terminal_purge_decoupling.py`, which checks crash
+cuts and 96 cursor/budget schedules.
+
+Native integration adds 192 ordering/budget/evidence schedules with actual redb
+abort, commit, database reopen, and cursor wrap boundaries. It also found and
+removed a second source/model discrepancy: reclaiming the last examined expiry
+row previously cleared the scan cursor. The purge expiry cursor is an exclusive
+key boundary; collection and consistency repair now preserve it after its row is
+removed. Separate tests cover repair, insertions behind the boundary, future
+boundaries, storage errors, and continued cleanup on a later shard. The complete
+requirement and evidence ledger is in
+[`fubix-archive2-remediation.md`](fubix-archive2-remediation.md).

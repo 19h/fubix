@@ -14,7 +14,14 @@ jar="$temporary/tla2tools.jar"
 curl -fsSL \
   "https://github.com/tlaplus/tlaplus/releases/download/v${version}/tla2tools.jar" \
   -o "$jar"
-printf '%s  %s\n' "$expected_sha256" "$jar" | sha256sum --check --status
+python3 - "$jar" "$expected_sha256" <<'PY'
+from pathlib import Path
+import hashlib
+import sys
+
+if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
+    sys.exit("TLC archive checksum mismatch")
+PY
 java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
   -config formal/FubixV10.cfg \
   -workers 1 \

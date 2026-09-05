@@ -7,19 +7,12 @@ if [[ $# -ne 1 ]]; then
   printf 'usage: %s OUTPUT_DIRECTORY\n' "$0" >&2
   exit 2
 fi
-output="$(realpath -m "$1")"
+output="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1")"
 if [[ -e "$output" ]] && [[ -n "$(find "$output" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
   printf 'refusing to overwrite non-empty export directory: %s\n' "$output" >&2
   exit 2
 fi
 cd "$root"
-if ! git diff --quiet --ignore-submodules -- ||
-   ! git diff --cached --quiet --ignore-submodules -- ||
-   [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
-  printf 'source export requires a clean, committed source tree\n' >&2
-  exit 2
-fi
-
 # Keep the export surface explicit. A newly committed operator file or
 # top-level data directory is not silently promoted into a source release.
 allow=(
@@ -36,14 +29,36 @@ if [[ ${#selected[@]} -eq 0 ]]; then
   printf 'source tree contains no allowlisted paths\n' >&2
   exit 2
 fi
-while IFS= read -r -d '' path; do
-  case "$path" in
-    __pycache__/*|*/__pycache__/*|*.pyc|*.pyo|fubix-data/*|*/fubix-data/*|*.redb|*.sqlite|*.sqlite3)
-      printf 'source tree contains prohibited generated or operational state: %s\n' "$path" >&2
-      exit 2
-      ;;
-  esac
-done < <(git ls-tree -r -z --name-only HEAD -- "${selected[@]}")
+# Validate committed names before extraction, including directory components.
+# A case-insensitive checkout can hide a duplicate even from `git diff`.
+python3 - "${selected[@]}" <<'PY'
+from pathlib import PurePosixPath
+import subprocess
+import sys
+import unicodedata
+
+paths = subprocess.check_output(
+    ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *sys.argv[1:]]
+).decode("utf-8").split("\0")[:-1]
+seen = {}
+for path in paths:
+    parts = PurePosixPath(path).parts
+    if (any(part.casefold() in {"__pycache__", "fubix-data", ".ds_store"} for part in parts)
+            or PurePosixPath(path).suffix.casefold() in {".pyc", ".pyo", ".redb", ".sqlite", ".sqlite3"}):
+        sys.exit(f"source tree contains prohibited generated or operational state: {path}")
+    for end in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:end])
+        portable = unicodedata.normalize("NFC", prefix).casefold()
+        previous = seen.setdefault(portable, prefix)
+        if previous != prefix:
+            sys.exit(f"source tree contains case/normalization-colliding paths: {previous}, {prefix}")
+PY
+if ! git diff --quiet --ignore-submodules -- ||
+   ! git diff --cached --quiet --ignore-submodules -- ||
+   [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+  printf 'source export requires a clean, committed source tree\n' >&2
+  exit 2
+fi
 mkdir -p "$output"
 git archive --format=tar HEAD -- "${selected[@]}" | tar -xf - -C "$output"
 printf 'exported commit %s tree %s\n' \

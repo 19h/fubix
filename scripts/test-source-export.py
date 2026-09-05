@@ -24,6 +24,7 @@ class SourceExportTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.name", "Test"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "core.precomposeunicode", "false"], cwd=self.repo, check=True)
         subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-qm", "fixture"], cwd=self.repo, check=True)
 
@@ -75,6 +76,76 @@ class SourceExportTests(unittest.TestCase):
         result = self.run_export()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("clean, committed", result.stdout)
+
+    def test_missing_tracked_source_is_rejected(self) -> None:
+        (self.repo / "crates/tracked.txt").unlink()
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("clean, committed", result.stdout)
+
+    def test_staged_source_is_rejected(self) -> None:
+        (self.repo / "crates/tracked.txt").write_text("changed\n", encoding="ascii")
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("clean, committed", result.stdout)
+
+    def commit_blob(self, path: str) -> None:
+        # Plumbing creates the exact Git tree even on a case-insensitive host.
+        blob = subprocess.check_output(
+            ["git", "hash-object", "-w", "--stdin"], input=b"fixture\n", cwd=self.repo
+        ).decode().strip()
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", "100644", blob, path],
+            cwd=self.repo, check=True,
+        )
+        subprocess.run(["git", "commit", "-qm", "path fixture"], cwd=self.repo, check=True)
+
+    def test_case_colliding_committed_files_are_rejected(self) -> None:
+        self.commit_blob("crates/TRACKED.txt")
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("colliding paths", result.stdout)
+        self.assertFalse((self.base / "export").exists())
+
+    def test_case_colliding_directories_are_rejected(self) -> None:
+        self.commit_blob("crates/Module/a.txt")
+        self.commit_blob("crates/module/b.txt")
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("colliding paths", result.stdout)
+
+    def test_normalization_collisions_are_rejected(self) -> None:
+        self.commit_blob("crates/caf\u00e9.txt")
+        self.commit_blob("crates/cafe\u0301.txt")
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("colliding paths", result.stdout)
+
+    def test_committed_desktop_metadata_is_rejected(self) -> None:
+        self.commit_blob("docs/.DS_Store")
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("prohibited generated or operational state", result.stdout)
+
+    def test_output_with_spaces_and_missing_parents(self) -> None:
+        output = self.base / "new parent" / "source export"
+        result = subprocess.run(
+            [self.repo / "scripts/export-source.sh", output], cwd=self.repo,
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((output / "crates/tracked.txt").read_text(), "committed\n")
+
+    def test_nonempty_destination_is_preserved(self) -> None:
+        output = self.base / "export"
+        output.mkdir()
+        sentinel = output / "sentinel"
+        sentinel.write_bytes(b"preserve")
+        result = self.run_export()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refusing to overwrite", result.stdout)
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
 
 
 if __name__ == "__main__":

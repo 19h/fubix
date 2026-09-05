@@ -649,6 +649,15 @@ impl Store {
                     continue;
                 }
             };
+            if partial.corrupt_purge_cleanup_entries != 0 && deferred_error.is_none() {
+                // engine::collect deliberately commits unrelated cleanup before
+                // reporting malformed per-operation metadata. Preserve that
+                // isolation while still making the storage fault visible to the
+                // collector/operator.
+                deferred_error = Some(StoreError::Corrupt {
+                    context: "one or more destructive cleanup records are malformed",
+                });
+            }
 
             for fence in core::mem::take(&mut partial.expired_child_fences) {
                 let target_fenced = match self
@@ -746,4 +755,188 @@ impl Store {
 
 fn shard_path(root: &Path, index: usize) -> PathBuf {
     root.join(format!("shard-{index:03}.redb"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fubix_proto::codec::Encode as _;
+    use fubix_proto::crypto::Digest;
+    use fubix_proto::ids::RequestNonce;
+    use fubix_proto::wire::{Operation, PurgeManifest, purge_target_set_hash};
+    use redb::ReadableTableMetadata as _;
+
+    use crate::engine::{
+        PURGE_BATCH, PURGE_BATCH_EXPIRY, PURGE_DISPOSITION, PURGE_TERMINAL_EVIDENCE,
+    };
+
+    fn purge_batch_key(anchor: Locator, operation_id: RequestNonce, batch_index: u32) -> [u8; 52] {
+        let mut key = [0u8; 52];
+        key[..32].copy_from_slice(anchor.as_bytes());
+        key[32..48].copy_from_slice(operation_id.as_bytes());
+        key[48..].copy_from_slice(&batch_index.to_be_bytes());
+        key
+    }
+
+    fn purge_batch_expiry_key(expiry: Timestamp, batch_key: [u8; 52]) -> [u8; 60] {
+        let mut key = [0u8; 60];
+        key[..8].copy_from_slice(&expiry.as_secs().to_be_bytes());
+        key[8..].copy_from_slice(&batch_key);
+        key
+    }
+
+    fn purge_disposition_key(
+        anchor: Locator,
+        operation_id: RequestNonce,
+        target: Locator,
+    ) -> [u8; 80] {
+        let mut key = [0u8; 80];
+        key[..32].copy_from_slice(anchor.as_bytes());
+        key[32..48].copy_from_slice(operation_id.as_bytes());
+        key[48..].copy_from_slice(target.as_bytes());
+        key
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the regression fixture exposes both the committed cleanup and retained poison row"
+    )]
+    async fn collect_commits_terminal_cleanup_before_reporting_a_poisoned_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = StoreConfig::new(directory.path());
+        config.shards = 2;
+        config.durable = true;
+        config.repair_on_open = false;
+        let store = Store::open(&config).unwrap();
+        let database = store.shards[0].database();
+
+        let expiry = Timestamp::from_secs(100);
+        let poison_anchor = Locator::from_bytes([0x10; 32]);
+        let poison_id = RequestNonce::from_bytes([0x11; 16]);
+        let terminal_anchor = Locator::from_bytes([0x20; 32]);
+        let terminal_id = RequestNonce::from_bytes([0x21; 16]);
+        let terminal_target = Locator::from_bytes([0x22; 32]);
+        let target_set_hash = purge_target_set_hash(&[terminal_target]);
+        let receipt = DestructiveReceipt {
+            operation: Operation::Purge,
+            locator: terminal_anchor,
+            expected_generation: 7,
+            expected_manifest: Digest::from_bytes([0x23; 32]),
+            manifest: PurgeManifest {
+                operation_id: terminal_id,
+                target_set_hash,
+                total_targets: 1,
+                batch_count: 1,
+            },
+            request_commitment: Digest::from_bytes([0x24; 32]),
+            absolute_max_expiry: expiry,
+            target_count: 1,
+            removed_count: 1,
+            missing_count: 0,
+            terminal_manifest: target_set_hash,
+        };
+        assert!(receipt.accounting_valid());
+
+        let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
+        let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
+        let poison_expiry_key = purge_batch_expiry_key(expiry, poison_key);
+        let terminal_expiry_key = purge_batch_expiry_key(expiry, terminal_key);
+        assert!(poison_expiry_key < terminal_expiry_key);
+
+        let txn = database.begin_write().unwrap();
+        txn.open_table(PURGE_BATCH)
+            .unwrap()
+            .insert(&poison_key, &[0xff_u8][..])
+            .unwrap();
+        for key in [poison_expiry_key, terminal_expiry_key] {
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .insert(&key, ())
+                .unwrap();
+        }
+        txn.open_table(PURGE_TERMINAL_EVIDENCE)
+            .unwrap()
+            .insert(&terminal_key, receipt.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(PURGE_DISPOSITION)
+            .unwrap()
+            .insert(
+                &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
+                1,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+
+        // A deferred fault in shard zero must also allow the next shard to commit.
+        let later_database = store.shards[1].database();
+        let txn = later_database.begin_write().unwrap();
+        txn.open_table(PURGE_BATCH_EXPIRY)
+            .unwrap()
+            .insert(&terminal_expiry_key, ())
+            .unwrap();
+        txn.open_table(PURGE_TERMINAL_EVIDENCE)
+            .unwrap()
+            .insert(&terminal_key, receipt.to_canonical().as_slice())
+            .unwrap();
+        txn.open_table(PURGE_DISPOSITION)
+            .unwrap()
+            .insert(
+                &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
+                1,
+            )
+            .unwrap();
+        txn.commit().unwrap();
+
+        assert!(matches!(
+            store.collect(Timestamp::from_secs(101), 16).await,
+            Err(StoreError::Corrupt {
+                context: "one or more destructive cleanup records are malformed"
+            })
+        ));
+
+        let txn = database.begin_read().unwrap();
+        assert!(
+            txn.open_table(PURGE_BATCH)
+                .unwrap()
+                .get(&poison_key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&poison_expiry_key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            txn.open_table(PURGE_TERMINAL_EVIDENCE)
+                .unwrap()
+                .get(&terminal_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            txn.open_table(PURGE_BATCH_EXPIRY)
+                .unwrap()
+                .get(&terminal_expiry_key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+        let txn = later_database.begin_read().unwrap();
+        assert_eq!(
+            txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+            0
+        );
+        assert_eq!(
+            txn.open_table(PURGE_TERMINAL_EVIDENCE)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+    }
 }

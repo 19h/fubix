@@ -7,7 +7,7 @@ if [[ $# -ne 1 ]]; then
   printf 'usage: %s OUTPUT_DIRECTORY\n' "$0" >&2
   exit 2
 fi
-output="$(realpath -m "$1")"
+output="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1")"
 if [[ -e "$output" ]] && [[ -n "$(find "$output" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
   printf 'refusing to overwrite non-empty release directory: %s\n' "$output" >&2
   exit 2
@@ -42,13 +42,15 @@ mkdir -p "$output/web"
 target_root="${CARGO_TARGET_DIR:-$root/target}"
 export CARGO_INCREMENTAL=0
 remap_flag="--remap-path-prefix=$root=/usr/src/fubix"
-export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,--build-id=none"
+case "$(uname -s)" in
+  Darwin) export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,-no_uuid" ;;
+  *) export FUBIX_REPRO_FLAGS="$remap_flag -C link-arg=-Wl,--build-id=none" ;;
+esac
 export RUSTFLAGS="$FUBIX_REPRO_FLAGS"
 
 cargo build --locked --release -p fubix-cli -p fubix-server
-FUBIX_REPRO_FLAGS="$remap_flag" \
-  FUBIX_WEB_OUTPUT="$output/web/fubix_web.wasm" \
-  ./scripts/build-web.sh --locked
+./scripts/verify-web-build.sh
+cp web/fubix_web.wasm "$output/web/fubix_web.wasm"
 
 cp "$target_root/release/fubix" "$output/fubix"
 cp "$target_root/release/fubixd" "$output/fubixd"

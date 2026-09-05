@@ -28,7 +28,7 @@ jobs:
         with:
           toolchain: "1.90"
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: clippy,rustfmt
 
       - name: Install pinned supply-chain tools
         run: |
@@ -38,9 +38,17 @@ jobs:
 
       - name: Test and lint the locked workspace
         run: |
+          cargo fmt --all -- --check
           cargo test --locked --workspace --all-targets --all-features
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+
+      - name: Verify checked-in WASM and exercise the browser
+        run: |
+          ./scripts/verify-web-build.sh
+          node --check web/app.js
+          node --check web/storage.js
+          ./scripts/test-browser.py
 
       - name: Execute and compare the v10 security models
         run: |
