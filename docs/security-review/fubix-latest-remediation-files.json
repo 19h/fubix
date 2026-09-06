@@ -1,0 +1,2319 @@
+{
+  "manifest_version": 1,
+  "baseline_revision": "f100aa127682199e7fdd9df5d1860ff7dfe008e9",
+  "implementation_revision": "ec581a75a505dbd439231a4935d80c866c6e7297",
+  "implementation_tree": "f2d0edbcedc782038459c2cf71ca7159c1c3d8fc",
+  "release_revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+  "release_tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c",
+  "later_source_changes": "Evidence documents only; final delivery ZIP is separately bound to its final commit.",
+  "scope": "Atomic content-history compaction and independently verified signed evidence between local storage shards; no remote federation or client-RPC node attestation.",
+  "input_files": {
+    "docs/fubix-latest-comparison.json": {
+      "bytes": 65435,
+      "sha256": "3045e5ae322830a2e423df667a86565bfce93844b6434484d72f96c968573ee7"
+    },
+    "docs/fubix-latest-identity.json": {
+      "bytes": 59016,
+      "sha256": "764bdecab3ea70b164e3fdc705c682ad361cc4b77f2311353c6ed188d22972a1"
+    },
+    "docs/fubix-latest-review-SHA256SUMS": {
+      "bytes": 566,
+      "sha256": "2dd510518cc35c78f1992e57bcaab7a7867f0e95079dd5e207471be9900c9ea7"
+    },
+    "docs/fubix-latest-review.md": {
+      "bytes": 16461,
+      "sha256": "e5ddfcd554359aeb47a3980b55a31971b2b4581b40e51fe1fbbff0c62382e1c9"
+    },
+    "docs/fubix-latest-source-evidence.txt": {
+      "bytes": 67494,
+      "sha256": "535355dc6bbd92ca3968c71f2277b645b5999e6848e34b17b9e006b503e98bb1"
+    },
+    "docs/fubix-latest-verification.txt": {
+      "bytes": 10596,
+      "sha256": "cc43b9c096c7765b91e239297c6e426e089a2cbf8f6cff877e2a24e69bc62da3"
+    }
+  },
+  "baseline_verified_counts": {
+    "comparison_file_identities": 375,
+    "declared_file_hashes": 31,
+    "export_file_hashes": 374,
+    "retained_original_review_inputs": 4
+  },
+  "unavailable_original_archives": [
+    "fubix.zip",
+    "fubix-f100aa1-source.tar.xz"
+  ],
+  "source_export": {
+    "revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+    "tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c",
+    "archive": "fubix-6e2bcb5-source.zip",
+    "archive_bytes": 6977647,
+    "archive_sha256": "e0bb32263eace659099b8de45af11877620da50ab249cbd334eb4db1508fb266",
+    "zip_crc": true,
+    "duplicate_members": 0,
+    "prohibited_files": 0,
+    "path_collisions": 0,
+    "zip_and_directory_equal_git": true,
+    "file_count": 386,
+    "omitted_tracked_paths": [
+      "fubixd.toml"
+    ],
+    "review_inputs_preserved": 6,
+    "files": {
+      ".cargo/config.toml": {
+        "bytes": 289,
+        "sha256": "c105687b2fc1e2b59affa38d141810c5bdfbaf3ee65f4220786926a1bdbb6735",
+        "git_mode": "100644"
+      },
+      ".gitattributes": {
+        "bytes": 241,
+        "sha256": "4f1e7462f4b5729ee19c71cd892483967ddcd78d296dc81d0b5520c93f645b02",
+        "git_mode": "100644"
+      },
+      ".github/workflows/fubix-v10-journal-model.yml": {
+        "bytes": 436,
+        "sha256": "e17514e85fa84d0d33541052766d69b7408acb6ab8b6412948a056dbbf6e2364",
+        "git_mode": "100644"
+      },
+      ".github/workflows/security.yml": {
+        "bytes": 7281,
+        "sha256": "d0f8c19fe631a290789464ed003173e80041d906ec08e0e98e89c319e91103e7",
+        "git_mode": "100644"
+      },
+      ".gitignore": {
+        "bytes": 114,
+        "sha256": "72dfcc08c0620f32c586caafa0b8f18de6c70805c4b36a6b12c6d21f16cc6355",
+        "git_mode": "100644"
+      },
+      "Cargo.lock": {
+        "bytes": 70729,
+        "sha256": "bc5605b56c50c1f0ab37422ad1831b4961e0e01b5311aa719d0bbe924a19e8d0",
+        "git_mode": "100644"
+      },
+      "Cargo.toml": {
+        "bytes": 4625,
+        "sha256": "11219d8d292aeeb881dda5b37ae3a4f8abc77c64a3622d01b6989923485ceb1b",
+        "git_mode": "100644"
+      },
+      "README.md": {
+        "bytes": 10158,
+        "sha256": "b21c1140b7207fcc09fde10cb8b54d3bcf0db4a4394ab96c016b56360940c6ac",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/Cargo.toml": {
+        "bytes": 911,
+        "sha256": "3548f1fa401a53653f43be57b414842406dad6c02cffd017f39905177e5e52fc",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/app.rs": {
+        "bytes": 12526,
+        "sha256": "ebddb7d6bead75ba042b000198ad96a333208cbda51a6299ca320487dee09a1e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/envelope.rs": {
+        "bytes": 7626,
+        "sha256": "885f83803122aa66b30224772187b41423942dddf72f332c8930c6ff46f6a4d8",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/error.rs": {
+        "bytes": 2142,
+        "sha256": "67ac22c9887c18d12897640dc1cdfc7e6c6fb6aeb7fea30878493b73849e531e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/keyfile.rs": {
+        "bytes": 19230,
+        "sha256": "cdd5466c0d29d06016ba75228ec4e632bbe33e16f341adc8c632cc2cb03e8acb",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/main.rs": {
+        "bytes": 53999,
+        "sha256": "f85b8c88f1d06108182fcdb71e8ec862960031af9c4824dc4acad9c02861d3b4",
+        "git_mode": "100644"
+      },
+      "crates/fubix-cli/src/render.rs": {
+        "bytes": 11849,
+        "sha256": "80409919ac7f5250e3791e0be9101baa0aa388fb153c9964f26ffd9f32863e7f",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/Cargo.toml": {
+        "bytes": 1237,
+        "sha256": "8ed5958733dbef6c5f7e8c4292d5561a32924e1928a65476dc98e424b46deff1",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/drop.rs": {
+        "bytes": 140382,
+        "sha256": "9de377cfb4d0d21dd9888a0d9eca7b55fa4dc18b7207f3dae75823a136e685cd",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/error.rs": {
+        "bytes": 5747,
+        "sha256": "ce1f193dc97c4d28017f7f6717bb27271bd4ad724947ce02345a588b5575df88",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/grants.rs": {
+        "bytes": 26677,
+        "sha256": "2542d84862a1004b96d7d5af300484b38d6827c4cc5bf5d0a443eef5086f91c6",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/join.rs": {
+        "bytes": 5555,
+        "sha256": "4dd1fd48c414a5c4a4cef46366cadc4156d00214bc976baa24cffd6f4e3c811b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/lib.rs": {
+        "bytes": 3294,
+        "sha256": "92496e7a2c81529be614440ba78184bb797d8f3e8a72852827af4476e8411d31",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/local.rs": {
+        "bytes": 48536,
+        "sha256": "d4eefd8e488f5eeca5af37bdc4dcac2971148a31aeefd0c65ece0b0bb6a1b932",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/mutation.rs": {
+        "bytes": 25428,
+        "sha256": "33ae6f2b0999a98c5f2862af5e7154441d08c09da4adf8a741d2156739c819b4",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/retained_purge_guard.rs": {
+        "bytes": 1194,
+        "sha256": "f495c0f198e432eb5ead5108e67a6f022d5780b92ff880193732b62b05d936b3",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/session.rs": {
+        "bytes": 26530,
+        "sha256": "58db143db8577badb07fc553923cad8fdeb3cf22f262c3396bef1612db1e923c",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/shelf.rs": {
+        "bytes": 70883,
+        "sha256": "e7ecf5bddab3b8220f5cd4b7c1ba0595bf91f26ab9a7e751b8da6fa17ce7fd05",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/status.rs": {
+        "bytes": 22879,
+        "sha256": "86b8d6cc1acdf3e057eae4198bf2c0711ebcfe1f91a0c160b6b9b9b99cd78b22",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/src/transport.rs": {
+        "bytes": 17273,
+        "sha256": "65ad2954026e46eb1cbb6cf2b3ae58f5363d2cab76cf524b9f556d6a616c404a",
+        "git_mode": "100644"
+      },
+      "crates/fubix-client/tests/protocol.rs": {
+        "bytes": 125444,
+        "sha256": "652f0fab2ae79830b32131ce0bf1f122595abc1c1254318fb1b41e07d305753c",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/Cargo.toml": {
+        "bytes": 844,
+        "sha256": "90d3b25d75f13c526181e65ed1b6fd3b57fcd6306792f0c2181888553192e733",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/examples/admission-benchmark.rs": {
+        "bytes": 1870,
+        "sha256": "f3928dadfaf2277e030ac8d1c0aef30b0ef614edd75a1501e003d03747b7a725",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/capability.rs": {
+        "bytes": 30332,
+        "sha256": "590a512977ef7170f275c4971a1180a93837849b5ecce8fdb96051344315d033",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/codec.rs": {
+        "bytes": 31967,
+        "sha256": "456a38439ba6d72ac34497f3edd36f834fb8961f662887b37fd6d41f101ebbe2",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/compress.rs": {
+        "bytes": 5050,
+        "sha256": "e9a4884741eb24b505a52590399ea678f9d9d5986b330a8ce98230c7665f19fe",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/aead.rs": {
+        "bytes": 11621,
+        "sha256": "cb71d216d3f67f1a3699fed78c44c7ad61a5b1ef30ab1e8f1ef4cb69126e001b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/hash.rs": {
+        "bytes": 5104,
+        "sha256": "3440916428e429889e3dadd8f3d05cea294368afd28fcb59226ba973aacc9b21",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/hpke.rs": {
+        "bytes": 13825,
+        "sha256": "7d9306d2308a9ad5179cef0629c422c1aed9bcd754201f4bd01979c926cdde02",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/kdf.rs": {
+        "bytes": 3976,
+        "sha256": "7be0cfc14a30ede286d61424c53a3853157e6bafcc1ae81edd17fcb54e120de5",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/mod.rs": {
+        "bytes": 1151,
+        "sha256": "82a4e3b669dc2941f7dee138826296ce458b4a1ee4c03b4acd469d8b827b595b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/pow.rs": {
+        "bytes": 6982,
+        "sha256": "23ebb62a2da0ff8a7a4e5854f4ff787b4eb47ea2a8026daae2e2a73f77f2cbec",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/random.rs": {
+        "bytes": 2298,
+        "sha256": "3008bda7d12ebd218d3631b1dea58c5e87b55f94352573f0ef3d455bc8c8b38b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/secret.rs": {
+        "bytes": 2351,
+        "sha256": "c936c9842d325d6a30604c02a29e96c2671f7fdb0ef3dfad11a0a6bef232aefd",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/crypto/sign.rs": {
+        "bytes": 9184,
+        "sha256": "31ad001b5379649b4ef8406a0a1cf8e4105397f4425b5b8822fc0e8d3cf87a39",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/ids.rs": {
+        "bytes": 7082,
+        "sha256": "d4ffb44b4e21b90c10a174a5102474c8437183500420fa49cba32b60dd356b25",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/keys.rs": {
+        "bytes": 26865,
+        "sha256": "d07bcf17e93fef7e9e985f9208e31bad04674112350211e7a5cecfaf96a6775f",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/labels.rs": {
+        "bytes": 16227,
+        "sha256": "2ce3137962d34e584215112314e301d374d0629bf4d644df5dd83c6f1a2ee623",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/lib.rs": {
+        "bytes": 3936,
+        "sha256": "dddfcda561b1099b0b1ed465958654cfab92f9316fa05edc1461d80d8a67ae1b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/node.rs": {
+        "bytes": 9711,
+        "sha256": "3833c17690e6df27eafdac7adf2024c8486c8d73444f4a8af56127cc7a07488e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/authorization.rs": {
+        "bytes": 50851,
+        "sha256": "3197f894d0a856e084f1c3180a73da4c8f79ad610829ed7a6a5d6fcc5c371441",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/catalog.rs": {
+        "bytes": 33139,
+        "sha256": "0bd3a2c48ade9fc257e09c3def6958911f9627f8c0120b19c727b72904a43e5a",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/document.rs": {
+        "bytes": 24446,
+        "sha256": "d8faed6e02bfdbcb90108f9d8be35d92f27f3e10b9f433d68cf3bac7b9547906",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/grant.rs": {
+        "bytes": 76321,
+        "sha256": "21f6704cc4c29109ccfa7ec51718b818b389419297226b574bffd9d526f6cdda",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/head.rs": {
+        "bytes": 50152,
+        "sha256": "9e264d6bb198527944766aeb787e660ae223b15c0fe5afd09d13babd3697555b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/mod.rs": {
+        "bytes": 103205,
+        "sha256": "b6e8853a709c8b884de77631a0267d56940847b3432d24a16c444ffaa2c91de9",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/revision.rs": {
+        "bytes": 38580,
+        "sha256": "f8b6be2adac97b4e0d3c30a7fb1c609aa95e2c407830c8f6faf7a6ba9f082882",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/transition.rs": {
+        "bytes": 28127,
+        "sha256": "3ee3e532f6b9466aa9712472d7210caffbdb29ee780caeab1fb1a43b82f35404",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/objects/visibility.rs": {
+        "bytes": 25515,
+        "sha256": "bc17488497b38cd41f4096d3c5af5a18effb296fbab0bc6c47bbbe6c7d575d9a",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/padding.rs": {
+        "bytes": 12449,
+        "sha256": "e6d2db354a88733ab917a7babda9b2bb96dbf1d3f1f712e2fbd0e87310995363",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/recovery.rs": {
+        "bytes": 24610,
+        "sha256": "72631ea81fa80ff7ba5cd1ba946811da69789592c1d25d7516f925d115e9f8f7",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/rights.rs": {
+        "bytes": 12137,
+        "sha256": "b761acb4f7a902f9bb9ff7db1087051604708fb55e19ae19ba7987b41728fb7a",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/sigil.rs": {
+        "bytes": 14285,
+        "sha256": "aaef05dbab817955b483d4fc16478296840d321826902024e6035e0f4086e403",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/suite.rs": {
+        "bytes": 6480,
+        "sha256": "c36d66fb38b97352924cce1db5c0a9e06914fb2c00691fe5b0ed668734ae9940",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/time.rs": {
+        "bytes": 12667,
+        "sha256": "ae1fddd87888635ede40e0dcecc1fa83fef6adedd52373a815e00cad38a500f1",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/wire.rs": {
+        "bytes": 66622,
+        "sha256": "2dd7dd6fb90c781f935b1766a99eb08181a8732ced9cf83502ce88584c179f1e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-proto/src/witness.rs": {
+        "bytes": 33209,
+        "sha256": "9041c553be1e5ae8679f2335a56631da8730d38c20eb9c6d3b83c399f0d8bd3b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/Cargo.toml": {
+        "bytes": 1335,
+        "sha256": "558dc337310b5de6446bcf91105dfe74b6cd27824b01219bacaee98143abefc6",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/admission.rs": {
+        "bytes": 15032,
+        "sha256": "4bec122a34c2dc34552d8cfb28a25787c4630fd1a51e14ea44b1c6412545a616",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/api.rs": {
+        "bytes": 12007,
+        "sha256": "db9cee775faf5f38ea72809bc00326d78825fbf7399df34195b72c551bc1d417",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/collector.rs": {
+        "bytes": 2899,
+        "sha256": "acf9a64f7e1c757f0128712c789353487dfe18802f8400e68069731ba875c82e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/config.rs": {
+        "bytes": 11082,
+        "sha256": "ff60afd2194d7557698e37bec3be8d003115540af171544711c122dd71ddeb99",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/lib.rs": {
+        "bytes": 5719,
+        "sha256": "d12413007423ac516e151f426cd7b80282a47a962017d9da8accebff82757ae0",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/main.rs": {
+        "bytes": 4708,
+        "sha256": "2568441b82a32139c0fd4fbd66f23c8ea35e40e8d834d65be5568f9cfd472184",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/security.rs": {
+        "bytes": 8147,
+        "sha256": "8a2dd6d7b552c6e64835de3050ba98fcadafb2ca8e493b209b5bb4e91393af0f",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/shell.rs": {
+        "bytes": 5482,
+        "sha256": "be4a661300dfb6cf2c5712ae4ec53c7d101a3e1a50d9ec14b782d7a3116bb605",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/src/state.rs": {
+        "bytes": 2202,
+        "sha256": "415b9469d8804bc972cb16e9938e2a419f991b9ec7e63edab09e523a6d12dac0",
+        "git_mode": "100644"
+      },
+      "crates/fubix-server/tests/service.rs": {
+        "bytes": 39531,
+        "sha256": "cfd214463b6d017ef1a98970a2333aef151ebc81de69d2844408c87a839d8e81",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/Cargo.toml": {
+        "bytes": 626,
+        "sha256": "c3edec06387cfcdde423da93d6b043be7c0019ab5ab96e47123298ee47d9bbfa",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/command.rs": {
+        "bytes": 17132,
+        "sha256": "922d5a1ba3af30705be1a8f313ed7d8863d8806373e5a8221e04b76b929f52c3",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/engine.rs": {
+        "bytes": 330879,
+        "sha256": "0404a185c3e8530aff71618c662551b40c7807dbafd10da12b2e5c8f95b7221b",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/error.rs": {
+        "bytes": 2088,
+        "sha256": "c9e05db9f009baf9d28e0b8f5520960aa873348aa21bbd6f5b41af3baec961aa",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/lib.rs": {
+        "bytes": 2757,
+        "sha256": "0a4b76b24cfdd49c11e69ae0121cdd9496fe282df03d8fedd1c78eabf37fd24f",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/node.rs": {
+        "bytes": 21230,
+        "sha256": "bc2818475d2e4fec027dcad497a3935032b88be0c6fe9acf84d9c87901034967",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/record.rs": {
+        "bytes": 23107,
+        "sha256": "25f1b1908544c029c7564032785733f1e6708241be87b9c17c25351d74576c23",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/shard.rs": {
+        "bytes": 33267,
+        "sha256": "332e002c6ec9c4f514f44270cf0eed12e2206c6a4b8b4a0d11c9aecebbeb6a10",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/src/store.rs": {
+        "bytes": 38746,
+        "sha256": "98104a2a0fe85c072ebd6a4fc3bee9c5bb9fb083067f418a2b5f098b0cf9b57e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-store/tests/invariants.rs": {
+        "bytes": 98672,
+        "sha256": "edc7f1d4c6900bd4a76b6d19a0132e103c44f53f407d5342c8a17188393141a2",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/Cargo.toml": {
+        "bytes": 1419,
+        "sha256": "ec9b7b50cf9eabf781df4676b8e8c7d1b654a54845d92e2d60607068575698df",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/abi.rs": {
+        "bytes": 32436,
+        "sha256": "1d7dfc52b81cfe6e40a14ccfe827e96f8fc24094bf5c1c314a612a0f9556c01f",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/driver.rs": {
+        "bytes": 13840,
+        "sha256": "ffb50848b472b51928a10bfc841299546c1b995cae43a389b2c598909785dad7",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/engine.rs": {
+        "bytes": 70730,
+        "sha256": "8d3f7a36b6ef2c4f5af10c47f3f4ce86e54f789f403a45fa22c0f4afa854073e",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/json.rs": {
+        "bytes": 7272,
+        "sha256": "63a69a4025c0766da125720e4e2aaa79efcd56c3a3745a6149341698c299602c",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/lib.rs": {
+        "bytes": 2342,
+        "sha256": "936d135a11639fc9cbb6700e2e65b201a7168b2d3c988529aeb3144514d89d82",
+        "git_mode": "100644"
+      },
+      "crates/fubix-web/src/random.rs": {
+        "bytes": 2511,
+        "sha256": "0a4b97b294afbd56b77dfbeeef746f9ea310eb98a5741cae2789193ad5b35fd0",
+        "git_mode": "100644"
+      },
+      "deny.toml": {
+        "bytes": 736,
+        "sha256": "ca9615cf1edb1cb27acce8dd6e00e9b58dcdb1e8b67b0a11d1a438c8c78026dd",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v10-POSTREMEDIATION-SECURITY-REVIEW.md": {
+        "bytes": 20128,
+        "sha256": "2ae0e6952bbe2941b805bcc1f1dcea4b51df9852e25de469885a4c80f5cf1a66",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v10-POSTREVIEW-CI-CORRECTIONS.md": {
+        "bytes": 1636,
+        "sha256": "58e7e8464d23ffb4459dddb64321ead0a1f82ca2b04dc2148012d6504a6f476d",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v10-SECURITY-DISPOSITION.md": {
+        "bytes": 6520,
+        "sha256": "a24125a86476582f3ce0fd2fe07968ad1a7409287d51115305948787e24688ab",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md": {
+        "bytes": 6690,
+        "sha256": "e9ae42c6c7d334bc7971759628048c6e9434252c3a22a22fc6399b28dc1a4fba",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md": {
+        "bytes": 1375,
+        "sha256": "f6a5f47d25863cd1f1021f07fa6c20ad87c758d706f78c4ad7e714f85d5c277d",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v4-SECURITY-DISPOSITION.md": {
+        "bytes": 5605,
+        "sha256": "4a2b8cafdaaf8c407825d1d28872fa3089c38573aa1c3fb468cb443347d2550f",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v5-SECURITY-DISPOSITION.md": {
+        "bytes": 4941,
+        "sha256": "2ef3be97c1650eb6d926706c62eb10fcc585a22fd1073a7bca3c2140e0bd8afc",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v6-SECURITY-DISPOSITION.md": {
+        "bytes": 5402,
+        "sha256": "69963b220a4a1423cde8fb046e0e21c3a8fb304a05cde003d837b6365e0aed51",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v7-SECURITY-DISPOSITION.md": {
+        "bytes": 7963,
+        "sha256": "a74b3a232096ae8c52292c3581e459f547c40d44c66de01d0ff4a3509c678726",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v8-SECURITY-DISPOSITION.md": {
+        "bytes": 10758,
+        "sha256": "d10d3fd850b72d677729e6b1fb1320fcc8372200ac23dad66ae1354e965305e0",
+        "git_mode": "100644"
+      },
+      "docs/FUBIX-v9-SECURITY-DISPOSITION.md": {
+        "bytes": 2664,
+        "sha256": "3fcd3cf3b40fb57057d28ccacf04a28229920d28fa9ac4e728ab0687fe4fa213",
+        "git_mode": "100644"
+      },
+      "docs/IMPLEMENTATION.md": {
+        "bytes": 13655,
+        "sha256": "910f3c5a11a0b267d8ded78008bb4c4579c0fed954f09006c6d7c4ef5b54ab36",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v10.md": {
+        "bytes": 19682,
+        "sha256": "b08c86f94c60b9aa26537f80ef3e25086940ea61afec902435bb230599d03476",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v4.md": {
+        "bytes": 9521,
+        "sha256": "3513f36b09a88a8c880677640412d586d28331a7f817cb96c866d8fd688c0182",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v5.md": {
+        "bytes": 9736,
+        "sha256": "e56b1b12825318ea95b203ae13acf7a1fc244adedc880bcfba846242abd22f43",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v6.md": {
+        "bytes": 8144,
+        "sha256": "6e0146fa001ccf68b3b239688a16d654ec6ae2085d18be2da427525f2bf0f35b",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v7.md": {
+        "bytes": 9808,
+        "sha256": "95fdfe238b5a48bb695363d8009ca35523e8ed23fcaf0db8c3b9dd72985f0282",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v8.md": {
+        "bytes": 10486,
+        "sha256": "438b5ea273a7734e26a9eaca8bdf02aec74c41df4ffff051d4cf9a06eeecbbf6",
+        "git_mode": "100644"
+      },
+      "docs/PROTOCOL-v9.md": {
+        "bytes": 4935,
+        "sha256": "bbcc113bbd8eeb33bbd47806d530e2b11bd791caf2b19072bb268bb0118d55e9",
+        "git_mode": "100644"
+      },
+      "docs/SECURITY-REMEDIATION-v3.md": {
+        "bytes": 7548,
+        "sha256": "50cd835bd0db8e007bb87f4fe8b470b580d6a8154b1b52508b9d62705b3b1bd2",
+        "git_mode": "100644"
+      },
+      "docs/asd13-v5-static-evidence.md": {
+        "bytes": 106539,
+        "sha256": "4bf7ce7e23341f29d655e6a487dac7e6d77f180c3c5af387d25f2fbeb6c53bbf",
+        "git_mode": "100644"
+      },
+      "docs/asd2-v3-static-evidence.md": {
+        "bytes": 159497,
+        "sha256": "ab502c7495c06004d90e3fb7a473c166ea516d62d3b59c7aecdaedebdf85e42c",
+        "git_mode": "100644"
+      },
+      "docs/asd2-v7-static-evidence.md": {
+        "bytes": 430824,
+        "sha256": "0b181854baccff0e0f7f5e5b1bdc513435cdc28a044803d96be648cbde1b8850",
+        "git_mode": "100644"
+      },
+      "docs/asd3-v4-static-evidence.md": {
+        "bytes": 70262,
+        "sha256": "277318fdcf6cdc497177c83924ce121ab4711eb0facecbbeeb855208d83b1e8a",
+        "git_mode": "100644"
+      },
+      "docs/colleague-review-integrated-architecture-v2.md": {
+        "bytes": 78089,
+        "sha256": "baa380aa648a088b42590f528a6fced661e3112a2e57e20bd8f6398a37968b77",
+        "git_mode": "100644"
+      },
+      "docs/fubix-archive2-remediation.md": {
+        "bytes": 12693,
+        "sha256": "ae4043b543b3ba51d01ecd1b0d58f86a64f7e3d460acfcdb799e06c31884c963",
+        "git_mode": "100644"
+      },
+      "docs/fubix-archive2-review.md": {
+        "bytes": 10637,
+        "sha256": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+        "git_mode": "100644"
+      },
+      "docs/fubix-archive2-source-evidence.txt": {
+        "bytes": 16447,
+        "sha256": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+        "git_mode": "100644"
+      },
+      "docs/fubix-archive2-verification.txt": {
+        "bytes": 21374,
+        "sha256": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-atomic-compaction-node-receipts.md": {
+        "bytes": 13384,
+        "sha256": "f6bb47aa9e0fcec803c3a44b5c594a8d5506dbb859da3c619709299cc90d52a3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-comparison.json": {
+        "bytes": 65435,
+        "sha256": "3045e5ae322830a2e423df667a86565bfce93844b6434484d72f96c968573ee7",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-identity.json": {
+        "bytes": 59016,
+        "sha256": "764bdecab3ea70b164e3fdc705c682ad361cc4b77f2311353c6ed188d22972a1",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-review-SHA256SUMS": {
+        "bytes": 566,
+        "sha256": "2dd510518cc35c78f1992e57bcaab7a7867f0e95079dd5e207471be9900c9ea7",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-review.md": {
+        "bytes": 16461,
+        "sha256": "e5ddfcd554359aeb47a3980b55a31971b2b4581b40e51fe1fbbff0c62382e1c9",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-source-evidence.txt": {
+        "bytes": 67494,
+        "sha256": "535355dc6bbd92ca3968c71f2277b645b5999e6848e34b17b9e006b503e98bb1",
+        "git_mode": "100644"
+      },
+      "docs/fubix-latest-verification.txt": {
+        "bytes": 10596,
+        "sha256": "cc43b9c096c7765b91e239297c6e426e089a2cbf8f6cff877e2a24e69bc62da3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-nonce-reuse-probe.py": {
+        "bytes": 1987,
+        "sha256": "eaf6c0aac39e8d536a392be62510c18209e82c4c254bdde03973fdde9417d1cb",
+        "git_mode": "100644"
+      },
+      "docs/fubix-terminal-cleanup-isolation.patch": {
+        "bytes": 25637,
+        "sha256": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-extract-metadata.json": {
+        "bytes": 204,
+        "sha256": "34d471dee50c393079b4ff05e2c61d460e58f1860fd0c5248cfaba24962546a8",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-failclosed-patch-status.json": {
+        "bytes": 15478,
+        "sha256": "139f6ca62ec821e3c6b121ebc5966971cd7eb6c3929f1dac85540ee7640954e2",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-focused-paths.txt": {
+        "bytes": 291,
+        "sha256": "f4e53ef4acb114531251fe96d96f9ee54b50692f3f78f8580ca5b7cbd9c28022",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-modified-files-full.md": {
+        "bytes": 4005461,
+        "sha256": "919b0963d291321c66da91913ac02a17a09e3639075f0f31ce0b16d3ca119668",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-modified-paths.json": {
+        "bytes": 2598,
+        "sha256": "0712c961b5525881315c99b94f57272f8de7b082e41fbf08e507cc147136e4a2",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-modified-paths.txt": {
+        "bytes": 760,
+        "sha256": "e1eca6b06cdccf906dc1d0ac59367f3efbd788bcac24d05b8fd23e12b1a5c6c4",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-purge-crash-resume-model-output.txt": {
+        "bytes": 164,
+        "sha256": "34783695d81ad524f7502e98e767761993cee068cc703be51c9fcf360944dec3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-purge-crash-resume-model.py": {
+        "bytes": 2735,
+        "sha256": "db5a4460584de00a016362e606cef5f106786ddefa108d490cc7cae7a7414b0d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-purge-linearization-model-output.txt": {
+        "bytes": 488,
+        "sha256": "e28c5795066420ec995e4c1ff141f87c2ff9fdc0097fdad42c7a892c45fb8799",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-purge-linearization-model.py": {
+        "bytes": 6038,
+        "sha256": "80ef52eb8ea53448c099fd0bd05da4a4d40e639e5cb4329e511420284e03120a",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-remediation-repo-tree.txt": {
+        "bytes": 12827,
+        "sha256": "dfb5a08eb56cb10837f149a0546ffa383b7662110ed6390135bf63854edc5dd3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-remediation.patch": {
+        "bytes": 4321699,
+        "sha256": "9c5a6750a9f6dfc0888b215d6fb0e925a4cf18352089b77a18fa959cae7bd9cf",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-security-review.md": {
+        "bytes": 18990,
+        "sha256": "f978d912914086ca6e2e78d4c45ec7709a14c7cf79fac30f20a07737e43fb68b",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-source-correction-status.json": {
+        "bytes": 586,
+        "sha256": "98917fd0e0af21d6d3fc958e2e52792bfe541488589c2a7c9d1a12d758306c26",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-source-scan.json": {
+        "bytes": 2115549,
+        "sha256": "0929dddee3b9417303569e4b3c4691acb9fb89807a6e50cac630bb4d76b64e6e",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-source-scan.md": {
+        "bytes": 930973,
+        "sha256": "e580ecf0f1e696f072b3de665cae4dfa8b3322d980e3b9ebcb218a2d03ea6229",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-static-evidence.json": {
+        "bytes": 265190,
+        "sha256": "799a3600206b4f45bd7872296b61e1d5b92a211c3de466be903344db5cf53b0a",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-static-evidence.md": {
+        "bytes": 3937906,
+        "sha256": "c09544ec9967b683e1a70176cc88c2bd03e385138a92113f23ae7843ffc79348",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-verification-output.txt": {
+        "bytes": 12788,
+        "sha256": "ca8177aa40020099cfa737395350b6320a9b408116bc01d695e021a6ce08b24e",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-1-verification-summary.json": {
+        "bytes": 3400,
+        "sha256": "7ba750410e8b77785fab1a25f0fb20d1010b212703c70ad0daf53174ecedc11a",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-build-metadata.json": {
+        "bytes": 3641,
+        "sha256": "6cd5da2c55fe6e78d02b2ea1c506d1ae1844860ababacab70f493a3f994fa068",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-excluded-artifacts.txt": {
+        "bytes": 65212,
+        "sha256": "2fdbaf0bf71977a236cf794623938ef41214279e46175bf11ad9fb5e5d032055",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-fixed-repo-tree.txt": {
+        "bytes": 12102,
+        "sha256": "9b965325100b0de0df0bd4ee319a9a10833d7f64237cdc830146451b79e8bdbe",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-fixed-source-tree.zip.sha256": {
+        "bytes": 102,
+        "sha256": "bbb519e18b8b3acc85de125234b00ae055dc05f84f94ee5962fe02d36bede85b",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-fixed.patch": {
+        "bytes": 110314,
+        "sha256": "4b8d4d8f15b7645fd530cca6d5e2a1efa4b02de46d074499b42ba9e1865f9439",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-modified-files-full.md": {
+        "bytes": 105845,
+        "sha256": "2f1999d7dfaadd10278deff9199a68062168d329ecdb88ee3a92f27731da7f64",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-modified-files.zip.sha256": {
+        "bytes": 99,
+        "sha256": "ad1801353c9f4f4afe5bdbb21393d9302c171f45c8004125d8a2b51170b1a82d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-modified-paths.txt": {
+        "bytes": 680,
+        "sha256": "9b7c3ecb474d3ca1527bdb8e102de6a07eda36a3239379723ac7162bd5f80ce3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-relevant-source-context.md": {
+        "bytes": 1488763,
+        "sha256": "b35a0a16010e34e481030806aea438136174f0f6129db93b015a7d1298d8c3fb",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-review-manifest.sha256": {
+        "bytes": 1955,
+        "sha256": "8cb4ad05a12ebf14f40c42177c3dd7594469a0f6324d54634e7a4fec144c4414",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-security-review.md": {
+        "bytes": 10204,
+        "sha256": "475b3065466dd2fe82542b8c232463c47e8c22bd3a9af39844c940d11dd38b0d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-source-correction-status.json": {
+        "bytes": 164,
+        "sha256": "0a27aac20064ba6478aae273b354217c41199422a8d7b4831f3b85e8a5ef7614",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-2da-static-evidence.md": {
+        "bytes": 80619,
+        "sha256": "cd625cd61492a9226b2a9596190fa36473a53f5f106adcc47aa595eeff241f73",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-executable-model-output.txt": {
+        "bytes": 1113,
+        "sha256": "ac373ca212d929837e6e982b919a0e663f5b0346d62bc289eaadd3a739b2fc03",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-false-rejection-journal-checked-output.txt": {
+        "bytes": 742,
+        "sha256": "c2e5c012e30d20d306a47c0d3d21c7b87cbdaa27396a7d44eb3e7a4957ab34f5",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-false-rejection-journal-model-output.txt": {
+        "bytes": 369,
+        "sha256": "7fbe88ba910ff909697b10837de17f32af3b2984a50c5998b6b13b9da60acd99",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-false-rejection-journal-model.py": {
+        "bytes": 3476,
+        "sha256": "2a74856b6ca6d7383b7d229d6f84c018ec2a64e80017da6bfe07fa585cc33f66",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-fixed-repo-tree.txt": {
+        "bytes": 9438,
+        "sha256": "27849efb1228043d54e22b7722e81c07ab7d3f6f3101c6d2b7a99d59a1110bbe",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-fixed-source-tree.sha256": {
+        "bytes": 108,
+        "sha256": "9883d3ad6c45c7998834eb07504f3cd62abf75fda99569174aef39ab066e4d6f",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-fixed.patch": {
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-modified-files-full.md": {
+        "bytes": 286,
+        "sha256": "968de14c3c6fe45e02f5c5b584f71ca4ed4cedc97d155dfb38abae36c6e5be46",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-modified-files.sha256": {
+        "bytes": 105,
+        "sha256": "7da8ed0ab8ca598050f5757bb172f81a7b5793f2b0f91868c552bf08334b85a7",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-modified-paths.txt": {
+        "bytes": 1,
+        "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-mutation-journal-model-output.txt": {
+        "bytes": 466,
+        "sha256": "c131be1c21a77df51b3473c01a8b651ab34b340ef657a5d8fa318f265f0a2ca7",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-mutation-journal-model.py": {
+        "bytes": 5500,
+        "sha256": "e10a9d4de409d3fde5952d14c3fc0d44e59e83283a866a212a3e2a1866f00563",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-build-metadata.json": {
+        "bytes": 799,
+        "sha256": "cfe4a749dbd420f1dcf6e96803c82cf69bbd101d3c84e895246ed7e596cf451a",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-fixed-repo-tree.txt": {
+        "bytes": 10276,
+        "sha256": "63fb70f814c5395a892300221598c6fa64a84c561494bdd6d50422442f9740e3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-fixed.patch": {
+        "bytes": 1086,
+        "sha256": "941a5b0d16a017cbea43159f84db900a8447bfe1730f558036651ad2e80b460f",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-modified-files-full.md": {
+        "bytes": 32916,
+        "sha256": "8cee15e0c93cc7a18c71071ce08a644a93481cea0596ab8564db14a40498de65",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-modified-paths.txt": {
+        "bytes": 221,
+        "sha256": "7483a5cbb59fa4f792cce9ceab45498aae31f23bbb962400544882037c4db1ad",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-review-manifest.sha256": {
+        "bytes": 1962,
+        "sha256": "6fd5b9753f2daa14f212bd0b606ebf946e94fe6938e0468a5e0e4e48dbb6d114",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-source-correction-checks.json": {
+        "bytes": 847,
+        "sha256": "ecbb182843b5e4ad8a063ed62dd009f1b5b3196ca6a3196cd6f46e114524d388",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-source-correction-checks.md": {
+        "bytes": 488,
+        "sha256": "df715311334689b4d1cb17014c695514e73ee926fce17e6895fe47216e552ca6",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-verification-output.txt": {
+        "bytes": 12269,
+        "sha256": "b8fb62b92a768c10bc96d2f3f76d2c81951e5dddb8437b9439a8119421888712",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-postremediation-verification-summary.json": {
+        "bytes": 6659,
+        "sha256": "253a2e5e19530492af819212718845137dd2de82b43dc91b8ebda040607d22a6",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-proverif-output.txt": {
+        "bytes": 615,
+        "sha256": "82438e92797a5d50efeaf0cdb0b2ef21e627bfc80213ba08e2c9283de8d2028e",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-security-review.md": {
+        "bytes": 17257,
+        "sha256": "9d3d7545f39249a9a0a56d78b5e21f725c2d2bdd57d65d0f1d23d1ebba417c03",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-state-regression-model-output.txt": {
+        "bytes": 273,
+        "sha256": "46ced5c1e08a3b0a8b6ff787a1a6266e583c21504a1eb2331849bb3a41899e83",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-state-regression-model.py": {
+        "bytes": 1896,
+        "sha256": "2b70d14495ea428db37a775a6ba2364dc1f89b86ac8580e818c4ee75d09309af",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-tla-model-output.txt": {
+        "bytes": 184,
+        "sha256": "17f610af1f56b3d89a3f318479ea7e7dde39446aa38bbcc3af41001d67518982",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v10-verification-command-output.txt": {
+        "bytes": 44495,
+        "sha256": "4b9f41b1a6d700100fb5deea1c93d101a4b31c7b8da5609588fb0d79faedce4d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v2-security-review.md": {
+        "bytes": 57457,
+        "sha256": "8147982ca4df8cabe503dd459c63ea2b2d83ed4539e5c9b8c6863ec3b1d847ee",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v3-head-splice-model-output.txt": {
+        "bytes": 299,
+        "sha256": "861089ea741fb10e062a2606adaae44d97caec739560169b223482a78c944b7b",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v3-head-splice-model.py": {
+        "bytes": 5825,
+        "sha256": "ba5016a5c20b6cb51b3dfc0cba0a5fed4ed2e985f2e946d3071e57788563c114",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v3-security-review.md": {
+        "bytes": 48172,
+        "sha256": "7475edef82311a63802c553ea731c47b513866f860998185347a3437fa847939",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-epoch-visibility-model-output.txt": {
+        "bytes": 965,
+        "sha256": "52f0184379852861e8598aa6ffd051049ce44542b3ebf498d19566ba6602d506",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-epoch-visibility-model.py": {
+        "bytes": 6021,
+        "sha256": "638bfba17c6e4f2873339b4ef26da2adb9566563b2b84040cd4960b2180da549",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-nonce-confusion-model-output.txt": {
+        "bytes": 571,
+        "sha256": "886178f122eb3be1a76571f68c4958dbcb497f92bc7372acd1dfc69d383875c6",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-nonce-confusion-model.py": {
+        "bytes": 10104,
+        "sha256": "09952f82c47cc527f87ea346de6379b719ea40c97a2f918cca5421ce19054bf4",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-security-review.md": {
+        "bytes": 42048,
+        "sha256": "f1e5e6263f6f70605b37c762bbd7c9a41678a0e306f5e0e9ada2f14a57e91844",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-state-model-output.txt": {
+        "bytes": 240,
+        "sha256": "4bc56a6532b2ee9a1792cde2dd9588a0e55d1e16e889aef7eb707653f66317ee",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v4-state-model.py": {
+        "bytes": 6989,
+        "sha256": "18dd69e74900b3226ddd6922424eebf2d7f6cfef3206da625ef23e15a63df8f0",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v5-admission-benchmark-local.txt": {
+        "bytes": 718,
+        "sha256": "0b793c761b60945273840cb334c254bc49947f703e4ee890df1af6b2628aa724",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-authority-divergence-model-output.txt": {
+        "bytes": 311,
+        "sha256": "09d0d3562d915ca29a42d56f78f4b74a00217b689fd7390c1c29c53417031a28",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-authority-divergence-model.py": {
+        "bytes": 2220,
+        "sha256": "5626d79335b58bd4f5c084b0f9ef600a4815ba41d9b3e96c9107bda047216e54",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v5-executable-model-output.txt": {
+        "bytes": 502,
+        "sha256": "7b3265e1aef543dcf56399fd855f0bc35c83562592fa2f496dd2637d31aa02d3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-history-pruning-model-output.txt": {
+        "bytes": 554,
+        "sha256": "5633f5cabf2d27533ce397cfc7374fce0d42f8dfe6a4f8e66ae0f9b2ca6e9b26",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-history-pruning-model.py": {
+        "bytes": 4490,
+        "sha256": "312c91adb3d286304d3af21e2f3b13b73c313814ab88f0e17626a85038bdaad8",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v5-liveness-model-output.txt": {
+        "bytes": 510,
+        "sha256": "09c6fca4d991f0f896f1ed35d0bc86669d5964d4e27c87154120aa9ac5f40dd9",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-liveness-model.py": {
+        "bytes": 2429,
+        "sha256": "9a2f43ad731a23e90f44e58193cdcaac06899649988bbd2cc09d871908e10c2a",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v5-release-quorum-toctou-model-output.txt": {
+        "bytes": 305,
+        "sha256": "7acbb80a3edaaa9c25dc519b451e50f2cb350ea05d1e6cc2fa6a683afe18a34c",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-release-quorum-toctou-model.py": {
+        "bytes": 1925,
+        "sha256": "9a34dfb851e98999c8f04c983843fa12bfe30af87e1a38805a18dafdc264190b",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v5-review-manifest.sha256": {
+        "bytes": 1214,
+        "sha256": "5d69069e1f6bdb0f362d832c24e96e5950a52e21abffed16ae60c3e120b13b6c",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-security-review.md": {
+        "bytes": 41257,
+        "sha256": "6ae1f0828039e840fe9a36bffc1c8da47ef2966e89671481fe2ba339f1302a18",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v5-tlc-output.txt": {
+        "bytes": 789,
+        "sha256": "931d65a9e25ddc780321984629bd4e5bf1e041423935a551991e06e5716419df",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-executable-model-output.txt": {
+        "bytes": 330,
+        "sha256": "67d112d50cc367dee18e3a03fe0ca6a2ae3fc5543b7f32648d39ecd112fda7a9",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-grant-evidence-model-output.txt": {
+        "bytes": 310,
+        "sha256": "210731c9c154865d2e07b96aac7f409551018a9503631f22337bf08888876653",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-grant-evidence-model.py": {
+        "bytes": 5627,
+        "sha256": "8e9158b01be4deb72cbd1b3ea0cd1c6b1a6eb63c3620950334fbd4bbaa5f4ede",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-resource-deletion-model-output.txt": {
+        "bytes": 448,
+        "sha256": "b6a9f31b579a6fd40febc8b481653bb1c6fd3f6e40e0384a903ce0272f5cd4b0",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-resource-deletion-model.py": {
+        "bytes": 2199,
+        "sha256": "9ca09320588f3ebf0f3258d37d5a15b9b1289825660745428a0d83d04c970faf",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-review-manifest.sha256": {
+        "bytes": 945,
+        "sha256": "f88ead5269b7cdb8481a857f6b920150f13f9e4ca34d1059ddb577a918fa0eaf",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-security-review.md": {
+        "bytes": 53364,
+        "sha256": "f45d15c70b5b4e3da729254f27c8af8750641260374d25675ea7fb5c81ff5183",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-tlc-output.txt": {
+        "bytes": 496,
+        "sha256": "5466d6b4ad4817fd7ada8b407b30a6d19b6b639d2ac328d94f336d4f057ea149",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-transition-semantic-mismatch-model-output.txt": {
+        "bytes": 264,
+        "sha256": "37bf1450ee47b46f4c84aad36c107d87be9105cac58d70450266c6adf5b2386c",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-transition-semantic-mismatch-model.py": {
+        "bytes": 4887,
+        "sha256": "031d2a8877039724843f96229b20e1eb21e98e8bbae681489c7b79605a886c6e",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v6-verification-command-output.txt": {
+        "bytes": 1280,
+        "sha256": "664033544e356c19e1920c9679edf0f9bee78e5880e94ee422adc48551fbf5fc",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-epoch-substitution-model-output.txt": {
+        "bytes": 232,
+        "sha256": "4d4822f21ebd88aa2ef4e4e1588c6a398b4c19d2b638de52e775948b9776bc4d",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-epoch-substitution-model.py": {
+        "bytes": 3923,
+        "sha256": "f4b5f991abce6c4893bb5b2b7ad62eb534ab93e288322d9c09d8b3868fdf4194",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-executable-model-output.txt": {
+        "bytes": 837,
+        "sha256": "dfe389fd55ebd7ba8d721264d55a7ce697c41f8a5839e762034da7aad75e0064",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-repair-lineage-model-output.txt": {
+        "bytes": 233,
+        "sha256": "fab962bfeba0e3b2a93bea715f23960ebe14625190db7d78a2e1d080238de933",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-repair-lineage-model.py": {
+        "bytes": 3507,
+        "sha256": "4b8787df5edada880680811aea88a760fae34df65d2a3cbf1897596808e5abea",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-repair-rollback-model-output.txt": {
+        "bytes": 196,
+        "sha256": "ddff3de2573d4bc555d6e03ec9ad7922eee9009db0f6aa2dff4f41adb86432e1",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-repair-rollback-model.py": {
+        "bytes": 1523,
+        "sha256": "c837d436a6d1c97199006cbc0b75dc57751b47229cd7f40b7cb9cb1b8fdf8cac",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-review-manifest.sha256": {
+        "bytes": 1272,
+        "sha256": "c2cdc50573be31ab91f1f3b9f3fb2875f4c685996a7bc5a877e17f38fb8ce169",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-security-review.md": {
+        "bytes": 33242,
+        "sha256": "0dc08226e632d8d805c0cdedc513e66908b9555a92c5c017056bd9263068feaf",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-tla-model-output.txt": {
+        "bytes": 436,
+        "sha256": "1127ff529a656280f6642731a66128723aa9e79f9e9a70f0fa8720c3bf908bc0",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-transition-authority-laundering-model-output.txt": {
+        "bytes": 225,
+        "sha256": "451518740ea1ac4ae2361db8e0e4a8ff4bfb161fcfb6777dc1980e25d24d98a3",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-transition-authority-laundering-model.py": {
+        "bytes": 3064,
+        "sha256": "29d52c707943cce7f7edc6e66a664e10acb76b787e7f873fede26bc1d982716b",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v7-verification-command-output.txt": {
+        "bytes": 9862,
+        "sha256": "a3c13c7e504b9039314a17fed04bfb50b22a59967017e7c673f7c868e93c5446",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-authorization-chain-liveness-model-output.txt": {
+        "bytes": 546,
+        "sha256": "eaea9598642a00c00578b67b3091fd7d49f5079c8b4a877be2931512867235a0",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-authorization-chain-liveness-model.py": {
+        "bytes": 3727,
+        "sha256": "8a84f534868975a4149f68f57a2ef133029b5e7f7d2fc011c77073fa549505ca",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v8-checkpoint-fork-model-output.txt": {
+        "bytes": 482,
+        "sha256": "11d5b789fcf40397489b246cac25a697a4eb91cac9f00daf069ada0b3ae02016",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-checkpoint-fork-model.py": {
+        "bytes": 4134,
+        "sha256": "eb87a882f8ed79a6f705d8770567d500e65c779b7355d405fe423f11beb9f384",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v8-executable-model-output.txt": {
+        "bytes": 436,
+        "sha256": "6fa9cff9ab347616c7e24bd03a05d975775c45698085a94eb644d7e68d47c832",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-policy-laundering-model-output.txt": {
+        "bytes": 542,
+        "sha256": "22d4073271475829384d530c13496729fe3e65d4e3b0f7b355d7a2cb8aa65fa1",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-policy-laundering-model.py": {
+        "bytes": 10191,
+        "sha256": "15488f7d9b6985c73eca39315a210da452401d6f3faa28451e505b19d29a0f0a",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v8-proverif-output.txt": {
+        "bytes": 317,
+        "sha256": "7803a8cd3ae56a3c0fdca9316dd328b13512b4944c38200975f0b09d4bf95012",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-review-manifest.sha256": {
+        "bytes": 1021,
+        "sha256": "173288edf4f98259a5d262d72620a52b7fcb34db5ccfc98dc3d2441f11ded3ed",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-security-review.md": {
+        "bytes": 46334,
+        "sha256": "4cfc9ec0f4f7898ef8d490e7d5b27b2604e78d2d842a5504b5e7f91c4cbe212c",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-tla-model-output.txt": {
+        "bytes": 539,
+        "sha256": "8cd672b514e5932830fc401232975ae539dc0232ac8e450ea15fa935df8dbb24",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v8-verification-command-output.txt": {
+        "bytes": 4284,
+        "sha256": "572fa1df47e519fa47bef0afd6ae31c805cb7fc5b3d4cdafa21886d0a081aadd",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-catalog-clock-purge-model-output.txt": {
+        "bytes": 488,
+        "sha256": "bc8f53308831455186e2c06750699dd20fa3b74ba67e2ff719d9c1a95518bbeb",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-catalog-clock-purge-model.py": {
+        "bytes": 2097,
+        "sha256": "ec8a47aa4921ee01cabaf4b8253614ef918d911661add05d686d62b48c93ab6a",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v9-catalog-merge-model-output.txt": {
+        "bytes": 331,
+        "sha256": "34f17dee3bd7bc5b16888e55d89dc5ab29e8c7601a683ceff69cf756f0d7e4cc",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-catalog-merge-model.py": {
+        "bytes": 2549,
+        "sha256": "00d490a5980ff145bad4bae7181fdf9d55077ecd768205cfbb5bc33a0d52f321",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v9-checkpoint-recovery-model-output.txt": {
+        "bytes": 372,
+        "sha256": "fea871a1449a42068a579fd5031a0101c7df6d7a63c4680da3a009debf2e436f",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-checkpoint-recovery-model.py": {
+        "bytes": 2606,
+        "sha256": "8a9939bc6c78f0cedf991b07b0abdc16b075f10cedc7c18a918c9f7316c71714",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v9-clean-recovery-freshness-model-output.txt": {
+        "bytes": 332,
+        "sha256": "508c5b86627182fac9fd0676b41a16e238311c58e7d1881046f6348dd790f347",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-clean-recovery-freshness-model.py": {
+        "bytes": 1245,
+        "sha256": "f5ae4b5ff4eec15d22d3caccc36e427cdbbe488080156b8f9e926c56c2b7a5e9",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v9-executable-model-output.txt": {
+        "bytes": 634,
+        "sha256": "d82e250090d870dcbe2304a65e19497bc9494cf951241bad2afd14d4fdad3cd0",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-proverif-output.txt": {
+        "bytes": 615,
+        "sha256": "82438e92797a5d50efeaf0cdb0b2ef21e627bfc80213ba08e2c9283de8d2028e",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-quota-grant-model-output.txt": {
+        "bytes": 408,
+        "sha256": "3122a78eb592f392ff1578a72b18742680343c393166608bcf4c849763f85c32",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-quota-grant-model.py": {
+        "bytes": 1580,
+        "sha256": "0658de3edc6258067f7235abd49a87e8d6fa2b3594f1c4312c01708adcf5e96c",
+        "git_mode": "100755"
+      },
+      "docs/fubix-v9-review-manifest.sha256": {
+        "bytes": 1354,
+        "sha256": "2e22ba415fb6f9e9f3e20cb416b77707a5dae268ec5950ad319c7a1afef5f613",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-security-review.md": {
+        "bytes": 46258,
+        "sha256": "df898b087ea4b16723eea7637fdafbdf1328462e8c7fa859c04b1566d8c980a5",
+        "git_mode": "100644"
+      },
+      "docs/fubix-v9-verification-command-output.txt": {
+        "bytes": 4795,
+        "sha256": "8fd79b3cfd765af01934eb9322f0dfb4d20c5363e242289277dad58e3f1a1d95",
+        "git_mode": "100644"
+      },
+      "docs/local-agent-v10.log": {
+        "bytes": 15,
+        "sha256": "7ac44cc24926ce706b07eb365f2898cc9907b67c35905282700d97219b7f521c",
+        "git_mode": "100644"
+      },
+      "docs/qwe1-v10-static-evidence.md": {
+        "bytes": 68769,
+        "sha256": "3a72f140e96deb90c675eee7785dcd7a643a6a39a5074f68241377d9e848e5fc",
+        "git_mode": "100644"
+      },
+      "docs/s2-v9-static-evidence.md": {
+        "bytes": 118287,
+        "sha256": "8450d36dc6bc26bdd93b3a5c141100a6cfd36c5ee119866e270f5270c281bba9",
+        "git_mode": "100644"
+      },
+      "docs/security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md": {
+        "bytes": 3525,
+        "sha256": "31ab53875489d8bca8a2a25d8bb59059123a6d1612c6d0f44ec07297ef2fc018",
+        "git_mode": "100644"
+      },
+      "docs/security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md": {
+        "bytes": 7659,
+        "sha256": "2701a8405b107d5907c60b27b7a59d61fdefdcde98353e57bf14dffa4a591a20",
+        "git_mode": "100644"
+      },
+      "docs/security-review/fubix-archive2-remediation-files.json": {
+        "bytes": 4101,
+        "sha256": "fcdad199fd0de70b6704f3726ed3a23d0b03831acd480c3ed057162530ea825d",
+        "git_mode": "100644"
+      },
+      "docs/security-review/fubix-archive2-remediation-verification.txt": {
+        "bytes": 133676,
+        "sha256": "510c0aa083a9ac9d4d3eec48a0295ce68fcfe33b426c27055ca630a5d59e1ba5",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/protocol_v10_browser_durability_model.txt": {
+        "bytes": 80,
+        "sha256": "344661594db2ee846b5fec153974733356ae5283b544a02d6e668e40415d0b90",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/protocol_v10_delete_journal_model.txt": {
+        "bytes": 188,
+        "sha256": "208438c0db11f36603d1ada861d5ccee03c1d49c769f6b22b58b205aa7a84780",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/protocol_v10_descendant_anchor.txt": {
+        "bytes": 232,
+        "sha256": "2d41af38466c4a138e6f62832ec56049fd607a8e06fd70324acbd7d2c8ab8439",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/protocol_v10_local_writer_model.txt": {
+        "bytes": 123,
+        "sha256": "ff63abcf6ae3f8a271db898ae2652151f5a37cf9a3f9a575ff953b626a5d0ab6",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/protocol_v10_purge_transaction_model.txt": {
+        "bytes": 517,
+        "sha256": "c23a06036dddd6789b870f291c59bf605a20d4540e39b007204398c81f49f099",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt": {
+        "bytes": 317,
+        "sha256": "115673cc7bf2f8c1667f4509c1d0a0eb29678e43016bfca7e5213ed234fcf06b",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_collector_failure_model.txt": {
+        "bytes": 241,
+        "sha256": "b72da639731f2fbf2605cf0706d0a45fe41a68d1f21960870cb6fb8609ef6a91",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_collector_no_spin_model.txt": {
+        "bytes": 204,
+        "sha256": "206dd4f0cef8a2b99b7f86a0862fc8f0892b7b5d6b62425eaffba86bd88b60db",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_collector_prefix_model.txt": {
+        "bytes": 263,
+        "sha256": "3ff1675c370d49450ec3022d275130d508d44abf54dc21512d0dabc179df89cb",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_pending_index_model.txt": {
+        "bytes": 555,
+        "sha256": "059b25e9124116be7952b507d30879129f77fc96b40b6319f3bbba8c4322a352",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_schema_upgrade_model.txt": {
+        "bytes": 318,
+        "sha256": "af422a70b1ea153883b38b7085dd95e60091e3b464362af70cfbedb313597f35",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_addressed2_terminal_cleanup_coupling_model.txt": {
+        "bytes": 219,
+        "sha256": "6fa95af21c30278d875cd3900fe5262709a5f7d4d1b82deb79ffb97617c4bde6",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_collector_starvation_model.txt": {
+        "bytes": 199,
+        "sha256": "2d48d757dd008a7f3df6859749a2cba326f45cad69fdbdf093e14618726a7990",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_1_retained_purge_transaction_model.txt": {
+        "bytes": 353,
+        "sha256": "a7f9fdb56d7975dd308bb98564d19c0d4dfc68dd66551494704b0e7143c7a7e0",
+        "git_mode": "100644"
+      },
+      "docs/security-review/model-output/v10_2_atomic_compaction_node_receipts_model.txt": {
+        "bytes": 509,
+        "sha256": "9fda97ccff61404143b1173532858c03218ef4fc6899813e148da894e25f8401",
+        "git_mode": "100644"
+      },
+      "docs/v10-cargo-test.log": {
+        "bytes": 46,
+        "sha256": "a809ad42337e472c65505014e0deee3780fb406d8c6f873771380941f712cdd9",
+        "git_mode": "100644"
+      },
+      "docs/v10-clippy.log": {
+        "bytes": 46,
+        "sha256": "1f96fd69719903c5550c1672c83694acb991b84400efe45fe1659f7119286d6f",
+        "git_mode": "100644"
+      },
+      "docs/v10-fmt.log": {
+        "bytes": 46,
+        "sha256": "e9fa9c5b3f89a28c2e799bc881a08ac33f37a286fb9a04f49bff63961f3e0f53",
+        "git_mode": "100644"
+      },
+      "docs/v10-rust-status.txt": {
+        "bytes": 28,
+        "sha256": "674903ec21f92e90197b6bab73e8f71a092122aa582cedf667cedd8844e3b33c",
+        "git_mode": "100644"
+      },
+      "docs/weda-postreview-grep-evidence.txt": {
+        "bytes": 33331,
+        "sha256": "1b0921a69e7a3742b7884d757dd29f5a11d432ccbedbb67c051b218a358a13b5",
+        "git_mode": "100644"
+      },
+      "docs/weda-v10-postremediation-static-evidence.md": {
+        "bytes": 372948,
+        "sha256": "131b78b31de651cc9739f2eed8837478017e903570b93c9f018b3af3cc5ab005",
+        "git_mode": "100644"
+      },
+      "docs/xcy-v8-static-evidence.md": {
+        "bytes": 120650,
+        "sha256": "00007f462681e6e0613ec0d8dc21b7ec91a2b5ec3d1a2114675ee78c8bfcace4",
+        "git_mode": "100644"
+      },
+      "docs/xyy-v6-static-evidence.md": {
+        "bytes": 112046,
+        "sha256": "21d73f1a691b2d58dca98969b0c1449c76dfcfd3033570990213eb1aff514a28",
+        "git_mode": "100644"
+      },
+      "formal/FubixV10.cfg": {
+        "bytes": 103,
+        "sha256": "c44cb08a7a029bc37a4223d3e031e5c6101eb6726b87cc403d4e2071d77949cb",
+        "git_mode": "100644"
+      },
+      "formal/FubixV10.tla": {
+        "bytes": 8295,
+        "sha256": "3037755f6bbea5607b4c8c59cc221c6b894a38bb41683858378ced8513760b72",
+        "git_mode": "100644"
+      },
+      "formal/FubixV4.cfg": {
+        "bytes": 234,
+        "sha256": "eef85609357645d3a8ca7484444c9ee39793e523f2c0e51b1c1b9dab3651f9bd",
+        "git_mode": "100644"
+      },
+      "formal/FubixV4.tla": {
+        "bytes": 2817,
+        "sha256": "556ac429c38961a4bd3da245f2f4d13223771c170e98aff784a25ba88faf216d",
+        "git_mode": "100644"
+      },
+      "formal/FubixV5.cfg": {
+        "bytes": 231,
+        "sha256": "f2cca356537c716e1a937c3c13fa5936d16fe3092a9445d9413e7f4e2c2095ed",
+        "git_mode": "100644"
+      },
+      "formal/FubixV5.tla": {
+        "bytes": 11876,
+        "sha256": "493c0c8a0a7bb15c3402ba8e68ddaa0618d2fcfadb9d3f217181f37a8021244a",
+        "git_mode": "100644"
+      },
+      "formal/FubixV6.cfg": {
+        "bytes": 172,
+        "sha256": "16f551788a8e828c76c9f7f7660bfafe87639da019bae7655c352acc10941720",
+        "git_mode": "100644"
+      },
+      "formal/FubixV6.tla": {
+        "bytes": 6709,
+        "sha256": "853c6420541ef7518846ec256a423feb486e53752ad8b6931bbfd11a517a9c92",
+        "git_mode": "100644"
+      },
+      "formal/FubixV7.cfg": {
+        "bytes": 336,
+        "sha256": "9bf6553fc5d1b2c6153c3b28da486600aa0b63f32e759a7d1bf2beafb9b45007",
+        "git_mode": "100644"
+      },
+      "formal/FubixV7.tla": {
+        "bytes": 13547,
+        "sha256": "eb756c5d653d5e722f14700124d2c452e89dd34a6ec59bec2dd9a60016a49cbc",
+        "git_mode": "100644"
+      },
+      "formal/FubixV8.cfg": {
+        "bytes": 252,
+        "sha256": "8ef0630a73955ae0e51c9bc9a43bcbbb2d03a0c25bfb65387a0f01c508525f7b",
+        "git_mode": "100644"
+      },
+      "formal/FubixV8.tla": {
+        "bytes": 8984,
+        "sha256": "f33f23292e53ce6d67d02834b9bbb16c6b49c92c02a619f3c0ce11b962933f7f",
+        "git_mode": "100644"
+      },
+      "formal/FubixV9.cfg": {
+        "bytes": 211,
+        "sha256": "4e3635243d9b6c6218814ea03590b808ebe6e1ff884dcc5197e3537d8c899c5b",
+        "git_mode": "100644"
+      },
+      "formal/FubixV9.tla": {
+        "bytes": 5154,
+        "sha256": "8930d03a31c4df68b26c8a0491d873fa2a1fb4c5e74c127d8baab207b5ef80c9",
+        "git_mode": "100644"
+      },
+      "formal/executable/protocol_v10_browser_durability_model.py": {
+        "bytes": 1194,
+        "sha256": "45e72c07e01f651656f50d985f19076901fb61d9900c4684dc5149fa3403c39c",
+        "git_mode": "100644"
+      },
+      "formal/executable/protocol_v10_delete_journal_model.py": {
+        "bytes": 1902,
+        "sha256": "3b86603fa55e9e3e59deeb7cb268004668ff55b1ffe8dd6b02d98dd304481638",
+        "git_mode": "100644"
+      },
+      "formal/executable/protocol_v10_descendant_anchor.py": {
+        "bytes": 2204,
+        "sha256": "0bcaa362c8785c9510417774248761483b1c98927127ecd369bb00721327dfaa",
+        "git_mode": "100644"
+      },
+      "formal/executable/protocol_v10_local_writer_model.py": {
+        "bytes": 1541,
+        "sha256": "b141949c1d45942fdd94559accaee799657a870c86d2520f83291f917d044bd5",
+        "git_mode": "100644"
+      },
+      "formal/executable/protocol_v10_purge_transaction_model.py": {
+        "bytes": 10128,
+        "sha256": "ffbf04ef58a82265c17387969cc636c900604f53c66b6c9b0307159cfdc31ebd",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_collector_failure_model.py": {
+        "bytes": 1807,
+        "sha256": "8566ed03096149bd7ac4ccfdb1aba646fab8eb96f1f57fe9931e477be79349f9",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_collector_no_spin_model.py": {
+        "bytes": 1772,
+        "sha256": "aa5fd599e271624cbe4f803f72fce2f5eec4708f161a36bc71e301b00eec57da",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_collector_prefix_model.py": {
+        "bytes": 2460,
+        "sha256": "34fcbb25a9527aaca1547803ac75cfc878a215fb31ddc184e9d34728727b4528",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_pending_index_model.py": {
+        "bytes": 4889,
+        "sha256": "a24b967f10c741fcc788273d5fb83ed4c1cb89a9ad091abbf86de41aa530604a",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_schema_upgrade_model.py": {
+        "bytes": 2180,
+        "sha256": "a678f97676c5e288fc62ff830fd452916274eca366ee2c144e9db7f52c45ce56",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_addressed2_terminal_cleanup_coupling_model.py": {
+        "bytes": 1868,
+        "sha256": "f7b8656d22f177649d34b61fe4ebed721b5795150de6ef810f46946dd7a95669",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_collector_starvation_model.py": {
+        "bytes": 1576,
+        "sha256": "c030dedcc8755df095ef796494d02cffbe88eaeac4ba6086bb5d6cc63dff7900",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_1_retained_purge_transaction_model.py": {
+        "bytes": 3240,
+        "sha256": "bdb1d6d5e2883156a739d14f35f4124e382438a606d74efca79d638c1e52c432",
+        "git_mode": "100644"
+      },
+      "formal/executable/v10_2_atomic_compaction_node_receipts_model.py": {
+        "bytes": 6150,
+        "sha256": "014f5f4a02e4e9b4a98657922beb9c2c684e635d5ed1705c3299ea9b7a11b657",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v10-auth.pv": {
+        "bytes": 6173,
+        "sha256": "55773de8a9fc3b44c47f08472fabbcb5f16c69222e0b55fffa7faa4ab90c18e7",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v10-executable-model.py": {
+        "bytes": 14652,
+        "sha256": "48666fd0f3a2403167a407561f977deb00f46a6a91c790704808f1481a7a81c2",
+        "git_mode": "100755"
+      },
+      "formal/fubix-v4-auth.pv": {
+        "bytes": 2020,
+        "sha256": "085e620806c1b27005eee35828081409226f8b16c3b5332dfd10fa891fe30a5d",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v5-auth.pv": {
+        "bytes": 5321,
+        "sha256": "d5a1c043c8e767b8de8fd668095effed8435ba4a6268901706a5678f127c75a9",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v5-executable-model.py": {
+        "bytes": 8543,
+        "sha256": "95db004a0857057c03ed0a8139908a6455caf6a78ca2788efce39b897ddf24e7",
+        "git_mode": "100755"
+      },
+      "formal/fubix-v6-auth.pv": {
+        "bytes": 5024,
+        "sha256": "2a80678926670257af2c407a2ff824acd1b7437da5bc7799dec1501ca97829e4",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v6-executable-model.py": {
+        "bytes": 6514,
+        "sha256": "b4ae69946caa6441b0a17fc5f91b1ea57a7011c225d64894ec2812ec370c0128",
+        "git_mode": "100755"
+      },
+      "formal/fubix-v7-auth.pv": {
+        "bytes": 5961,
+        "sha256": "77168e05effa47e22e95c57e08d31589702ebcfbb118e370f16f0bd0cd4d62bb",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v7-executable-model.py": {
+        "bytes": 16496,
+        "sha256": "b533611e9c2443eb62543dab20ec6fe3e1ce433fd4c5d158ed65d1a1723b7f6d",
+        "git_mode": "100755"
+      },
+      "formal/fubix-v8-auth.pv": {
+        "bytes": 5458,
+        "sha256": "88567b1c8da41e7c7d27613ca63ca8e457fa4e42479470783cc3a75e625ccd73",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v8-executable-model.py": {
+        "bytes": 4959,
+        "sha256": "ffa113df6f6b12bc5621fd17fd0042e4c99d1dc56a33490a0624b9749562cf14",
+        "git_mode": "100755"
+      },
+      "formal/fubix-v9-auth.pv": {
+        "bytes": 6172,
+        "sha256": "7beb2e18c40e3026796c2a03e0f8bc05b347b9cca70d351e6d3f90d5a1950d2e",
+        "git_mode": "100644"
+      },
+      "formal/fubix-v9-executable-model.py": {
+        "bytes": 11039,
+        "sha256": "ee3ec952066b0a931f2eb9696dd410c373aa54fef82369db447b14c70af74584",
+        "git_mode": "100755"
+      },
+      "formal/fubix_v10_false_rejection_journal_model.py": {
+        "bytes": 7894,
+        "sha256": "1b990082697d84d12970eb13e8472862095bc74e3446706b4107537a275fff2f",
+        "git_mode": "100755"
+      },
+      "mockup/PasteDrop.dc.html": {
+        "bytes": 106329,
+        "sha256": "85db884d7ceddb1b53eae8135e500f8aee1d477473febeb7d38352e13bdb9102",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_adherence.oxlintrc.json": {
+        "bytes": 19219,
+        "sha256": "b3023c1c3849f05d32b46e818e0fa757ddc94119b14e8230edac0b65495ab287",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_bundle.js": {
+        "bytes": 117851,
+        "sha256": "b987c01fe96ff143afa6752340a288ef519203bdeb85cc329a7261384669cbf4",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_manifest.json": {
+        "bytes": 23906,
+        "sha256": "278c5bae2b77aaae505ac83bf33cd921cfdf01b6ad99af4876c84d00c75f4f4b",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/components/ui.css": {
+        "bytes": 16658,
+        "sha256": "360be3afdbf0b213d0b5e216c15c2e3a6a711688c3861525b898876901857d13",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/readme.md": {
+        "bytes": 13103,
+        "sha256": "6d38edfc1ebde5f121a487ebd1ed2913f0d0d075c3cddd3bda300f7fba225a30",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/styles.css": {
+        "bytes": 275,
+        "sha256": "463e2f0d7472ff188e516299dd3a639c0f8c534d81c3920bc91a3c6583490f37",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/base.css": {
+        "bytes": 1612,
+        "sha256": "63f7b546b9ca5c5ebb909593ce2637232b11767a252e9e7ba48acaadf1283198",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/borders.css": {
+        "bytes": 1491,
+        "sha256": "fe316e2bb46f03332176904981b91bd43e0bdd296375b226b1d805a711dbb471",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/colors.css": {
+        "bytes": 2432,
+        "sha256": "c3aaf417e20dc6d12f0e9b4c538190da00ac5d4de30157598efaadd12faeea5f",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/fonts.css": {
+        "bytes": 613,
+        "sha256": "92f33d0bf7d78bc7f0c93a3b1b855bd5973c057b644c32357a7934cbfe6de94e",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/motion.css": {
+        "bytes": 969,
+        "sha256": "ff174bf1a8415f51d49284e98622f1b9726edb451b9fe8f416d658b0770a07e9",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/spacing.css": {
+        "bytes": 719,
+        "sha256": "f526c4f5903e92ec6283c50ec30e3f2c535839efbd5c658db757cfeb47add5bf",
+        "git_mode": "100644"
+      },
+      "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/typography.css": {
+        "bytes": 1487,
+        "sha256": "4d1be3b56b7f19b144638e4b970345cb6f7ecf596f89729fda8facad7dc8a347",
+        "git_mode": "100644"
+      },
+      "mockup/ds-base.js": {
+        "bytes": 1125,
+        "sha256": "67353a8e184c82db1f38cca78ab2bd2fd6cfaa417febb9355871d72757443141",
+        "git_mode": "100644"
+      },
+      "mockup/support.js": {
+        "bytes": 69150,
+        "sha256": "8fe7df74405f3c55f49b7249c74ea1397e65d07dea2b1bd3b4a489bec2e28cbe",
+        "git_mode": "100644"
+      },
+      "mockup/uploads/Screenshot From 2026-08-27 14-55-12.png": {
+        "bytes": 34066,
+        "sha256": "aedda6335511efdd6941064655cd886d6b9ce5073768f5a4f17ac1620b4aabb0",
+        "git_mode": "100644"
+      },
+      "mockup/uploads/claude.md": {
+        "bytes": 29480,
+        "sha256": "cf0451b811844fe0111ffcf7833307560c516e8281bdcecf7b1d0fa6ac8472dd",
+        "git_mode": "100644"
+      },
+      "release/security-headers.txt": {
+        "bytes": 752,
+        "sha256": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+        "git_mode": "100644"
+      },
+      "rust-toolchain.toml": {
+        "bytes": 123,
+        "sha256": "ef994db2f5b4d597d6641f1c9d1a39224b2a3cd2476de2723680394e010bf2be",
+        "git_mode": "100644"
+      },
+      "scripts/adversarial_tests/test_terminal_purge_decoupling.py": {
+        "bytes": 6741,
+        "sha256": "309bfedcf9e715684bb81cde60a7d8b3dbe687d1275aca1e94659b01f00c6171",
+        "git_mode": "100755"
+      },
+      "scripts/browser-test.mjs": {
+        "bytes": 23248,
+        "sha256": "12a4420d8dd72b20d9eb4b12bd4674b7b306c9ab7195f304c5076f5895e08a89",
+        "git_mode": "100644"
+      },
+      "scripts/build-web.sh": {
+        "bytes": 2865,
+        "sha256": "37df10a2891c96c4e65f6073e2af95a327a5a5090e744eb1cd59231332f422af",
+        "git_mode": "100755"
+      },
+      "scripts/export-source.sh": {
+        "bytes": 4260,
+        "sha256": "892247729a41efe9a610e7c5047ab702bf19c8a87446d366bb054c90d898c798",
+        "git_mode": "100755"
+      },
+      "scripts/normalize-macho.py": {
+        "bytes": 2949,
+        "sha256": "83447acdf9fd5344a209a52cf7e658981d7386da6f9efcc64c5da5637dc8e646",
+        "git_mode": "100644"
+      },
+      "scripts/reproducible-build.sh": {
+        "bytes": 1487,
+        "sha256": "c943961770d6544dae38fc6a728f63be67ecc986de8d3129927f62b4a218e9ed",
+        "git_mode": "100755"
+      },
+      "scripts/sign-release.sh": {
+        "bytes": 798,
+        "sha256": "b9441719b6522f2efe9b3413a803a5dcda6acc1a3af59106dbc68f0ed598e414",
+        "git_mode": "100755"
+      },
+      "scripts/stage-release.sh": {
+        "bytes": 2809,
+        "sha256": "95469314fc64b8e6c04b53a344c6e57eefb9828d3f6633fc9920927d8c1948b8",
+        "git_mode": "100755"
+      },
+      "scripts/test-browser.py": {
+        "bytes": 3712,
+        "sha256": "c630651d3e7f4bd67e05fc85ed9364f2dfb662ed1e463f468363e013c93fefe8",
+        "git_mode": "100755"
+      },
+      "scripts/test-cli-compaction.py": {
+        "bytes": 7537,
+        "sha256": "c6e54bbeded30f5621629a97b57224a0dea5527bd1e16653f72dd199d8a82a9f",
+        "git_mode": "100644"
+      },
+      "scripts/test-macho-normalization.py": {
+        "bytes": 1918,
+        "sha256": "81f589c9fca8fd55b7a666f740c0cf1c6341b5149bf422dd236504d74c1e59a3",
+        "git_mode": "100644"
+      },
+      "scripts/test-release-verification.py": {
+        "bytes": 8977,
+        "sha256": "c70bf197e943addfc1b7278b217cf7a5602e9a7cdd3cc2291005e8f14f4d1b78",
+        "git_mode": "100755"
+      },
+      "scripts/test-source-export.py": {
+        "bytes": 14485,
+        "sha256": "4e25c0e38e89a8570bf3689ec425eac383bbf90d98bada364f2503334bce1603",
+        "git_mode": "100755"
+      },
+      "scripts/verify-executable-model.sh": {
+        "bytes": 1571,
+        "sha256": "2af34e63574fd7822038ab2d1d556e407e0da3e14358d286690a52af98abc03f",
+        "git_mode": "100755"
+      },
+      "scripts/verify-proverif-model.sh": {
+        "bytes": 1866,
+        "sha256": "a70cd1fec2422568c3a05ffe98ef42f4a8dd52da09d14a9a7a600fb05fbb7e23",
+        "git_mode": "100755"
+      },
+      "scripts/verify-release.py": {
+        "bytes": 3399,
+        "sha256": "5a6160f5aa3f92aa93074a4688dc3fecca5a163b6fbe2cbbdcae378213457e97",
+        "git_mode": "100755"
+      },
+      "scripts/verify-tla-model.sh": {
+        "bytes": 1377,
+        "sha256": "01b6ef5942afd141c43d21d6e8b4cdb3144988402c53ddf560b1671d85714ed3",
+        "git_mode": "100755"
+      },
+      "scripts/verify-trusted-release.py": {
+        "bytes": 8790,
+        "sha256": "3bc34bf84d50d5e5eb905d17bd5aecd68c470b2cffcac22ce58eb2898a3abb27",
+        "git_mode": "100755"
+      },
+      "scripts/verify-web-build.sh": {
+        "bytes": 1677,
+        "sha256": "de4bb286044694487e410965125b0d5741cc643ed4aa369e99bd101d5e82a583",
+        "git_mode": "100755"
+      },
+      "scripts/write-release-manifest.py": {
+        "bytes": 2464,
+        "sha256": "db6e6028233ba3784879ba6702d51a60870b3166ca822713186d203eda7f6499",
+        "git_mode": "100755"
+      },
+      "web/app.css": {
+        "bytes": 24785,
+        "sha256": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+        "git_mode": "100644"
+      },
+      "web/app.js": {
+        "bytes": 69337,
+        "sha256": "95292cdfed1f601287e490c6b442451d165f4bbb417d44ec7fab06b4b96764dd",
+        "git_mode": "100644"
+      },
+      "web/favicon.svg": {
+        "bytes": 299,
+        "sha256": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+        "git_mode": "100644"
+      },
+      "web/fubix_web.wasm": {
+        "bytes": 1629267,
+        "sha256": "f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245",
+        "git_mode": "100755"
+      },
+      "web/index.html": {
+        "bytes": 3380,
+        "sha256": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+        "git_mode": "100644"
+      },
+      "web/storage.js": {
+        "bytes": 8923,
+        "sha256": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66",
+        "git_mode": "100644"
+      }
+    }
+  },
+  "release_readback": {
+    "source_revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+    "source_tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c",
+    "files": {
+      "fubix": {
+        "bytes": 6820048,
+        "sha256": "2ba2ccb22439d5e4bf4566e2c6c60001074472bf0be076bc5b13e6a5b4c56614",
+        "executable": true
+      },
+      "fubixd": {
+        "bytes": 4465504,
+        "sha256": "33dd077c28ea84b214e881fd71edb3c859a4a269817b965012b13f10ef20e32d",
+        "executable": true
+      },
+      "release-manifest.json": {
+        "bytes": 1660,
+        "sha256": "32f64789e40c104b2e1831cc17e3afc01b4a4b95e59b32b43a8af54183f5b4f0",
+        "executable": false
+      },
+      "web/app.css": {
+        "bytes": 24785,
+        "sha256": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+        "executable": false
+      },
+      "web/app.js": {
+        "bytes": 69337,
+        "sha256": "95292cdfed1f601287e490c6b442451d165f4bbb417d44ec7fab06b4b96764dd",
+        "executable": false
+      },
+      "web/favicon.svg": {
+        "bytes": 299,
+        "sha256": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+        "executable": false
+      },
+      "web/fubix_web.wasm": {
+        "bytes": 1629267,
+        "sha256": "f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245",
+        "executable": true
+      },
+      "web/index.html": {
+        "bytes": 3380,
+        "sha256": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+        "executable": false
+      },
+      "web/security-headers.txt": {
+        "bytes": 752,
+        "sha256": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+        "executable": false
+      },
+      "web/storage.js": {
+        "bytes": 8923,
+        "sha256": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66",
+        "executable": false
+      }
+    },
+    "manifest": {
+      "assets": [
+        {
+          "path": "fubix",
+          "sha256": "2ba2ccb22439d5e4bf4566e2c6c60001074472bf0be076bc5b13e6a5b4c56614",
+          "size": 6820048
+        },
+        {
+          "path": "fubixd",
+          "sha256": "33dd077c28ea84b214e881fd71edb3c859a4a269817b965012b13f10ef20e32d",
+          "size": 4465504
+        },
+        {
+          "path": "web/app.css",
+          "sha256": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+          "size": 24785
+        },
+        {
+          "path": "web/app.js",
+          "sha256": "95292cdfed1f601287e490c6b442451d165f4bbb417d44ec7fab06b4b96764dd",
+          "size": 69337
+        },
+        {
+          "path": "web/favicon.svg",
+          "sha256": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+          "size": 299
+        },
+        {
+          "path": "web/fubix_web.wasm",
+          "sha256": "f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245",
+          "size": 1629267
+        },
+        {
+          "path": "web/index.html",
+          "sha256": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+          "size": 3380
+        },
+        {
+          "path": "web/security-headers.txt",
+          "sha256": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+          "size": 752
+        },
+        {
+          "path": "web/storage.js",
+          "sha256": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66",
+          "size": 8923
+        }
+      ],
+      "build_workflow_sha256": "d0f8c19fe631a290789464ed003173e80041d906ec08e0e98e89c319e91103e7",
+      "linker": "Apple clang version 21.0.0 (clang-2100.3.25.1)",
+      "manifest_version": 2,
+      "package_version": "0.10.0",
+      "protocol_version": 10,
+      "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14);binary: rustc;commit-hash: 1159e78c4747b02ef996e55082b704c09b970588;commit-date: 2025-09-14;host: aarch64-apple-darwin;release: 1.90.0;LLVM version: 20.1.8",
+      "source_date_epoch": 1788673646,
+      "source_repository": "git@github.com:19h/fubix.git",
+      "source_revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+      "source_tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c"
+    },
+    "checks": [
+      {
+        "command": [
+          "python3",
+          "scripts/verify-release.py",
+          "/Users/int/dev/fubix/target/latest-verification/release",
+          "0.10.0"
+        ],
+        "exit_code": 0,
+        "output": "verified release 0.10.0 (9 assets)\n"
+      },
+      {
+        "command": [
+          "codesign",
+          "--verify",
+          "--strict",
+          "--verbose=2",
+          "/Users/int/dev/fubix/target/latest-verification/release/fubix"
+        ],
+        "exit_code": 0,
+        "output": "/Users/int/dev/fubix/target/latest-verification/release/fubix: valid on disk\n/Users/int/dev/fubix/target/latest-verification/release/fubix: satisfies its Designated Requirement\n"
+      },
+      {
+        "command": [
+          "codesign",
+          "--verify",
+          "--strict",
+          "--verbose=2",
+          "/Users/int/dev/fubix/target/latest-verification/release/fubixd"
+        ],
+        "exit_code": 0,
+        "output": "/Users/int/dev/fubix/target/latest-verification/release/fubixd: valid on disk\n/Users/int/dev/fubix/target/latest-verification/release/fubixd: satisfies its Designated Requirement\n"
+      },
+      {
+        "command": [
+          "/Users/int/dev/fubix/target/latest-verification/release/fubix",
+          "--version"
+        ],
+        "exit_code": 0,
+        "output": "fubix 0.10.0\n"
+      },
+      {
+        "command": [
+          "/Users/int/dev/fubix/target/latest-verification/release/fubixd",
+          "--version"
+        ],
+        "exit_code": 0,
+        "output": "fubixd 0.10.0\n"
+      }
+    ],
+    "two_clean_builds_equal": true,
+    "reproducible_command_exit": 0
+  },
+  "completed_execution_logs": [
+    {
+      "gate": "workspace",
+      "command": "cargo test --locked --workspace --all-targets --all-features",
+      "original_log": "final-workspace-tests.log",
+      "bytes": 41358,
+      "sha256": "c944713929f16e21b5aea4bbd1cae9cd030ee11574371dde18d161e27dd4c979",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "clippy",
+      "command": "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+      "original_log": "final-clippy.log",
+      "bytes": 372,
+      "sha256": "0a98111d5a8308e5ba8e0692a425f2521077165bb3ba4af7199559b506f75e5e",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "rustdoc",
+      "command": "RUSTDOCFLAGS=\"-D warnings\" cargo doc --locked --workspace --all-features --no-deps",
+      "original_log": "rustdoc.log",
+      "bytes": 604,
+      "sha256": "032953f0e0a5f0794f71f7d015bd485115cfb0fd92d55d6d8bd2e91eb70de731",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "source-export fixtures",
+      "command": "python3 scripts/test-source-export.py",
+      "original_log": "source-export-tests.log",
+      "bytes": 123,
+      "sha256": "672be917ac26fe7349d274f20df53d6a7274c15458de22cf17bd0f14552d0b77",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "release-verifier fixtures",
+      "command": "python3 scripts/test-release-verification.py",
+      "original_log": "release-verification-tests.log",
+      "bytes": 106,
+      "sha256": "ff55ca94b6b3b5552322ae80bffcd0351d0a1aa47413561312ebcb5aaacdc534",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "Mach-O normalization fixtures",
+      "command": "python3 scripts/test-macho-normalization.py",
+      "original_log": "macho-tests.log",
+      "bytes": 522,
+      "sha256": "a79e2017a3678ad5044abc57325ce916155d1caeb1af2524f4dac996d443172f",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "executable models",
+      "command": "bash scripts/verify-executable-model.sh",
+      "original_log": "executable-models.log",
+      "bytes": 65,
+      "sha256": "9f637b2a8114d10ef35e1c3ebcdae8d2acdbe639bbc7af1b02375109c16b76dd",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "TLC existing v10 model",
+      "command": "bash scripts/verify-tla-model.sh",
+      "original_log": "tla.log",
+      "bytes": 1821,
+      "sha256": "d95ee4260989b2eb0e12da1e9732b9e40fd3b866237996868b0b4800b91ce69c",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "ProVerif existing v10 model",
+      "command": "bash scripts/verify-proverif-model.sh",
+      "original_log": "proverif.log",
+      "bytes": 286,
+      "sha256": "ee98c3f0a916ae79662e81e9f941e751619a9c75ad0f20e5d180dc64077f342b",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "Miri malformed expiry isolation",
+      "command": "MIRIFLAGS=\"-Zmiri-disable-isolation\" cargo +nightly miri test --locked -p fubix-store --lib malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup",
+      "original_log": "miri-cleanup.log",
+      "bytes": 1572,
+      "sha256": "46577427ed30bcce07c94e7f08386802cecf351709098f21f131a02c5360ee94",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "Miri cursor boundary",
+      "command": "MIRIFLAGS=\"-Zmiri-disable-isolation\" cargo +nightly miri test --locked -p fubix-store --lib cleanup_boundary_survives_removal_and_consistency_repair",
+      "original_log": "miri-boundary.log",
+      "bytes": 1561,
+      "sha256": "0c487ebd3d72f959de420cae7e951a7647a42c82e300f4afc5c2b1d762b71b35",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "canonical WASM",
+      "command": "bash scripts/verify-web-build.sh --update",
+      "original_log": "canonical-wasm.log",
+      "bytes": 19729,
+      "sha256": "19ee5009444f9d000e5a5efa5e31bba1bec1727bf8f3ef5c29dadc5dac091869",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "real browser",
+      "command": "FUBIX_CHROME=/Users/int/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell python3 scripts/test-browser.py",
+      "original_log": "browser-tests.log",
+      "bytes": 2554,
+      "sha256": "445b2850cfa5ebc9a1d5c66e5c2f50204df347c10dcd3d731b697414cfd5dde7",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "real CLI, both Shelf profiles",
+      "command": "python3 scripts/test-cli-compaction.py",
+      "original_log": "cli-compaction-tests.log",
+      "bytes": 600,
+      "sha256": "8da92417726a3dcc8599555dd4caf7074bbb3cb182ecb19c5ce42e8fa3ea2bda",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "two clean releases",
+      "command": "SOURCE_DATE_EPOCH=1788673646 FUBIX_SOURCE_REVISION=6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5 bash scripts/reproducible-build.sh target/latest-verification/release",
+      "original_log": "reproducible-release.log",
+      "bytes": 53264,
+      "sha256": "d8d12ad168bd6f7eb82f695dd4ab9b9cc0fb05a7c833cad816074f6d90ed08e9",
+      "observed_exit_code": 0
+    },
+    {
+      "gate": "final-static-checks.json",
+      "original_log": "final-static-checks.json",
+      "bytes": 9100,
+      "sha256": "388b76cd81d4d4a3c08b381494f54a673d3b4312a0219fdf4a376cec89066978"
+    },
+    {
+      "gate": "intake.json",
+      "original_log": "intake.json",
+      "bytes": 1397,
+      "sha256": "01bdf2a800f16f0c9c4ec5f0a8f95826d79815deaab8223ce8354994d9c359d6"
+    },
+    {
+      "gate": "storage-downgrade.json",
+      "original_log": "storage-downgrade.json",
+      "bytes": 457,
+      "sha256": "eab2e5254c8e72c995c2ff9599d2a194ec9bae8efc573f6824bc37f90706209a"
+    },
+    {
+      "gate": "release-readback.json",
+      "original_log": "release-readback.json",
+      "bytes": 5474,
+      "sha256": "d412e8ed6a1ba074f05a8a1707cf3fe3806914b399cb6c65cdadcf2adcc561f4"
+    }
+  ],
+  "new_evidence_files": {
+    "docs/fubix-latest-remediation.md": {
+      "bytes": 18006,
+      "sha256": "a9b2e6e026bacc29fdc636767602bc31f661247ff6b7ad8756101c6211ac8135"
+    },
+    "docs/security-review/fubix-latest-remediation-verification.txt": {
+      "bytes": 150779,
+      "sha256": "b9c6884a6873f8bd1469c8daae6ebbcc1578f40f0e20b7e0fd77ee2917812181"
+    }
+  },
+  "self_hash_policy": "This manifest does not hash itself. The final source ZIP readback manifest hashes every delivered file, including this one."
+}

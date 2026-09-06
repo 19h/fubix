@@ -1,0 +1,3692 @@
+Fubix latest-review remediation: completed verification evidence
+Recorded: 2026-09-06; platform: macOS/aarch64.
+Implementation revision: ec581a75a505dbd439231a4935d80c866c6e7297.
+Release/source revision: 6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5.
+The release revision adds only README documentation to the implementation.
+This file assembles completed final runs and their observed successful exit states.
+Intermediate failed attempts are not counted as passing checks.
+Miri covers two named engine tests; it does not cover the whole workspace or
+new cryptographic protocol. Its command resolves the installed nightly toolchain;
+the later environment snapshot is included below, not an independent attestation.
+TLC/ProVerif cover the existing v10 models. New compaction/node composition is
+covered by the separate finite Python model and actual native integration tests.
+Build equality is on this native host plus the pinned linux/amd64 WASM builder,
+not a claim that native macOS and native Linux binaries are equal or builds hermetic.
+Raw logs and hashes bind this transcript to bytes, not to a remotely attested runner.
+
+Workspace counts: 27 + 57 + 44 + 284 + 0 + 25 + 0 + 12 + 42 + 28 + 23 = 542.
+
+===== workspace =====
+COMMAND: cargo test --locked --workspace --all-targets --all-features
+LOG_SHA256: c944713929f16e21b5aea4bbd1cae9cd030ee11574371dde18d161e27dd4c979
+OBSERVED_EXIT_CODE: 0
+   Compiling fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+   Compiling fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+   Compiling fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+   Compiling fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.23s
+     Running unittests src/main.rs (target/debug/deps/fubix-47d0d63034645be5)
+
+running 27 tests
+test app::tests::command_line_secrets_are_redacted_from_debug_output ... ok
+test render::tests::a_sigil_is_labelled_as_a_recognition_aid ... ok
+test render::tests::styling_emits_nothing_when_disabled ... ok
+test envelope::tests::a_token_of_one_type_is_not_accepted_as_another ... ok
+test envelope::tests::a_truncated_or_mistyped_token_is_rejected ... ok
+test render::tests::the_recovery_key_is_shown_behind_an_unskippable_warning ... ok
+test render::tests::timestamps_are_labelled_as_claimed_by_their_author ... ok
+test render::tests::the_share_sheet_states_the_residual_risk_and_the_exact_authority ... ok
+test envelope::tests::tokens_round_trip ... ok
+test tests::history_compaction_confirmation_is_explicit ... ok
+test tests::lifetimes_are_bounded_by_the_protocol_maximum ... ok
+test tests::media_kinds_never_default_to_something_renderable ... ok
+test tests::removal_is_described_as_removal_from_the_service ... ok
+test tests::share_tiers_map_to_capability_tiers ... ok
+test envelope::tests::signed_offers_round_trip ... ok
+test tests::the_command_tree_is_well_formed ... ok
+test keyfile::tests::an_existing_shared_parent_is_refused_without_chmod ... ok
+test keyfile::tests::a_symlinked_parent_is_never_used_for_writes ... ok
+test keyfile::tests::an_oversized_key_file_is_rejected_before_decoding ... ok
+test keyfile::tests::unsafe_file_permissions_are_rejected ... ok
+test keyfile::tests::an_unknown_kdf_profile_is_rejected_before_derivation ... ok
+test keyfile::tests::a_malformed_key_file_is_reported_rather_than_guessed ... ok
+test keyfile::tests::key_files_are_owner_only ... ok
+test keyfile::tests::a_wrapped_file_contains_no_recovery_key_material ... ok
+test keyfile::tests::a_key_file_symlink_is_never_followed ... ok
+test keyfile::tests::a_plain_key_file_round_trips ... ok
+test keyfile::tests::a_wrapped_key_file_needs_its_passphrase ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (target/debug/deps/fubix_client-f86fdfae2113122e)
+
+running 57 tests
+test drop::tests::merging_nothing_yields_an_empty_document ... ok
+test drop::tests::merging_disjoint_branches_unions_them ... ok
+test drop::tests::merging_identical_branches_changes_nothing ... ok
+test join::tests::an_empty_batch_completes_immediately ... ok
+test join::tests::results_are_returned_in_input_order ... ok
+test join::tests::every_future_is_polled_on_every_round ... ok
+test local::tests::every_phase_states_what_to_do_about_it ... ok
+test drop::tests::merging_divergent_branches_preserves_both ... ok
+test drop::tests::higher_generation_and_dual_witnesses_do_not_override_exact_ancestry ... ok
+test drop::tests::merging_is_deterministic_regardless_of_branch_order ... ok
+test grants::tests::an_expired_invitation_cannot_be_used ... ok
+test grants::tests::a_grantor_with_no_overlapping_rights_cannot_offer_anything ... ok
+test grants::tests::invitation_fingerprints_differ_and_are_stable ... ok
+test retained_purge_guard::tests::new_retained_drop_purge_fails_closed ... ok
+test shelf::tests::an_ephemeral_shelf_records_nothing ... ok
+test shelf::tests::annotation_and_forgetting_are_local_only ... ok
+test grants::tests::an_offer_for_another_invitation_is_refused ... ok
+test grants::tests::an_offer_is_attenuated_to_the_grantors_own_rights ... ok
+test grants::tests::a_delegate_receives_only_the_named_epochs ... ok
+test grants::tests::a_countersigned_grant_yields_a_working_capability ... ok
+test grants::tests::nested_delegation_completes_the_full_client_flow ... ok
+test shelf::tests::entries_carry_the_real_lifetime ... ok
+test grants::tests::the_post_quantum_suite_completes_the_same_flow ... ok
+test shelf::tests::exports_round_trip_and_fail_closed_on_tampering ... ok
+test shelf::tests::pruning_removes_only_entries_that_cannot_still_exist ... ok
+test shelf::tests::raw_checkpoint_updates_cannot_assert_unproved_forward_ancestry ... ok
+test shelf::tests::read_only_entries_are_recorded ... ok
+test shelf::tests::recovered_catalog_merge_never_downgrades_authority_or_local_metadata ... ok
+test shelf::tests::recovered_equal_generation_checkpoint_fork_is_a_hard_error ... ok
+test shelf::tests::reopening_preserves_annotations_creation_epoch_and_old_slot_work ... ok
+test shelf::tests::slot_authorities_differ_per_slot_and_per_shelf ... ok
+test local::tests::a_shelf_round_trips_through_local_state ... ok
+test shelf::tests::terminal_delete_receipt_survives_export_and_blocks_resurrection ... ok
+test shelf::tests::the_scan_size_is_stated_before_a_scan_begins ... ok
+test local::tests::journal_entries_are_encrypted_at_rest ... ok
+test status::tests::network_rows_name_the_party_the_address_is_hidden_from ... ok
+test status::tests::shelf_and_witness_profiles_state_their_limits ... ok
+test status::tests::the_attribution_row_states_what_a_third_party_can_conclude ... ok
+test status::tests::the_authority_row_states_exactly_what_the_link_can_do ... ok
+test status::tests::the_browser_profile_states_that_it_trusts_the_origin ... ok
+test status::tests::no_row_claims_generic_security ... ok
+test local::tests::shelf_revision_fences_a_stale_read_modify_write ... ok
+test local::tests::journal_phases_only_move_forwards ... ok
+test status::tests::the_content_row_discloses_within_drop_linkability ... ok
+test local::tests::one_writer_lease_spans_every_shared_local_handle ... ok
+test transport::tests::network_profiles_state_what_they_hide ... ok
+test local::tests::accepted_mutation_atomically_anchors_the_exact_successor ... ok
+test status::tests::the_native_profile_still_states_its_limits ... ok
+test status::tests::the_panel_reports_all_eight_properties ... ok
+test transport::tests::an_unusable_proxy_address_is_refused ... ok
+test transport::tests::origins_are_normalised ... ok
+test transport::tests::an_onion_address_requires_a_proxy_and_reports_the_onion_profile ... ok
+test transport::tests::a_clearnet_proxy_reports_the_socks_profile ... ok
+test transport::tests::plain_http_is_permitted_on_loopback ... ok
+test transport::tests::plain_http_is_refused_except_for_onion_addresses ... ok
+test local::tests::the_journal_surfaces_an_interrupted_operation ... ok
+test local::tests::unreadable_shelf_state_fails_closed_and_blocks_writes ... ok
+
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests/protocol.rs (target/debug/deps/protocol-b4afc3ea25021fa8)
+
+running 44 tests
+test a_clean_reader_rejects_a_writer_substituted_genesis ... ok
+test a_read_link_cannot_write ... ok
+test a_drop_round_trips_end_to_end ... ok
+test a_predecessor_recovery_replays_the_exact_signed_cas_bytes ... ok
+test an_interrupted_creation_is_recoverable_from_the_journal ... ok
+test a_fork_is_reported_and_a_merge_preserves_every_branch ... ok
+test a_recovery_fork_preserves_the_pending_mutation ... ok
+test an_exact_successor_finalizes_only_after_valid_available_recovery ... ok
+test a_descendant_finalizes_a_lost_acknowledgement_without_replay ... ok
+test a_rollback_is_detected_only_against_a_local_checkpoint ... ok
+test anchored_repair_rejects_a_withheld_newer_checkpoint_before_signing ... ok
+test destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets ... ok
+test an_invitation_cannot_be_reused_across_drops ... ok
+test a_countersigned_grant_produces_a_working_editor ... ok
+test a_stale_editor_rebases_without_losing_history ... ok
+test controller_repair_also_works_before_the_first_rotation ... ok
+test atomic_history_compaction_retains_a_clean_openable_snapshot ... ok
+test expiry_moves_only_within_the_immutable_boundary ... ok
+test false_acceptance_cannot_anchor_or_clear_an_uncommitted_mutation ... ok
+test compaction_covers_unselected_server_inventory_and_requires_a_journal ... ok
+test multi_batch_purge_plans_are_rejected_at_the_creation_boundary ... ok
+test deleting_removes_every_inventoried_object ... ok
+test edits_form_a_verifiable_chain ... ok
+test hiding_is_append_only_and_reversible ... ok
+test controller_repair_quarantines_prior_history ... ok
+test purge_plans_over_the_server_inventory_bound_fail_before_transmission ... ok
+test delete_commit_with_lost_or_falsified_reply_reconciles_exactly ... ok
+test native_selective_purge_rejection_leaves_local_state_unchanged ... ok
+test delegated_edits_work_in_every_attribution_mode ... ok
+test native_delete_terminal_receipt_is_durable_before_journal_retirement ... ok
+test reconciliation_replays_with_journal_authority_but_returns_caller_authority ... ok
+test post_cutover_visibility_of_old_history_keeps_scoped_links_usable ... ok
+test quarantined_history_requires_a_fresh_controller_import ... ok
+test the_security_panel_reports_this_session ... ok
+test compaction_can_repeat_after_an_authenticated_edit ... ok
+test targeted_purge_is_rejected_before_snapshot_journal_or_removal ... ok
+test rotation_moves_the_content_epoch_forward ... ok
+test unsupported_purge_preserves_history_while_delete_remains_available ... ok
+test patches_and_checkpoints_reconstruct_the_document ... ok
+test compaction_replays_exactly_after_loss_before_or_after_delivery ... ok
+test post_commit_false_rejections_never_discard_the_prepared_journal ... ok
+test compaction_survives_process_abort_before_begin_after_begin_and_after_terminal ... ok
+test a_shelf_recovers_from_the_recovery_key_alone ... ok
+test current_state_links_work_after_more_than_sixty_four_rotations ... ok
+
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.48s
+
+     Running unittests src/lib.rs (target/debug/deps/fubix_proto-c39a48d5d3f538b9)
+
+running 284 tests
+test capability::tests::tiers_follow_the_rights_bitmap ... ok
+test codec::tests::extra_map_entries_are_rejected ... ok
+test capability::tests::non_capability_text_is_rejected ... ok
+test capability::tests::epoch_key_lists_must_be_canonically_ordered ... ok
+test codec::tests::fixed_length_byte_arrays_are_checked ... ok
+test codec::tests::depth_is_released_on_scope_exit ... ok
+test codec::tests::head_arguments_are_minimal ... ok
+test codec::tests::indefinite_lengths_are_rejected ... ok
+test codec::tests::map_keys_must_be_ascending_and_complete ... ok
+test capability::tests::redacted_links_reveal_nothing ... ok
+test capability::tests::a_read_link_carries_no_authorization_material ... ok
+test capability::tests::a_corrupted_link_fails_the_checksum ... ok
+test capability::tests::a_capability_claiming_rights_without_authority_is_rejected ... ok
+test codec::tests::nesting_depth_is_bounded ... ok
+test codec::tests::non_minimal_arguments_are_rejected ... ok
+test codec::tests::optional_fields_round_trip ... ok
+test capability::tests::the_link_path_contains_no_locator ... ok
+test codec::tests::signed_integers_round_trip ... ok
+test codec::tests::trailing_bytes_are_rejected ... ok
+test capability::tests::split_capabilities_require_the_second_channel ... ok
+test capability::tests::scoped_capabilities_cannot_read_epochs_they_were_not_given ... ok
+test capability::tests::a_truncated_link_is_rejected_rather_than_misparsed ... ok
+test capability::tests::a_root_capability_cannot_name_a_different_genesis_authority ... ok
+test compress::tests::empty_input_round_trips ... ok
+test compress::tests::malformed_frames_are_rejected ... ok
+test capability::tests::owner_capability_round_trips_through_a_link ... ok
+test crypto::aead::tests::empty_plaintext_round_trips ... ok
+test crypto::aead::tests::legacy_and_unknown_envelope_versions_are_rejected ... ok
+test compress::tests::compressible_input_round_trips_and_shrinks ... ok
+test crypto::aead::tests::commitment_binds_the_key ... ok
+test crypto::aead::tests::modified_associated_data_is_rejected ... ok
+test crypto::hash::tests::digest_round_trips_through_the_codec ... ok
+test crypto::hash::tests::domain_separation_changes_the_digest ... ok
+test crypto::hash::tests::framing_prevents_concatenation_collisions ... ok
+test crypto::hash::tests::sha256_matches_the_published_test_vector ... ok
+test crypto::aead::tests::wrong_key_is_rejected ... ok
+test crypto::aead::tests::structural_validation_rejects_short_and_legacy_envelopes ... ok
+test crypto::aead::tests::round_trip ... ok
+test crypto::hpke::tests::malformed_keys_are_rejected ... ok
+test crypto::aead::tests::every_seal_uses_a_fresh_nonce ... ok
+test crypto::hpke::tests::registry_code_points_round_trip ... ok
+test compress::tests::incompressible_input_is_stored_rather_than_inflated ... ok
+test crypto::kdf::tests::distinct_labels_produce_distinct_keys ... ok
+test crypto::kdf::tests::rfc_4231_hmac_test_case_2 ... ok
+test crypto::kdf::tests::info_parts_are_concatenated_without_framing ... ok
+test crypto::pow::tests::challenges_and_solutions_round_trip ... ok
+test crypto::pow::tests::leading_zero_bits_counts_correctly ... ok
+test crypto::kdf::tests::rfc_5869_test_case_1 ... ok
+test crypto::aead::tests::truncated_ciphertext_is_rejected ... ok
+test crypto::pow::tests::legacy_attacker_selected_cost_fields_are_rejected ... ok
+test crypto::pow::tests::out_of_range_difficulty_is_rejected_on_decode ... ok
+test crypto::aead::tests::length_accounting_is_exact ... ok
+test crypto::pow::tests::zero_difficulty_is_satisfied_immediately ... ok
+test crypto::random::tests::random_arrays_differ ... ok
+test crypto::pow::tests::a_solution_does_not_transfer_between_challenges ... ok
+test compress::tests::compression_never_expands_the_frame_beyond_one_byte ... ok
+test crypto::random::tests::bounded_random_respects_bound ... ok
+test crypto::sign::tests::keys_and_signatures_round_trip_through_the_codec ... ok
+test crypto::sign::tests::derivation_is_deterministic ... ok
+test ids::tests::a_locator_sized_value_does_not_decode_as_a_grant_id ... ok
+test crypto::sign::tests::weak_public_keys_are_rejected ... ok
+test ids::tests::base32_round_trips_and_is_case_insensitive ... ok
+test crypto::pow::tests::solve_then_verify ... ok
+test ids::tests::identifiers_round_trip_through_the_codec ... ok
+test ids::tests::random_identifiers_are_distinct ... ok
+test ids::tests::short_form_is_a_prefix_of_the_full_form ... ok
+test ids::tests::wrong_length_base32_is_rejected ... ok
+test crypto::sign::tests::a_different_domain_does_not_verify ... ok
+test keys::tests::content_material_does_not_yield_authorization_material ... ok
+test crypto::sign::tests::a_different_key_does_not_verify ... ok
+test keys::tests::device_state_keys_differ_per_persistence_level ... ok
+test crypto::sign::tests::a_different_message_does_not_verify ... ok
+test crypto::sign::tests::sign_and_verify ... ok
+test keys::tests::authority_keys_are_reproducible_from_their_seed ... ok
+test keys::tests::persistence_levels_are_ordered_by_consequence ... ok
+test keys::tests::locators_are_distinct_per_object_and_per_drop ... ok
+test keys::tests::a_different_recovery_key_yields_a_different_hierarchy ... ok
+test keys::tests::drops_share_no_material ... ok
+test keys::tests::epoch_keys_are_independent_across_epochs ... ok
+test labels::tests::every_label_is_version_suffixed ... ok
+test keys::tests::split_secrets_require_both_halves ... ok
+test labels::tests::every_label_is_unique ... ok
+test keys::tests::root_derivation_is_deterministic_and_separated ... ok
+test keys::tests::personas_are_scoped_and_reproducible ... ok
+test objects::catalog::tests::a_descriptor_names_no_shelf ... ok
+test crypto::hpke::tests::keys_round_trip_through_the_codec ... ok
+test objects::authorization::tests::temporary_policy_and_root_laundering_is_rejected ... ok
+test objects::catalog::tests::an_unordered_slot_is_rejected_on_decode ... ok
+test objects::catalog::tests::descriptors_carry_the_real_lifetime_not_a_fabricated_one ... ok
+test objects::authorization::tests::an_editor_signature_cannot_launder_a_controller_only_repair ... ok
+test objects::catalog::tests::pruning_removes_only_expired_entries ... ok
+test objects::catalog::tests::slot_derivation_matches_the_specification_text ... ok
+test objects::catalog::tests::read_only_entries_are_first_class ... ok
+test objects::catalog::tests::slot_mutations_advance_the_generation_and_stay_canonical ... ok
+test objects::catalog::tests::slot_placement_is_deterministic_and_key_dependent ... ok
+test objects::catalog::tests::slots_and_descriptors_round_trip ... ok
+test objects::catalog::tests::the_epoch_grid_matches_the_specified_arithmetic ... ok
+test crypto::hpke::tests::derivation_is_deterministic_and_ikm_dependent ... ok
+test objects::document::tests::a_media_kind_label_on_a_labelless_variant_is_rejected ... ok
+test objects::document::tests::a_non_canonical_patch_is_rejected_on_decode ... ok
+test objects::document::tests::a_patch_only_carries_what_changed ... ok
+test objects::document::tests::an_untitled_document_round_trips ... ok
+test objects::catalog::tests::the_recovery_scan_covers_the_live_window ... ok
+test objects::document::tests::documents_round_trip ... ok
+test objects::document::tests::line_counting_matches_the_editor_status_bar ... ok
+test objects::document::tests::media_kinds_round_trip_and_declare_their_handling ... ok
+test objects::document::tests::patches_round_trip_and_reproduce_the_target_document ... ok
+test objects::document::tests::structural_limits_are_enforced_on_decode_not_only_on_construction ... ok
+test objects::document::tests::text_extraction_refuses_binary_and_invalid_utf8 ... ok
+test objects::document::tests::the_three_title_intents_are_distinguishable ... ok
+test objects::catalog::tests::slot_locators_are_unique_across_the_grid ... ok
+test objects::authorization::tests::revoked_expired_ancestor_revoked_and_stale_policy_proofs_are_rejected ... ok
+test objects::catalog::tests::one_extra_epoch_covers_every_drop_creation_offset ... ok
+test crypto::hpke::tests::round_trip_for_every_kem ... ok
+test objects::grant::tests::a_full_countersigned_grant_verifies_and_delivers_keys ... ok
+test crypto::hpke::tests::tampered_ciphertext_is_rejected ... ok
+test objects::grant::tests::a_grant_requires_the_embedded_invitation_signature ... ok
+test crypto::hpke::tests::a_different_recipient_cannot_open ... ok
+test objects::grant::tests::an_empty_validity_window_is_rejected_on_decode ... ok
+test objects::grant::tests::an_expired_invitation_cannot_install_a_preaccepted_grant ... ok
+test objects::grant::tests::a_parent_without_delegate_rights_cannot_issue ... ok
+test crypto::hpke::tests::mismatched_info_or_aad_is_rejected ... ok
+test objects::grant::tests::acceptance_must_occur_inside_the_grants_validity_window ... ok
+test objects::grant::tests::grant_records_gate_on_time_rights_and_revocation ... ok
+test objects::grant::tests::a_broken_parent_reference_is_rejected ... ok
+test objects::grant::tests::invitation_lifetime_is_bounded ... ok
+test objects::grant::tests::a_tampered_offer_breaks_the_grantor_signature ... ok
+test objects::grant::tests::invitations_verify_and_bind_the_authorization_key ... ok
+test objects::grant::tests::every_grant_structure_round_trips ... ok
+test objects::head::tests::a_grant_may_not_outlive_the_drops_boundary ... ok
+test objects::head::tests::advancing_always_increments_the_generation ... ok
+test objects::head::tests::advancing_restores_canonical_order ... ok
+test objects::head::tests::a_nonzero_epoch_requires_a_cutover ... ok
+test objects::head::tests::authorisation_consults_the_grant_set ... ok
+test node::tests::signed_node_evidence_binds_every_field_and_pinned_identity ... ok
+test objects::catalog::tests::a_full_slot_refuses_rather_than_losing_an_entry ... ok
+test objects::grant::tests::offer_creation_rejects_foreign_scope_and_incoherent_epochs ... ok
+test objects::head::tests::expiry_is_clamped_to_the_immutable_maximum ... ok
+test objects::head::tests::concurrent_heads_are_representable_rather_than_lost ... ok
+test objects::head::tests::the_grant_state_hash_covers_every_record ... ok
+test objects::head::tests::the_initial_head_is_valid_and_round_trips ... ok
+test objects::grant::tests::delegation_cannot_amplify_any_resource_class ... ok
+test objects::head::tests::shortening_a_drop_does_not_strand_its_owner ... ok
+test objects::revision::tests::attribution_modes_state_their_evidentiary_meaning ... ok
+test objects::revision::tests::a_patch_requires_exactly_one_parent ... ok
+test objects::grant::tests::a_grant_without_a_valid_acceptance_is_not_a_grant ... ok
+test objects::revision::tests::dag_shape_is_reported_correctly ... ok
+test objects::revision::tests::group_tags_verify_only_under_the_right_epoch_key ... ok
+test objects::head::tests::structural_limits_are_enforced ... ok
+test objects::revision::tests::parent_sets_must_be_canonically_ordered ... ok
+test objects::revision::tests::attribution_modes_do_not_substitute_for_one_another ... ok
+test objects::revision::tests::sealing_refuses_private_topology_that_disagrees_with_the_public_envelope ... ok
+test objects::revision::tests::audit_signatures_verify_and_are_persona_bound ... ok
+test objects::revision::tests::the_semantic_hash_is_independent_of_the_private_attestation ... ok
+test objects::tests::a_different_epoch_header_fails_authentication ... ok
+test objects::revision::tests::revisions_round_trip_for_every_mode ... ok
+test objects::grant::tests::the_capability_envelope_is_bound_to_the_offer_policy ... ok
+test objects::revision::tests::a_valid_signature_by_an_arbitrary_persona_is_not_grant_authority ... ok
+test objects::tests::a_replayed_generation_fails_authentication ... ok
+test objects::tests::a_wrong_kind_is_refused_before_decryption ... ok
+test objects::tests::a_wrong_locator_fails_authentication ... ok
+test objects::tests::object_kinds_round_trip_and_declare_mutability ... ok
+test objects::grant::tests::grant_evidence_cannot_be_dated_after_server_verification ... ok
+test objects::head::tests::witness_checkpoints_verify_and_round_trip ... ok
+test objects::revision::tests::every_body_field_is_covered_by_the_signature ... ok
+test objects::grant::tests::delegation_cannot_amplify_rights ... ok
+test objects::tests::sealed_objects_round_trip_through_the_codec ... ok
+test objects::tests::the_floor_prevents_a_visible_shrink ... ok
+test objects::tests::v10_rejects_the_pre_v10_child_epoch_substitution_shape ... ok
+test objects::tests::stored_length_reveals_only_the_class ... ok
+test objects::transition::tests::arbitrary_authorized_pointer_messages_are_rejected ... ok
+test objects::transition::tests::exact_revision_relations_round_trip ... ok
+test objects::transition::tests::the_maximum_tip_state_has_a_valid_merge_and_rotation ... ok
+test objects::tests::seal_and_open_round_trip ... ok
+test objects::visibility::tests::a_broken_chain_is_rejected ... ok
+test objects::visibility::tests::a_tampered_event_does_not_verify ... ok
+test keys::tests::passphrase_wrapping_is_deterministic_and_salt_dependent ... ok
+test objects::visibility::tests::audiences_control_who_sees_a_hidden_revision_listed ... ok
+test objects::visibility::tests::an_unknown_audience_is_rejected_on_decode ... ok
+test objects::visibility::tests::group_tags_require_the_correct_epoch_key ... ok
+test objects::visibility::tests::events_round_trip_and_verify ... ok
+test objects::visibility::tests::a_valid_visibility_signature_is_not_grant_authority ... ok
+test objects::tests::head_manifests_are_scope_change_and_binding_sensitive ... ok
+test objects::visibility::tests::replay_records_the_audience_of_the_last_hide ... ok
+test padding::tests::an_inconsistent_length_prefix_is_rejected ... ok
+test padding::tests::every_class_boundary_is_stable_from_both_sides ... ok
+test padding::tests::non_zero_padding_is_rejected ... ok
+test padding::tests::oversized_payloads_are_refused ... ok
+test padding::tests::padding_hides_length_within_a_class ... ok
+test objects::visibility::tests::hide_then_restore_leaves_both_events_in_the_chain ... ok
+test padding::tests::padme_overhead_stays_under_twelve_percent ... ok
+test padding::tests::power_of_two_classes_match_the_specified_table ... ok
+test padding::tests::a_floor_prevents_the_class_from_shrinking ... ok
+test padding::tests::profiles_round_trip ... ok
+test padding::tests::padme_is_never_worse_than_power_of_two ... ok
+test recovery::tests::a_foreign_prefix_is_rejected ... ok
+test recovery::tests::a_plain_bech32_checksum_is_not_accepted_for_bech32m ... ok
+test recovery::tests::an_unknown_version_is_rejected_rather_than_guessed ... ok
+test recovery::tests::decoding_tolerates_case_whitespace_and_grouping ... ok
+test recovery::tests::duplicate_or_zero_index_shares_are_rejected ... ok
+test recovery::tests::encoding_round_trips_and_has_the_documented_shape ... ok
+test crypto::aead::tests::every_single_bit_flip_is_detected ... ok
+test recovery::tests::fingerprints_are_stable_and_key_dependent ... ok
+test recovery::tests::fewer_than_threshold_shares_are_rejected ... ok
+test recovery::tests::galois_field_arithmetic_is_consistent ... ok
+test recovery::tests::share_parameters_are_validated ... ok
+test recovery::tests::shares_from_different_splits_are_rejected ... ok
+test recovery::tests::share_lines_cannot_be_substituted_or_mixed ... ok
+test rights::tests::all_presets_are_canonical ... ok
+test recovery::tests::shares_round_trip_through_their_encoding ... ok
+test rights::tests::an_editor_cannot_manage_grants_or_delete ... ok
+test rights::tests::canonical_bitmaps_round_trip ... ok
+test rights::tests::display_lists_rights_in_bit_order ... ok
+test rights::tests::non_canonical_bitmaps_are_rejected_on_decode ... ok
+test rights::tests::normalization_closes_implications_and_is_idempotent ... ok
+test rights::tests::tiers_are_strictly_ordered ... ok
+test rights::tests::unknown_bits_are_rejected ... ok
+test sigil::tests::ascii_art_has_one_line_per_row ... ok
+test objects::grant::tests::the_post_quantum_suite_delivers_the_same_grant ... ok
+test rights::tests::attenuation_is_monotone_and_never_amplifies ... ok
+test recovery::tests::any_threshold_subset_reconstructs_the_secret ... ok
+test objects::tests::historical_head_cells_cannot_be_spliced_into_a_new_generation ... ok
+test sigil::tests::identicons_are_horizontally_mirrored ... ok
+test sigil::tests::renderings_have_their_documented_shapes ... ok
+test sigil::tests::the_seed_matches_the_specified_derivation ... ok
+test sigil::tests::word_lists_are_alphabetically_ordered ... ok
+test objects::tests::resealing_refuses_a_transition_that_changes_two_semantic_cells ... ok
+test suite::tests::a_version_from_another_protocol_is_rejected ... ok
+test suite::tests::code_points_round_trip ... ok
+test sigil::tests::word_lists_have_no_duplicates ... ok
+test suite::tests::hybrid_selects_the_post_quantum_kem ... ok
+test suite::tests::unknown_suites_are_rejected_rather_than_ignored ... ok
+test suite::tests::versions_round_trip ... ok
+test time::tests::a_tampered_boundary_fails_restoration ... ok
+test time::tests::an_expiry_in_the_past_is_refused_rather_than_clamped ... ok
+test time::tests::arbitrary_buckets_truncate ... ok
+test time::tests::coarsening_truncates_and_is_idempotent ... ok
+test sigil::tests::sigils_are_deterministic_and_persona_dependent ... ok
+test time::tests::durations_render_readably ... ok
+test time::tests::max_lifetime_matches_the_specified_second_count ... ok
+test time::tests::repeated_edits_never_extend_the_absolute_maximum ... ok
+test time::tests::time_arithmetic_saturates_rather_than_wrapping ... ok
+test time::tests::timestamps_round_trip_through_the_codec ... ok
+test wire::tests::a_foreign_protocol_version_is_rejected ... ok
+test wire::tests::endpoints_are_constant_and_contain_no_identifier ... ok
+test wire::tests::destructive_receipts_require_exact_identity_and_complete_accounting ... ok
+test wire::tests::framing_pads_requests_and_responses ... ok
+test wire::tests::operations_require_the_matching_rights ... ok
+test wire::tests::quota_messages_round_trip ... ok
+test wire::tests::a_request_carries_no_private_material ... ok
+test wire::tests::server_authorities_gate_on_time_rights_and_revocation ... ok
+test wire::tests::the_purge_body_covers_the_target_list ... ok
+test wire::tests::the_unavailable_response_carries_nothing ... ok
+test objects::tests::every_head_cell_is_authenticated_independently ... ok
+test witness::tests::a_rewritten_history_fails_consistency ... ok
+test witness::tests::a_forged_consistency_proof_is_rejected ... ok
+test witness::tests::a_shrinking_log_is_rejected ... ok
+test witness::tests::a_single_entry_log_roots_at_its_leaf ... ok
+test wire::tests::every_wire_structure_round_trips ... ok
+test witness::tests::a_truncated_or_extended_proof_is_rejected ... ok
+test witness::tests::an_inclusion_proof_does_not_verify_for_a_different_entry ... ok
+test objects::tests::a_head_transition_replaces_exactly_one_ciphertext_cell ... ok
+test sigil::tests::colours_stay_within_a_legible_lightness_band ... ok
+test wire::tests::signed_requests_verify_and_bind_every_field ... ok
+test witness::tests::leaves_and_nodes_are_domain_separated ... ok
+test witness::tests::oversized_proofs_are_refused_before_any_hashing ... ok
+test witness::tests::hardened_policy_requires_distinct_multi_operator_quorum ... ok
+test witness::tests::the_split_point_is_the_largest_power_of_two_below_n ... ok
+test witness::tests::historical_roots_match_a_freshly_built_log ... ok
+test witness::tests::signed_tree_heads_verify_and_round_trip ... ok
+test witness::tests::gossiped_same_key_split_roots_are_detected ... ok
+test witness::tests::witness_rotation_requires_both_keys_and_a_trusted_release ... ok
+test keys::tests::passphrase_normalisation_is_nfkd ... ok
+test sigil::tests::identicons_are_not_degenerate ... ok
+test objects::tests::witness_receipts_bind_the_exact_predecessor_manifest ... ok
+test objects::tests::rotation_cutovers_bind_the_exact_predecessor_and_snapshot ... ok
+test objects::tests::independently_encrypted_head_cells_round_trip ... ok
+test sigil::tests::distinct_personas_mostly_produce_distinct_labels ... ok
+test recovery::tests::every_single_character_substitution_is_detected ... ok
+test padding::tests::round_trip_for_representative_lengths ... ok
+test witness::tests::inclusion_proofs_verify_for_every_entry_of_every_size ... ok
+test witness::tests::consistency_proofs_verify_for_every_pair_of_sizes ... ok
+test compress::tests::a_decompression_bomb_is_refused ... ok
+test crypto::aead::tests::repeated_mutable_state_seals_never_reuse_a_nonce ... ok
+
+test result: ok. 284 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running unittests examples/admission-benchmark.rs (target/debug/examples/admission_benchmark-015045e2d9040b68)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/fubix_server-e35ffbb0a752e6e5)
+
+running 25 tests
+test admission::tests::an_open_deployment_admits_everything ... ok
+test config::tests::defaults_are_valid ... ok
+test admission::tests::a_missing_admission_yields_a_challenge ... ok
+test config::tests::public_listeners_are_blocked_even_with_a_stronger_puzzle ... ok
+test admission::tests::larger_payloads_receive_distinct_more_expensive_challenges ... ok
+test config::tests::configurations_that_cannot_deliver_are_refused ... ok
+test admission::tests::a_client_cannot_choose_a_cheaper_puzzle ... ok
+test admission::tests::a_forged_seed_is_not_accepted ... ok
+test admission::tests::a_solution_does_not_transfer_between_payload_sizes ... ok
+test admission::tests::an_unsolved_challenge_is_refused_rather_than_reissued ... ok
+test admission::tests::a_solved_challenge_is_admitted ... ok
+test admission::tests::a_client_cannot_substitute_any_other_difficulty ... ok
+test security::tests::the_shell_may_compile_webassembly_and_nothing_more ... ok
+test security::tests::api_responses_are_never_cached_and_never_rendered ... ok
+test admission::tests::a_solution_survives_a_bucket_boundary_but_not_two ... ok
+test security::tests::the_shell_policy_denies_everything_it_does_not_name ... ok
+test security::tests::no_policy_permits_inline_code_or_javascript_eval ... ok
+test security::tests::every_response_suppresses_the_referrer ... ok
+test security::tests::signed_release_header_inventory_matches_the_server ... ok
+test shell::tests::only_known_extensions_are_served ... ok
+test shell::tests::ordinary_paths_are_accepted_unchanged ... ok
+test shell::tests::traversal_and_hidden_files_are_rejected ... ok
+test admission::tests::a_solution_does_not_transfer_to_another_object ... ok
+test config::tests::unknown_keys_are_refused_rather_than_ignored ... ok
+test config::tests::defaults_round_trip_through_toml ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/fubixd-4f3f42adae8169b1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/service.rs (target/debug/deps/service-696c3cba571f863d)
+
+running 12 tests
+test a_non_durable_configuration_refuses_to_start ... ok
+test an_admission_solution_admits_exactly_one_object ... ok
+test the_shell_serves_only_known_assets ... ok
+test malformed_frames_are_rejected_without_touching_storage ... ok
+test without_a_shell_only_the_api_exists ... ok
+test oversized_bodies_are_refused_by_the_transport ... ok
+test state_shares_one_store ... ok
+test responses_carry_the_hardening_headers ... ok
+test an_authorized_client_receives_a_specific_conflict ... ok
+test denials_are_indistinguishable_in_status_content_and_length ... ok
+test the_service_answers_on_a_real_socket ... ok
+test a_drop_can_be_created_read_updated_and_deleted ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running unittests src/lib.rs (target/debug/deps/fubix_store-0d1ace9ab06bd1e8)
+
+running 42 tests
+test engine::tests::authorization_proof_budget_matches_the_clean_client_boundary ... ok
+test engine::tests::honest_store_rejects_a_stale_child_after_epoch_rotation ... ok
+test engine::tests::delegated_quota_exhaustion_preserves_controller_repair_capacity ... ok
+test engine::tests::nested_grants_share_their_top_level_resource_budget ... ok
+test engine::tests::one_grant_cannot_hold_unbounded_pending_permits ... ok
+test command::tests::idempotency_commitments_cover_every_command_and_request_field ... ok
+test engine::tests::bounded_collection_waits_after_a_complete_all_frozen_sweep ... ok
+test engine::tests::an_expired_locator_collision_fences_only_the_authorizing_anchor ... ok
+test engine::tests::consistency_checker_repairs_purge_relations_and_stale_cursors ... ok
+test engine::tests::expired_unconfirmed_child_is_fenced_before_inventory_retirement ... ok
+test engine::tests::a_non_v10_schema_marker_is_rejected ... ok
+test engine::tests::collection_never_tears_down_a_frozen_anchor ... ok
+test engine::tests::cleanup_boundary_survives_removal_and_consistency_repair ... ok
+test engine::tests::frozen_anchor_rejects_every_head_mutation_class ... ok
+test engine::tests::deletion_fences_an_inflight_child_locator ... ok
+test engine::tests::purge_progress_validation_rejects_malformed_cursors_and_manifests ... ok
+test engine::tests::malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup ... ok
+test engine::tests::semantic_child_must_match_the_head_observed_by_its_permit ... ok
+test engine::tests::head_expiry_clears_its_authoritative_child_inventory ... ok
+test engine::tests::cleanup_sweep_revisits_insertions_behind_the_boundary ... ok
+test engine::tests::bounded_collection_rotates_past_a_frozen_expiry_prefix ... ok
+test engine::tests::one_semantic_child_has_only_one_active_transition_reservation ... ok
+test record::tests::a_tampered_boundary_yields_no_lifetime ... ok
+test engine::tests::populated_unmarked_stores_are_not_reinterpreted_as_v10 ... ok
+test record::tests::expiry_is_evaluated_at_the_boundary_instant ... ok
+test record::tests::outcomes_map_onto_wire_responses ... ok
+test record::tests::records_round_trip ... ok
+test engine::tests::version_one_terminal_rows_are_requeued_for_evidence_migration ... ok
+test record::tests::tombstones_and_outcomes_round_trip ... ok
+test engine::tests::repair_buries_metadata_whose_payload_is_missing ... ok
+test engine::tests::purge_cleanup_storage_errors_remain_transaction_fatal ... ok
+test engine::tests::terminal_evidence_decouples_cleanup_from_unrelated_pending_work ... ok
+test engine::tests::repair_atomically_quarantines_every_prior_lineage_permit ... ok
+test engine::tests::frozen_purge_replays_target_disposition_after_cursor_lag ... ok
+test engine::tests::version_two_upgrades_node_policy_without_resetting_work_boundaries ... ok
+test node::tests::legacy_terminal_intake_is_exact_and_cannot_authorize_new_unsigned_evidence ... ok
+test node::tests::a_missing_membership_cannot_reopen_legacy_intake ... ok
+test node::tests::exact_signed_partitions_reject_substitution_omission_duplicates_and_stale_progress ... ok
+test node::tests::persisted_terminal_signature_refuses_unsigned_wrong_key_and_tampered_receipts ... ok
+test store::tests::collect_commits_terminal_cleanup_before_reporting_a_poisoned_row ... ok
+test node::tests::node_identities_survive_restart_and_refuse_silent_key_replacement ... ok
+test engine::tests::poisoned_cleanup_cursor_commits_and_wraps_across_all_schedules ... ok
+
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.16s
+
+     Running tests/invariants.rs (target/debug/deps/invariants-a3844e2e14fca097)
+
+running 28 tests
+test clear_object_metadata_cannot_disagree_with_the_sealed_header ... ok
+test a_payload_that_does_not_match_its_signature_is_refused ... ok
+test a_tombstone_blocks_locator_reuse_until_the_original_boundary ... ok
+test an_expired_object_cannot_be_mutated_or_recreated ... ok
+test an_edit_cannot_replace_a_second_encrypted_head_cell ... ok
+test collection_is_bounded_and_leaves_tombstones ... ok
+test a_replayed_request_is_idempotent ... ok
+test a_signed_operation_label_cannot_modify_another_head_cell ... ok
+test create_then_fetch_round_trips ... ok
+test concurrent_writes_share_durable_commits ... ok
+test anchored_children_cannot_self_register_or_use_stale_head_authority ... ok
+test genesis_rejects_a_preseeded_delegator_authority ... ok
+test invalid_configurations_are_refused ... ok
+test a_healthy_store_reports_consistency ... ok
+test genesis_rejects_a_preseeded_nested_authority_subtree ... ok
+test genesis_rejects_preseeded_editor_and_reader_authorities ... ok
+test immutable_objects_cannot_be_replaced ... ok
+test every_denial_is_the_same_answer ... ok
+test repeated_edits_never_extend_the_absolute_maximum ... ok
+test replacement_authorities_cannot_be_substituted_after_signing ... ok
+test concurrent_editors_never_silently_lose_a_write ... ok
+test direct_retained_purge_is_fail_closed_without_blocking_delete ... ok
+test accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete ... ok
+test shortening_head_expiry_atomically_gates_existing_children ... ok
+test genesis_rejects_a_preseeded_purge_authority ... ok
+test nonce_reuse_cannot_cross_objects_shards_or_tenants ... ok
+test a_killed_process_loses_nothing_it_reported_durable ... ok
+test objects_distribute_across_shards ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+
+     Running unittests src/lib.rs (target/debug/deps/fubix_web-138d901309a66342)
+
+running 23 tests
+test abi::tests::an_unknown_media_kind_is_refused ... ok
+test abi::tests::a_document_is_built_across_calls_and_consumed_once ... ok
+test abi::tests::the_honesty_statement_is_always_available ... ok
+test abi::tests::oversized_and_null_inputs_are_refused ... ok
+test abi::tests::buffers_round_trip_without_leaking_length ... ok
+test driver::tests::a_future_that_makes_no_request_finishes_in_one_step ... ok
+test driver::tests::a_stall_without_a_request_is_reported ... ok
+test abi::tests::operations_against_a_missing_engine_fail_rather_than_panic ... ok
+test driver::tests::a_batch_is_handed_out_together_and_answered_in_any_order ... ok
+test driver::tests::a_transport_error_propagates_to_the_operation ... ok
+test driver::tests::one_request_is_handed_out_and_its_response_resumes_the_future ... ok
+test driver::tests::several_requests_are_handed_out_in_order ... ok
+test abi::tests::an_engine_reports_its_identity_state ... ok
+test json::tests::hostile_strings_cannot_escape_their_quotes ... ok
+test json::tests::objects_and_arrays_nest ... ok
+test json::tests::optional_and_binary_fields_are_written ... ok
+test json::tests::unicode_passes_through_unchanged ... ok
+test engine::tests::history_uses_each_audit_revision_sigil_and_none_in_unattributed_mode ... ok
+test abi::tests::a_capability_query_needs_no_network ... ok
+test abi::tests::a_sealed_shelf_round_trips_through_the_host ... ok
+test engine::tests::browser_mutation_waits_for_pending_then_shelf_then_clear_acknowledgements ... ok
+test engine::tests::failed_browser_persistence_acknowledgements_leave_recoverable_state ... ok
+test engine::tests::browser_delete_anchors_terminal_receipt_before_retiring_its_journal ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+
+===== clippy =====
+COMMAND: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+LOG_SHA256: 0a98111d5a8308e5ba8e0692a425f2521077165bb3ba4af7199559b506f75e5e
+OBSERVED_EXIT_CODE: 0
+    Checking fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+    Checking fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+    Checking fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+    Checking fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.67s
+
+
+===== rustdoc =====
+COMMAND: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
+LOG_SHA256: 032953f0e0a5f0794f71f7d015bd485115cfb0fd92d55d6d8bd2e91eb70de731
+OBSERVED_EXIT_CODE: 0
+    Checking fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+ Documenting fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+ Documenting fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+ Documenting fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+ Documenting fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+    Checking fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.30s
+   Generated /Users/int/dev/fubix/target/doc/fubix/index.html and 6 other files
+
+
+===== source-export fixtures =====
+COMMAND: python3 scripts/test-source-export.py
+LOG_SHA256: 672be917ac26fe7349d274f20df53d6a7274c15458de22cf17bd0f14552d0b77
+OBSERVED_EXIT_CODE: 0
+.......................
+----------------------------------------------------------------------
+Ran 23 tests in 10.131s
+
+OK
+
+
+===== release-verifier fixtures =====
+COMMAND: python3 scripts/test-release-verification.py
+LOG_SHA256: ff55ca94b6b3b5552322ae80bffcd0351d0a1aa47413561312ebcb5aaacdc534
+OBSERVED_EXIT_CODE: 0
+........
+----------------------------------------------------------------------
+Ran 8 tests in 1.361s
+
+OK
+
+
+===== Mach-O normalization fixtures =====
+COMMAND: python3 scripts/test-macho-normalization.py
+LOG_SHA256: a79e2017a3678ad5044abc57325ce916155d1caeb1af2524f4dac996d443172f
+OBSERVED_EXIT_CODE: 0
+./var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmpic77mksv/first/fixture: replacing existing signature
+/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmpic77mksv/first/fixture: replacing existing signature
+/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmpic77mksv/second/fixture: replacing existing signature
+/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmpic77mksv/second/fixture: replacing existing signature
+.
+----------------------------------------------------------------------
+Ran 2 tests in 0.463s
+
+OK
+
+
+===== executable models =====
+COMMAND: bash scripts/verify-executable-model.sh
+LOG_SHA256: 9f637b2a8114d10ef35e1c3ebcdae8d2acdbe639bbc7af1b02375109c16b76dd
+OBSERVED_EXIT_CODE: 0
+Protocol v10 executable model outputs match the checked evidence
+
+
+===== TLC existing v10 model =====
+COMMAND: bash scripts/verify-tla-model.sh
+LOG_SHA256: d95ee4260989b2eb0e12da1e9732b9e40fd3b866237996868b0b4800b91ce69c
+OBSERVED_EXIT_CODE: 0
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 13 and seed -1026075914875342334 with 1 worker on 16 cores with 27300MB heap and 64MB offheap memory [pid: 46036] (Mac OS X 27.0 aarch64, Oracle Corporation 25.0.3 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /Users/int/dev/fubix/formal/FubixV10.tla
+Parsing file /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/Naturals.tla
+Parsing file /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/FiniteSets.tla
+Parsing file /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/TLC.tla
+Parsing file /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/Sequences.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module FubixV10
+Starting... (2026-09-06 07:24:43)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-09-06 07:24:44.
+Progress(12) at 2026-09-06 07:24:47: 2,274,177 states generated (2,274,177 s/min), 235,390 distinct states found (235,390 ds/min), 70,851 states left on queue.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 5.5E-7
+  based on the actual fingerprints:  val = 9.8E-7
+12336121 states generated, 894648 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 23.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 14 and the 95th percentile is 4).
+Finished in 15s at (2026-09-06 07:24:59)
+TLC 1.7.4: protocol v10 safety output matches the checked evidence
+
+
+===== ProVerif existing v10 model =====
+COMMAND: bash scripts/verify-proverif-model.sh
+LOG_SHA256: ee98c3f0a916ae79662e81e9f941e751619a9c75ad0f20e5d180dc64077f342b
+OBSERVED_EXIT_CODE: 0
+/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.xsFuNRJedf/proverif2.05.tar.gz: OK
+debconf: delaying package configuration, since apt-utils is not installed
+10 shift/reduce conflicts.
+151 shift/reduce conflicts.
+ProVerif 2.05: all v10 authorization correspondence queries are true
+
+
+===== Miri malformed expiry isolation =====
+COMMAND: MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p fubix-store --lib malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup
+LOG_SHA256: 46577427ed30bcce07c94e7f08386802cecf351709098f21f131a02c5360ee94
+OBSERVED_EXIT_CODE: 0
+warning: unused workspace dependency `arc-swap`
+  --> Cargo.toml:76:1
+   |
+76 | arc-swap = "1.9"
+   | ^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `arc-swap`
+warning: unused workspace dependency `hyper`
+  --> Cargo.toml:55:1
+   |
+55 | hyper = { version = "1.11", default-features = false }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `hyper`
+warning: unused workspace dependency `hyper-util`
+  --> Cargo.toml:56:1
+   |
+56 | hyper-util = { version = "0.1", default-features = false }
+   | ^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `hyper-util`
+warning: unused workspace dependency `parking_lot`
+  --> Cargo.toml:75:1
+   |
+75 | parking_lot = "0.12"
+   | ^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `parking_lot`
+warning: unused workspace dependency `tokio-util`
+  --> Cargo.toml:51:1
+   |
+51 | tokio-util = { version = "0.7", default-features = false }
+   | ^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `tokio-util`
+warning: workspace (manifest) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (target/miri/aarch64-apple-darwin/debug/build/fubix-store/3d91a6085dd5814e/out/fubix_store-3d91a6085dd5814e)
+
+running 1 test
+test engine::tests::malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 16.58s
+
+
+
+===== Miri cursor boundary =====
+COMMAND: MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p fubix-store --lib cleanup_boundary_survives_removal_and_consistency_repair
+LOG_SHA256: 0c487ebd3d72f959de420cae7e951a7647a42c82e300f4afc5c2b1d762b71b35
+OBSERVED_EXIT_CODE: 0
+warning: unused workspace dependency `arc-swap`
+  --> Cargo.toml:76:1
+   |
+76 | arc-swap = "1.9"
+   | ^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `arc-swap`
+warning: unused workspace dependency `hyper`
+  --> Cargo.toml:55:1
+   |
+55 | hyper = { version = "1.11", default-features = false }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `hyper`
+warning: unused workspace dependency `hyper-util`
+  --> Cargo.toml:56:1
+   |
+56 | hyper-util = { version = "0.1", default-features = false }
+   | ^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `hyper-util`
+warning: unused workspace dependency `parking_lot`
+  --> Cargo.toml:75:1
+   |
+75 | parking_lot = "0.12"
+   | ^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `parking_lot`
+warning: unused workspace dependency `tokio-util`
+  --> Cargo.toml:51:1
+   |
+51 | tokio-util = { version = "0.7", default-features = false }
+   | ^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `tokio-util`
+warning: workspace (manifest) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running unittests src/lib.rs (target/miri/aarch64-apple-darwin/debug/build/fubix-store/3d91a6085dd5814e/out/fubix_store-3d91a6085dd5814e)
+
+running 1 test
+test engine::tests::cleanup_boundary_survives_removal_and_consistency_repair ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 20.61s
+
+
+
+===== canonical WASM =====
+COMMAND: bash scripts/verify-web-build.sh --update
+LOG_SHA256: 19ee5009444f9d000e5a5efa5e31bba1bec1727bf8f3ef5c29dadc5dac091869
+OBSERVED_EXIT_CODE: 0
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded adler2 v2.0.1
+  Downloaded block-buffer v0.12.1
+  Downloaded arrayvec v0.7.8
+  Downloaded cfg-if v1.0.4
+  Downloaded cfg_aliases v0.2.2
+  Downloaded atomic-waker v1.1.2
+  Downloaded rustc_version v0.4.1
+  Downloaded inout v0.2.2
+  Downloaded http-body v1.1.0
+  Downloaded fnv v1.0.7
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded dunce v1.0.5
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded futures-task v0.3.34
+  Downloaded itoa v1.0.18
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded rustc-hash v2.1.3
+  Downloaded idna_adapter v1.2.2
+  Downloaded form_urlencoded v1.2.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded openssl-probe v0.2.1
+  Downloaded equivalent v1.0.2
+  Downloaded universal-hash v0.6.1
+  Downloaded tower-service v0.3.3
+  Downloaded signature v3.0.0
+  Downloaded rand_pcg v0.10.2
+  Downloaded potential_utf v0.1.6
+  Downloaded hyper-rustls v0.27.9
+  Downloaded futures-sink v0.3.34
+  Downloaded fs_extra v1.3.0
+  Downloaded displaydoc v0.2.7
+  Downloaded turboshake v0.7.1
+  Downloaded subtle v2.6.1
+  Downloaded aead v0.6.1
+  Downloaded data-encoding v2.11.1
+  Downloaded crypto-common v0.2.2
+  Downloaded constant_time_eq v0.4.2
+  Downloaded try-lock v0.2.5
+  Downloaded cmov v0.5.4
+  Downloaded cmake v0.1.58
+  Downloaded cipher v0.5.2
+  Downloaded base64ct v1.8.3
+  Downloaded autocfg v1.5.1
+  Downloaded pkg-config v0.3.34
+  Downloaded percent-encoding v2.3.2
+  Downloaded password-hash v0.6.1
+  Downloaded module-lattice v0.2.3
+  Downloaded mime v0.3.17
+  Downloaded lru-slab v0.1.2
+  Downloaded kem v0.3.0
+  Downloaded keccak v0.2.2
+  Downloaded jobserver v0.1.35
+  Downloaded untrusted v0.9.0
+  Downloaded ipnet v2.12.1
+  Downloaded http-body-util v0.1.5
+  Downloaded futures-core v0.3.34
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded ed25519 v3.0.0
+  Downloaded phc v0.6.1
+  Downloaded digest v0.11.3
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded chacha20 v0.10.2
+  Downloaded argon2 v0.6.0
+  Downloaded ctutils v0.4.2
+  Downloaded sync_wrapper v1.0.2
+  Downloaded hmac v0.13.0
+  Downloaded ml-kem v0.3.2
+  Downloaded litemap v0.8.3
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded httparse v1.10.1
+  Downloaded zerofrom v0.1.8
+  Downloaded hybrid-array v0.4.14
+  Downloaded pkcs8 v0.11.0
+  Downloaded once_cell v1.21.4
+  Downloaded blake2 v0.11.0
+  Downloaded pin-project-lite v0.2.17
+  Downloaded futures-channel v0.3.34
+  Downloaded getrandom v0.2.17
+  Downloaded bitflags v2.13.1
+  Downloaded want v0.3.1
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded const-oid v0.10.2
+  Downloaded tower-layer v0.3.3
+  Downloaded num-traits v0.2.19
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded bech32 v0.12.0
+  Downloaded tokio-macros v2.7.2
+  Downloaded base64 v0.22.1
+  Downloaded miniz_oxide v0.9.1
+  Downloaded icu_provider v2.3.1
+  Downloaded getrandom v0.4.3
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded zeroize_derive v1.5.0
+  Downloaded log v0.4.34
+  Downloaded bytes v1.12.1
+  Downloaded icu_locale_core v2.3.0
+  Downloaded sponge-cursor v0.1.0
+  Downloaded shlex v2.0.1
+  Downloaded icu_collections v2.3.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded cc v1.4.4
+  Downloaded mio v1.2.2
+  Downloaded bumpalo v3.20.3
+  Downloaded thiserror v2.0.20
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded thiserror-impl v2.0.20
+  Downloaded slab v0.4.12
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded js-sys v0.3.104
+  Downloaded indexmap v2.14.0
+  Downloaded yoke-derive v0.8.2
+  Downloaded zerovec-derive v0.11.6
+  Downloaded icu_properties v2.3.0
+  Downloaded tinystr v0.8.4
+  Downloaded hyper-util v0.1.20
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded http v1.5.0
+  Downloaded web-time v1.1.0
+  Downloaded rand_core v0.10.1
+  Downloaded zeroize v1.9.0
+  Downloaded der v0.8.1
+  Downloaded quinn-udp v0.5.15
+  Downloaded synstructure v0.13.2
+  Downloaded rustversion v1.0.23
+  Downloaded idna v1.1.0
+  Downloaded hashbrown v0.17.1
+  Downloaded spki v0.8.0
+  Downloaded icu_properties_data v2.3.0
+  Downloaded h2 v0.4.19
+  Downloaded hkdf v0.13.0
+  Downloaded futures-util v0.3.34
+  Downloaded hyper v1.11.0
+  Downloaded x-wing v0.1.0
+  Downloaded writeable v0.6.4
+  Downloaded semver v1.0.28
+  Downloaded blake3 v1.8.7
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded tokio-rustls v0.26.4
+  Downloaded quote v1.0.47
+  Downloaded yoke v0.8.3
+  Downloaded poly1305 v0.9.1
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded sha2 v0.11.0
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded serde_core v1.0.229
+  Downloaded tinyvec v1.12.0
+  Downloaded unicode-ident v1.0.24
+  Downloaded tracing-attributes v0.1.31
+  Downloaded socket2 v0.6.5
+  Downloaded icu_normalizer v2.3.0
+  Downloaded smallvec v1.15.2
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded libc v0.2.189
+  Downloaded tracing-core v0.1.36
+  Downloaded url v2.5.8
+  Downloaded serde v1.0.229
+  Downloaded quinn v0.11.11
+  Downloaded zerotrie v0.2.5
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded encoding_rs v0.8.35
+  Downloaded x25519-dalek v3.0.0
+  Downloaded rustls-webpki v0.103.15
+  Downloaded typenum v1.20.1
+  Downloaded rand v0.10.2
+  Downloaded hpke v0.14.0
+  Downloaded tower v0.5.3
+  Downloaded unicode-normalization v0.1.25
+  Downloaded zerovec v0.11.8
+  Downloaded tokio-util v0.7.19
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded reqwest v0.13.1
+  Downloaded tower-http v0.6.11
+  Downloaded sha3 v0.12.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded quinn-proto v0.11.17
+  Downloaded syn v3.0.4
+  Downloaded syn v2.0.119
+  Downloaded shake v0.1.0
+  Downloaded rustls v0.23.43
+  Downloaded redb v4.2.0
+  Downloaded aws-lc-sys v0.44.0
+  Downloaded tracing v0.1.44
+  Downloaded sha3 v0.11.0
+  Downloaded web-sys v0.3.104
+  Downloaded tokio v1.53.1
+  Downloaded ring v0.17.14
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling getrandom v0.4.3
+   Compiling tinyvec_macros v0.1.1
+   Compiling signature v3.0.0
+   Compiling thiserror v2.0.20
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling adler2 v2.0.1
+   Compiling ed25519 v3.0.0
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling constant_time_eq v0.4.2
+   Compiling arrayvec v0.7.8
+   Compiling once_cell v1.21.4
+   Compiling base64ct v1.8.3
+   Compiling pin-project-lite v0.2.17
+   Compiling num-traits v0.2.19
+   Compiling miniz_oxide v0.9.1
+   Compiling unicode-normalization v0.1.25
+   Compiling bech32 v0.12.0
+   Compiling data-encoding v2.11.1
+   Compiling tracing-core v0.1.36
+   Compiling curve25519-dalek v5.0.0
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling kem v0.3.0
+   Compiling universal-hash v0.6.1
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling hmac v0.13.0
+   Compiling sha3 v0.12.0
+   Compiling shake v0.1.0
+   Compiling sha2 v0.11.0
+   Compiling blake2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 40.51s
+/out/first.wasm  1629267 bytes
+host imports        fubix::host_random
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cmake v0.1.58
+  Downloaded atomic-waker v1.1.2
+  Downloaded futures-core v0.3.34
+  Downloaded semver v1.0.28
+  Downloaded fnv v1.0.7
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded rand_pcg v0.10.2
+  Downloaded equivalent v1.0.2
+  Downloaded openssl-probe v0.2.1
+  Downloaded lru-slab v0.1.2
+  Downloaded idna_adapter v1.2.2
+  Downloaded http-body v1.1.0
+  Downloaded rustc-hash v2.1.3
+  Downloaded futures-task v0.3.34
+  Downloaded mime v0.3.17
+  Downloaded percent-encoding v2.3.2
+  Downloaded potential_utf v0.1.6
+  Downloaded cfg_aliases v0.2.2
+  Downloaded cfg-if v1.0.4
+  Downloaded futures-sink v0.3.34
+  Downloaded rustc_version v0.4.1
+  Downloaded crypto-common v0.2.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded tower-layer v0.3.3
+  Downloaded adler2 v2.0.1
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded itoa v1.0.18
+  Downloaded sync_wrapper v1.0.2
+  Downloaded kem v0.3.0
+  Downloaded sponge-cursor v0.1.0
+  Downloaded inout v0.2.2
+  Downloaded want v0.3.1
+  Downloaded untrusted v0.9.0
+  Downloaded dunce v1.0.5
+  Downloaded utf8_iter v1.0.4
+  Downloaded module-lattice v0.2.3
+  Downloaded tower-service v0.3.3
+  Downloaded pin-project-lite v0.2.17
+  Downloaded universal-hash v0.6.1
+  Downloaded turboshake v0.7.1
+  Downloaded signature v3.0.0
+  Downloaded keccak v0.2.2
+  Downloaded http-body-util v0.1.5
+  Downloaded fs_extra v1.3.0
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded ed25519 v3.0.0
+  Downloaded data-encoding v2.11.1
+  Downloaded base64ct v1.8.3
+  Downloaded aead v0.6.1
+  Downloaded try-lock v0.2.5
+  Downloaded password-hash v0.6.1
+  Downloaded hyper-rustls v0.27.9
+  Downloaded form_urlencoded v1.2.2
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded pkg-config v0.3.34
+  Downloaded block-buffer v0.12.1
+  Downloaded litemap v0.8.3
+  Downloaded once_cell v1.21.4
+  Downloaded hybrid-array v0.4.14
+  Downloaded httparse v1.10.1
+  Downloaded getrandom v0.2.17
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded argon2 v0.6.0
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded chacha20 v0.10.2
+  Downloaded blake2 v0.11.0
+  Downloaded zeroize_derive v1.5.0
+  Downloaded pkcs8 v0.11.0
+  Downloaded bitflags v2.13.1
+  Downloaded bech32 v0.12.0
+  Downloaded autocfg v1.5.1
+  Downloaded num-traits v0.2.19
+  Downloaded log v0.4.34
+  Downloaded icu_provider v2.3.1
+  Downloaded const-oid v0.10.2
+  Downloaded jobserver v0.1.35
+  Downloaded hmac v0.13.0
+  Downloaded getrandom v0.4.3
+  Downloaded arrayvec v0.7.8
+  Downloaded zerofrom v0.1.8
+  Downloaded icu_locale_core v2.3.0
+  Downloaded bytes v1.12.1
+  Downloaded icu_collections v2.3.0
+  Downloaded base64 v0.22.1
+  Downloaded subtle v2.6.1
+  Downloaded ml-kem v0.3.2
+  Downloaded miniz_oxide v0.9.1
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded phc v0.6.1
+  Downloaded futures-channel v0.3.34
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded ipnet v2.12.1
+  Downloaded constant_time_eq v0.4.2
+  Downloaded cmov v0.5.4
+  Downloaded displaydoc v0.2.7
+  Downloaded digest v0.11.3
+  Downloaded ctutils v0.4.2
+  Downloaded cipher v0.5.2
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded yoke-derive v0.8.2
+  Downloaded js-sys v0.3.104
+  Downloaded cc v1.4.4
+  Downloaded indexmap v2.14.0
+  Downloaded tokio-macros v2.7.2
+  Downloaded icu_properties v2.3.0
+  Downloaded hyper-util v0.1.20
+  Downloaded bumpalo v3.20.3
+  Downloaded mio v1.2.2
+  Downloaded spki v0.8.0
+  Downloaded rustversion v1.0.23
+  Downloaded hashbrown v0.17.1
+  Downloaded idna v1.1.0
+  Downloaded thiserror v2.0.20
+  Downloaded zeroize v1.9.0
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded blake3 v1.8.7
+  Downloaded x-wing v0.1.0
+  Downloaded quote v1.0.47
+  Downloaded quinn-udp v0.5.15
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded thiserror-impl v2.0.20
+  Downloaded slab v0.4.12
+  Downloaded web-time v1.1.0
+  Downloaded tinystr v0.8.4
+  Downloaded synstructure v0.13.2
+  Downloaded hyper v1.11.0
+  Downloaded hkdf v0.13.0
+  Downloaded h2 v0.4.19
+  Downloaded rand_core v0.10.1
+  Downloaded futures-util v0.3.34
+  Downloaded icu_properties_data v2.3.0
+  Downloaded zerovec-derive v0.11.6
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded http v1.5.0
+  Downloaded der v0.8.1
+  Downloaded tracing-attributes v0.1.31
+  Downloaded tokio-rustls v0.26.4
+  Downloaded smallvec v1.15.2
+  Downloaded icu_normalizer v2.3.0
+  Downloaded yoke v0.8.3
+  Downloaded poly1305 v0.9.1
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded shlex v2.0.1
+  Downloaded sha2 v0.11.0
+  Downloaded libc v0.2.189
+  Downloaded writeable v0.6.4
+  Downloaded proc-macro2 v1.0.107
+  Downloaded unicode-ident v1.0.24
+  Downloaded tracing-core v0.1.36
+  Downloaded tinyvec v1.12.0
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded serde_core v1.0.229
+  Downloaded encoding_rs v0.8.35
+  Downloaded hpke v0.14.0
+  Downloaded socket2 v0.6.5
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded url v2.5.8
+  Downloaded quinn v0.11.11
+  Downloaded serde v1.0.229
+  Downloaded rustls-webpki v0.103.15
+  Downloaded zerotrie v0.2.5
+  Downloaded rand v0.10.2
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded x25519-dalek v3.0.0
+  Downloaded tower v0.5.3
+  Downloaded typenum v1.20.1
+  Downloaded zerovec v0.11.8
+  Downloaded tokio-util v0.7.19
+  Downloaded unicode-normalization v0.1.25
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded reqwest v0.13.1
+  Downloaded tower-http v0.6.11
+  Downloaded quinn-proto v0.11.17
+  Downloaded sha3 v0.12.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded aws-lc-sys v0.44.0
+  Downloaded syn v3.0.4
+  Downloaded syn v2.0.119
+  Downloaded shake v0.1.0
+  Downloaded redb v4.2.0
+  Downloaded rustls v0.23.43
+  Downloaded tracing v0.1.44
+  Downloaded sha3 v0.11.0
+  Downloaded web-sys v0.3.104
+  Downloaded tokio v1.53.1
+  Downloaded ring v0.17.14
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.47
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling getrandom v0.4.3
+   Compiling signature v3.0.0
+   Compiling tinyvec_macros v0.1.1
+   Compiling thiserror v2.0.20
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling base64ct v1.8.3
+   Compiling adler2 v2.0.1
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling ed25519 v3.0.0
+   Compiling arrayvec v0.7.8
+   Compiling once_cell v1.21.4
+   Compiling num-traits v0.2.19
+   Compiling constant_time_eq v0.4.2
+   Compiling bech32 v0.12.0
+   Compiling miniz_oxide v0.9.1
+   Compiling unicode-normalization v0.1.25
+   Compiling pin-project-lite v0.2.17
+   Compiling data-encoding v2.11.1
+   Compiling tracing-core v0.1.36
+   Compiling curve25519-dalek v5.0.0
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling universal-hash v0.6.1
+   Compiling kem v0.3.0
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling sha3 v0.12.0
+   Compiling sha2 v0.11.0
+   Compiling hmac v0.13.0
+   Compiling shake v0.1.0
+   Compiling blake2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 38.04s
+/out/second.wasm  1629267 bytes
+host imports        fubix::host_random
+WASM source correspondence: two fresh builds and web/fubix_web.wasm match (1629267 bytes)
+SHA-256: f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245
+Canonical builder: linux/amd64 rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282
+
+
+===== real browser =====
+COMMAND: FUBIX_CHROME=/Users/int/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell python3 scripts/test-browser.py
+LOG_SHA256: 445b2850cfa5ebc9a1d5c66e5c2f50204df347c10dcd3d731b697414cfd5dde7
+OBSERVED_EXIT_CODE: 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+{
+  "painted": true,
+  "barVisible": true,
+  "tagline": "protocol v10 · no account · no reset",
+  "honesty": "This page is served by the same operator that stores your Dr",
+  "honestyVisible": true,
+  "statusBar": "\n        browser\n        protocol v10\n        ephemeral shelf\n        \n        direct network\n        origin-trusted client\n      ",
+  "editorLabel": "new drop",
+  "trustedTypes": true,
+  "recoveryGate": "your Recovery Key",
+  "recoveryKeyPresent": true,
+  "recoveryGateNondismissible": true,
+  "inlineRenameSyntax": true,
+  "shareSheetTitle": "share this drop",
+  "shareFields": [
+    "control link · read+append+edit+merge+hide+expiry+delegate+revoke+rotate+purge+delete",
+    "read-only link · cannot write"
+  ],
+  "residualRisk": "Anyone with a link that carries the key can open this Drop. Browser hi",
+  "link": "http://127.0.0.1:49726/#v10/pwGiAQoCAQJQ81NdUSbR",
+  "locationHash": "#/drop",
+  "readBack": "from a real browsercreated through the page",
+  "revisionCount": 1,
+  "dropLayout": {
+    "header": true,
+    "trust": true,
+    "history": true
+  },
+  "shelfCount": "1",
+  "persistence": {
+    "shelf": true,
+    "mutations": null,
+    "destructive": null,
+    "fence": {
+      "revision": 2,
+      "owner": null,
+      "expiresAt": 0
+    },
+    "legacyShelf": null,
+    "legacyMutations": null
+  },
+  "writerSerialization": true,
+  "malformedFenceRejected": true,
+  "staleWriterRejected": true,
+  "fragmentAfterOpen": "#/drop",
+  "fragmentCarriesKey": false,
+  "openedContent": "from a real browsercreated through the p",
+  "openedTier": "control",
+  "afterOpenBody": "fubix\n[ new ]\n[ shelf ]1\n[ key ]\nAA37571B\nprotocol v10 · no account · no reset\nCONTROL\nSCOPE 6NJV2UJG2GS2\nuntitled\ngeneration 2\n29d23h left\nread+append+edit+merge+hide+expiry+delegate+revoke+rotate+pu",
+  "afterOpenErrors": "[]",
+  "generationBeforeCompaction": 2,
+  "contentBeforeCompaction": "from a real browsercreated through the page",
+  "compactionConfirmation": true,
+  "generationAfterCompaction": 3,
+  "compactedHistoryCount": 1,
+  "compactedContent": "from a real browsercreated through the page",
+  "afterCompactionPersistence": {
+    "shelf": true,
+    "destructive": null
+  },
+  "sessionKeyRetained": true,
+  "deletedShelfCount": "0",
+  "afterDeletePersistence": {
+    "shelf": true,
+    "mutations": null,
+    "destructive": null,
+    "fence": {
+      "revision": 9,
+      "owner": null,
+      "expiresAt": 0
+    }
+  }
+}
+console errors: none
+
+OK
+
+
+===== real CLI, both Shelf profiles =====
+COMMAND: python3 scripts/test-cli-compaction.py
+LOG_SHA256: 8da92417726a3dcc8599555dd4caf7074bbb3cb182ecb19c5ce42e8fa3ea2bda
+OBSERVED_EXIT_CODE: 0
+   Compiling fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.72s
+{
+  "local-only": {
+    "committed_reply_loss": true,
+    "confirmation": true,
+    "content_preserved": true,
+    "delete_after_compaction": true,
+    "edit_and_repeat": true,
+    "single_snapshot": true
+  },
+  "recoverable": {
+    "committed_reply_loss": true,
+    "confirmation": true,
+    "content_preserved": true,
+    "delete_after_compaction": true,
+    "edit_and_repeat": true,
+    "single_snapshot": true
+  }
+}
+CLI compaction and publication: PASS
+
+
+===== two clean releases =====
+COMMAND: SOURCE_DATE_EPOCH=1788673646 FUBIX_SOURCE_REVISION=6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5 bash scripts/reproducible-build.sh target/latest-verification/release
+LOG_SHA256: d8d12ad168bd6f7eb82f695dd4ab9b9cc0fb05a7c833cad816074f6d90ed08e9
+OBSERVED_EXIT_CODE: 0
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.189
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling pin-project-lite v0.2.17
+   Compiling bytes v1.12.1
+   Compiling once_cell v1.21.4
+   Compiling futures-core v0.3.34
+   Compiling stable_deref_trait v1.2.1
+   Compiling subtle v2.6.1
+   Compiling itoa v1.0.18
+   Compiling fs_extra v1.3.0
+   Compiling pkg-config v0.3.34
+   Compiling smallvec v1.15.2
+   Compiling dunce v1.0.5
+   Compiling semver v1.0.28
+   Compiling slab v0.4.12
+   Compiling tracing-core v0.1.36
+   Compiling futures-sink v0.3.34
+   Compiling ctutils v0.4.2
+   Compiling autocfg v1.5.1
+   Compiling bitflags v2.13.1
+   Compiling percent-encoding v2.3.2
+   Compiling futures-task v0.3.34
+   Compiling rustc_version v0.4.1
+   Compiling tower-service v0.3.3
+   Compiling httparse v1.10.1
+   Compiling writeable v0.6.4
+   Compiling aws-lc-rs v1.18.0
+   Compiling equivalent v1.0.2
+   Compiling futures-util v0.3.34
+   Compiling hashbrown v0.17.1
+   Compiling http v1.5.0
+   Compiling litemap v0.8.3
+   Compiling icu_properties_data v2.3.0
+   Compiling curve25519-dalek v5.0.0
+   Compiling num-traits v0.2.19
+   Compiling serde_core v1.0.229
+   Compiling utf8_iter v1.0.4
+   Compiling atomic-waker v1.1.2
+   Compiling tower-layer v0.3.3
+   Compiling icu_normalizer_data v2.3.0
+   Compiling try-lock v0.2.5
+   Compiling fnv v1.0.7
+   Compiling sync_wrapper v1.0.2
+   Compiling futures-channel v0.3.34
+   Compiling want v0.3.1
+   Compiling httpdate v1.0.3
+   Compiling getrandom v0.4.3
+   Compiling indexmap v2.14.0
+   Compiling errno v0.3.14
+   Compiling jobserver v0.1.35
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling mio v1.2.2
+   Compiling cpufeatures v0.3.1
+   Compiling ipnet v2.12.1
+   Compiling signature v3.0.0
+   Compiling rustix v1.1.4
+   Compiling tinyvec_macros v0.1.1
+   Compiling cc v1.4.4
+   Compiling keccak v0.2.2
+   Compiling http-body v1.1.0
+   Compiling http-body-util v0.1.5
+   Compiling rustls v0.23.43
+   Compiling base64 v0.22.1
+   Compiling thiserror v2.0.20
+   Compiling untrusted v0.9.0
+   Compiling ed25519 v3.0.0
+   Compiling tinyvec v1.12.0
+   Compiling mime v0.3.17
+   Compiling base64ct v1.8.3
+   Compiling adler2 v2.0.1
+   Compiling arrayvec v0.7.8
+   Compiling redb v4.2.0
+   Compiling constant_time_eq v0.4.2
+   Compiling core-foundation-sys v0.8.7
+   Compiling miniz_oxide v0.9.1
+   Compiling data-encoding v2.11.1
+   Compiling bech32 v0.12.0
+   Compiling form_urlencoded v1.2.2
+   Compiling core-foundation v0.10.1
+   Compiling unicode-normalization v0.1.25
+   Compiling security-framework-sys v2.17.0
+   Compiling anstyle v1.0.14
+   Compiling cmake v0.1.58
+   Compiling heck v0.5.0
+   Compiling regex-syntax v0.8.11
+   Compiling serde v1.0.229
+   Compiling winnow v1.0.4
+   Compiling terminal_size v0.4.4
+   Compiling clap_lex v1.1.0
+   Compiling security-framework v3.7.0
+   Compiling toml_writer v1.1.2+spec-1.1.0
+   Compiling clap_builder v4.6.6
+   Compiling toml_parser v1.1.3+spec-1.1.0
+   Compiling log v0.4.34
+   Compiling lazy_static v1.5.0
+   Compiling axum-core v0.5.6
+   Compiling encoding_rs v0.8.35
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling memchr v2.8.3
+   Compiling aws-lc-sys v0.44.0
+   Compiling blake3 v1.8.7
+   Compiling toml_datetime v1.1.1+spec-1.1.0
+   Compiling serde_spanned v1.1.1
+   Compiling option-ext v0.2.0
+   Compiling regex-automata v0.4.18
+   Compiling toml v1.1.4+spec-1.1.0
+   Compiling matchit v0.8.4
+   Compiling humantime v2.4.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling dirs-sys v0.5.0
+   Compiling rtoolbox v0.0.6
+   Compiling dirs v6.0.0
+   Compiling rpassword v7.5.4
+   Compiling synstructure v0.13.2
+   Compiling tokio-macros v2.7.2
+   Compiling zerovec-derive v0.11.6
+   Compiling displaydoc v0.2.7
+   Compiling thiserror-impl v2.0.20
+   Compiling clap_derive v4.6.4
+   Compiling serde_derive v1.0.229
+   Compiling zeroize_derive v1.5.0
+   Compiling zerofrom-derive v0.1.7
+   Compiling yoke-derive v0.8.2
+   Compiling tokio v1.53.1
+   Compiling zeroize v1.9.0
+   Compiling tracing-attributes v0.1.31
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling rustls-pki-types v1.15.1
+   Compiling matchers v0.2.0
+   Compiling webpki-roots v1.0.9
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.3
+   Compiling clap v4.6.6
+   Compiling zerovec v0.11.8
+   Compiling zerotrie v0.2.5
+   Compiling tracing v0.1.44
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling tracing-subscriber v0.3.23
+   Compiling tinystr v0.8.4
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.3.0
+   Compiling icu_locale_core v2.3.0
+   Compiling digest v0.11.3
+   Compiling kem v0.3.0
+   Compiling universal-hash v0.6.1
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling hmac v0.13.0
+   Compiling sha3 v0.12.0
+   Compiling sha2 v0.11.0
+   Compiling shake v0.1.0
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling blake2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20poly1305 v0.11.0
+   Compiling icu_provider v2.3.1
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling icu_properties v2.3.0
+   Compiling icu_normalizer v2.3.0
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling idna_adapter v1.2.2
+   Compiling x-wing v0.1.0
+   Compiling idna v1.1.0
+   Compiling tokio-util v0.7.19
+   Compiling tower-http v0.7.0
+   Compiling h2 v0.4.19
+   Compiling tower v0.5.3
+   Compiling url v2.5.8
+   Compiling hpke v0.14.0
+   Compiling tower-http v0.6.11
+   Compiling fubix-proto v0.10.0 (/Users/int/dev/fubix/crates/fubix-proto)
+   Compiling hyper v1.11.0
+   Compiling hyper-util v0.1.20
+   Compiling fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+   Compiling axum v0.8.9
+   Compiling fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+   Compiling rustls-webpki v0.103.15
+   Compiling tokio-rustls v0.26.4
+   Compiling rustls-platform-verifier v0.6.2
+   Compiling hyper-rustls v0.27.9
+   Compiling reqwest v0.13.1
+   Compiling fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+   Compiling fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+    Finished `release` profile [optimized] target(s) in 25.25s
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded argon2 v0.6.0
+  Downloaded arrayvec v0.7.8
+  Downloaded fnv v1.0.7
+  Downloaded adler2 v2.0.1
+  Downloaded http-body v1.1.0
+  Downloaded atomic-waker v1.1.2
+  Downloaded cfg-if v1.0.4
+  Downloaded rand_core v0.10.1
+  Downloaded dunce v1.0.5
+  Downloaded rand_pcg v0.10.2
+  Downloaded itoa v1.0.18
+  Downloaded form_urlencoded v1.2.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded cfg_aliases v0.2.2
+  Downloaded kem v0.3.0
+  Downloaded futures-core v0.3.34
+  Downloaded rustc_version v0.4.1
+  Downloaded rustc-hash v2.1.3
+  Downloaded crypto-common v0.2.2
+  Downloaded idna_adapter v1.2.2
+  Downloaded subtle v2.6.1
+  Downloaded aead v0.6.1
+  Downloaded sync_wrapper v1.0.2
+  Downloaded equivalent v1.0.2
+  Downloaded want v0.3.1
+  Downloaded tower-layer v0.3.3
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded universal-hash v0.6.1
+  Downloaded tower-service v0.3.3
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded inout v0.2.2
+  Downloaded block-buffer v0.12.1
+  Downloaded turboshake v0.7.1
+  Downloaded try-lock v0.2.5
+  Downloaded untrusted v0.9.0
+  Downloaded tokio-macros v2.7.2
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded yoke-derive v0.8.2
+  Downloaded password-hash v0.6.1
+  Downloaded futures-task v0.3.34
+  Downloaded zerofrom v0.1.8
+  Downloaded quote v1.0.47
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded mime v0.3.17
+  Downloaded percent-encoding v2.3.2
+  Downloaded openssl-probe v0.2.1
+  Downloaded potential_utf v0.1.6
+  Downloaded data-encoding v2.11.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded futures-sink v0.3.34
+  Downloaded jobserver v0.1.35
+  Downloaded constant_time_eq v0.4.2
+  Downloaded autocfg v1.5.1
+  Downloaded signature v3.0.0
+  Downloaded keccak v0.2.2
+  Downloaded lru-slab v0.1.2
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded cmov v0.5.4
+  Downloaded zeroize_derive v1.5.0
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded tinystr v0.8.4
+  Downloaded shlex v2.0.1
+  Downloaded hyper-rustls v0.27.9
+  Downloaded ctutils v0.4.2
+  Downloaded cipher v0.5.2
+  Downloaded quinn-udp v0.5.15
+  Downloaded http-body-util v0.1.5
+  Downloaded synstructure v0.13.2
+  Downloaded x-wing v0.1.0
+  Downloaded base64ct v1.8.3
+  Downloaded zeroize v1.9.0
+  Downloaded zerovec-derive v0.11.6
+  Downloaded writeable v0.6.4
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded rustversion v1.0.23
+  Downloaded ed25519 v3.0.0
+  Downloaded displaydoc v0.2.7
+  Downloaded cmake v0.1.58
+  Downloaded digest v0.11.3
+  Downloaded phc v0.6.1
+  Downloaded spki v0.8.0
+  Downloaded slab v0.4.12
+  Downloaded module-lattice v0.2.3
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded thiserror v2.0.20
+  Downloaded web-time v1.1.0
+  Downloaded fs_extra v1.3.0
+  Downloaded semver v1.0.28
+  Downloaded ipnet v2.12.1
+  Downloaded tracing-attributes v0.1.31
+  Downloaded thiserror-impl v2.0.20
+  Downloaded sponge-cursor v0.1.0
+  Downloaded smallvec v1.15.2
+  Downloaded sha2 v0.11.0
+  Downloaded yoke v0.8.3
+  Downloaded pkg-config v0.3.34
+  Downloaded poly1305 v0.9.1
+  Downloaded chacha20 v0.10.2
+  Downloaded tokio-rustls v0.26.4
+  Downloaded litemap v0.8.3
+  Downloaded tinyvec v1.12.0
+  Downloaded serde_core v1.0.229
+  Downloaded unicode-ident v1.0.24
+  Downloaded httparse v1.10.1
+  Downloaded futures-channel v0.3.34
+  Downloaded pkcs8 v0.11.0
+  Downloaded hybrid-array v0.4.14
+  Downloaded hmac v0.13.0
+  Downloaded socket2 v0.6.5
+  Downloaded once_cell v1.21.4
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded getrandom v0.2.17
+  Downloaded pin-project-lite v0.2.17
+  Downloaded ml-kem v0.3.2
+  Downloaded icu_provider v2.3.1
+  Downloaded getrandom v0.4.3
+  Downloaded url v2.5.8
+  Downloaded log v0.4.34
+  Downloaded serde v1.0.229
+  Downloaded quinn v0.11.11
+  Downloaded rustls-webpki v0.103.15
+  Downloaded const-oid v0.10.2
+  Downloaded x25519-dalek v3.0.0
+  Downloaded typenum v1.20.1
+  Downloaded tracing-core v0.1.36
+  Downloaded zerotrie v0.2.5
+  Downloaded num-traits v0.2.19
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded rand v0.10.2
+  Downloaded tower v0.5.3
+  Downloaded unicode-normalization v0.1.25
+  Downloaded zerovec v0.11.8
+  Downloaded base64 v0.22.1
+  Downloaded icu_locale_core v2.3.0
+  Downloaded tokio-util v0.7.19
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded miniz_oxide v0.9.1
+  Downloaded blake2 v0.11.0
+  Downloaded bitflags v2.13.1
+  Downloaded reqwest v0.13.1
+  Downloaded bytes v1.12.1
+  Downloaded tower-http v0.6.11
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded sha3 v0.12.0
+  Downloaded bech32 v0.12.0
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded icu_collections v2.3.0
+  Downloaded quinn-proto v0.11.17
+  Downloaded webpki-roots v1.0.9
+  Downloaded cc v1.4.4
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded indexmap v2.14.0
+  Downloaded http v1.5.0
+  Downloaded bumpalo v3.20.3
+  Downloaded redb v4.2.0
+  Downloaded syn v2.0.119
+  Downloaded mio v1.2.2
+  Downloaded syn v3.0.4
+  Downloaded js-sys v0.3.104
+  Downloaded rustls v0.23.43
+  Downloaded icu_properties v2.3.0
+  Downloaded hyper-util v0.1.20
+  Downloaded shake v0.1.0
+  Downloaded tracing v0.1.44
+  Downloaded der v0.8.1
+  Downloaded sha3 v0.11.0
+  Downloaded idna v1.1.0
+  Downloaded web-sys v0.3.104
+  Downloaded hyper v1.11.0
+  Downloaded hkdf v0.13.0
+  Downloaded futures-util v0.3.34
+  Downloaded h2 v0.4.19
+  Downloaded icu_properties_data v2.3.0
+  Downloaded tokio v1.53.1
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded blake3 v1.8.7
+  Downloaded hashbrown v0.17.1
+  Downloaded ring v0.17.14
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded icu_normalizer v2.3.0
+  Downloaded libc v0.2.189
+  Downloaded encoding_rs v0.8.35
+  Downloaded hpke v0.14.0
+  Downloaded aws-lc-sys v0.44.0
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.47
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling getrandom v0.4.3
+   Compiling tinyvec_macros v0.1.1
+   Compiling thiserror v2.0.20
+   Compiling signature v3.0.0
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling arrayvec v0.7.8
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling ed25519 v3.0.0
+   Compiling adler2 v2.0.1
+   Compiling base64ct v1.8.3
+   Compiling once_cell v1.21.4
+   Compiling constant_time_eq v0.4.2
+   Compiling num-traits v0.2.19
+   Compiling pin-project-lite v0.2.17
+   Compiling unicode-normalization v0.1.25
+   Compiling data-encoding v2.11.1
+   Compiling bech32 v0.12.0
+   Compiling miniz_oxide v0.9.1
+   Compiling tracing-core v0.1.36
+   Compiling curve25519-dalek v5.0.0
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling universal-hash v0.6.1
+   Compiling cipher v0.5.2
+   Compiling kem v0.3.0
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling hmac v0.13.0
+   Compiling sha3 v0.12.0
+   Compiling sha2 v0.11.0
+   Compiling shake v0.1.0
+   Compiling blake2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 37.15s
+/out/first.wasm  1629267 bytes
+host imports        fubix::host_random
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.4
+  Downloaded atomic-waker v1.1.2
+  Downloaded cfg_aliases v0.2.2
+  Downloaded adler2 v2.0.1
+  Downloaded semver v1.0.28
+  Downloaded futures-core v0.3.34
+  Downloaded lru-slab v0.1.2
+  Downloaded futures-sink v0.3.34
+  Downloaded equivalent v1.0.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded fnv v1.0.7
+  Downloaded inout v0.2.2
+  Downloaded form_urlencoded v1.2.2
+  Downloaded dunce v1.0.5
+  Downloaded poly1305 v0.9.1
+  Downloaded crypto-common v0.2.2
+  Downloaded kem v0.3.0
+  Downloaded itoa v1.0.18
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded password-hash v0.6.1
+  Downloaded autocfg v1.5.1
+  Downloaded aead v0.6.1
+  Downloaded http-body v1.1.0
+  Downloaded rustc_version v0.4.1
+  Downloaded idna_adapter v1.2.2
+  Downloaded want v0.3.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded rand_pcg v0.10.2
+  Downloaded signature v3.0.0
+  Downloaded base64ct v1.8.3
+  Downloaded futures-task v0.3.34
+  Downloaded cmov v0.5.4
+  Downloaded cmake v0.1.58
+  Downloaded cipher v0.5.2
+  Downloaded potential_utf v0.1.6
+  Downloaded percent-encoding v2.3.2
+  Downloaded openssl-probe v0.2.1
+  Downloaded turboshake v0.7.1
+  Downloaded ctutils v0.4.2
+  Downloaded untrusted v0.9.0
+  Downloaded mime v0.3.17
+  Downloaded jobserver v0.1.35
+  Downloaded pkg-config v0.3.34
+  Downloaded ipnet v2.12.1
+  Downloaded ed25519 v3.0.0
+  Downloaded hyper-rustls v0.27.9
+  Downloaded http-body-util v0.1.5
+  Downloaded data-encoding v2.11.1
+  Downloaded sync_wrapper v1.0.2
+  Downloaded digest v0.11.3
+  Downloaded chacha20 v0.10.2
+  Downloaded tower-layer v0.3.3
+  Downloaded arrayvec v0.7.8
+  Downloaded universal-hash v0.6.1
+  Downloaded try-lock v0.2.5
+  Downloaded litemap v0.8.3
+  Downloaded hybrid-array v0.4.14
+  Downloaded hmac v0.13.0
+  Downloaded blake2 v0.11.0
+  Downloaded argon2 v0.6.0
+  Downloaded sponge-cursor v0.1.0
+  Downloaded pin-project-lite v0.2.17
+  Downloaded block-buffer v0.12.1
+  Downloaded module-lattice v0.2.3
+  Downloaded keccak v0.2.2
+  Downloaded displaydoc v0.2.7
+  Downloaded constant_time_eq v0.4.2
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded futures-channel v0.3.34
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded getrandom v0.2.17
+  Downloaded subtle v2.6.1
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded pkcs8 v0.11.0
+  Downloaded ml-kem v0.3.2
+  Downloaded bytes v1.12.1
+  Downloaded getrandom v0.4.3
+  Downloaded num-traits v0.2.19
+  Downloaded log v0.4.34
+  Downloaded fs_extra v1.3.0
+  Downloaded bech32 v0.12.0
+  Downloaded icu_provider v2.3.1
+  Downloaded phc v0.6.1
+  Downloaded base64 v0.22.1
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded const-oid v0.10.2
+  Downloaded zerofrom v0.1.8
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded rustc-hash v2.1.3
+  Downloaded proc-macro2 v1.0.107
+  Downloaded miniz_oxide v0.9.1
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded once_cell v1.21.4
+  Downloaded httparse v1.10.1
+  Downloaded bitflags v2.13.1
+  Downloaded icu_collections v2.3.0
+  Downloaded icu_locale_core v2.3.0
+  Downloaded cc v1.4.4
+  Downloaded bumpalo v3.20.3
+  Downloaded js-sys v0.3.104
+  Downloaded icu_properties v2.3.0
+  Downloaded indexmap v2.14.0
+  Downloaded tokio-macros v2.7.2
+  Downloaded mio v1.2.2
+  Downloaded hyper-util v0.1.20
+  Downloaded zeroize_derive v1.5.0
+  Downloaded idna v1.1.0
+  Downloaded der v0.8.1
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded http v1.5.0
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded yoke-derive v0.8.2
+  Downloaded hyper v1.11.0
+  Downloaded icu_properties_data v2.3.0
+  Downloaded hkdf v0.13.0
+  Downloaded quote v1.0.47
+  Downloaded blake3 v1.8.7
+  Downloaded tower-service v0.3.3
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded synstructure v0.13.2
+  Downloaded rand_core v0.10.1
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded h2 v0.4.19
+  Downloaded futures-util v0.3.34
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded hashbrown v0.17.1
+  Downloaded thiserror-impl v2.0.20
+  Downloaded shlex v2.0.1
+  Downloaded quinn v0.11.11
+  Downloaded icu_normalizer v2.3.0
+  Downloaded zerovec-derive v0.11.6
+  Downloaded web-time v1.1.0
+  Downloaded rustversion v1.0.23
+  Downloaded slab v0.4.12
+  Downloaded tinystr v0.8.4
+  Downloaded libc v0.2.189
+  Downloaded zeroize v1.9.0
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded quinn-udp v0.5.15
+  Downloaded writeable v0.6.4
+  Downloaded encoding_rs v0.8.35
+  Downloaded sha2 v0.11.0
+  Downloaded tracing-attributes v0.1.31
+  Downloaded tokio-rustls v0.26.4
+  Downloaded smallvec v1.15.2
+  Downloaded spki v0.8.0
+  Downloaded yoke v0.8.3
+  Downloaded hpke v0.14.0
+  Downloaded x-wing v0.1.0
+  Downloaded thiserror v2.0.20
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded tracing-core v0.1.36
+  Downloaded socket2 v0.6.5
+  Downloaded unicode-ident v1.0.24
+  Downloaded tinyvec v1.12.0
+  Downloaded serde_core v1.0.229
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded url v2.5.8
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded rustls-webpki v0.103.15
+  Downloaded serde v1.0.229
+  Downloaded x25519-dalek v3.0.0
+  Downloaded zerotrie v0.2.5
+  Downloaded rand v0.10.2
+  Downloaded aws-lc-sys v0.44.0
+  Downloaded typenum v1.20.1
+  Downloaded unicode-normalization v0.1.25
+  Downloaded zerovec v0.11.8
+  Downloaded tower-http v0.6.11
+  Downloaded reqwest v0.13.1
+  Downloaded sha3 v0.12.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded tokio-util v0.7.19
+  Downloaded tower v0.5.3
+  Downloaded quinn-proto v0.11.17
+  Downloaded syn v3.0.4
+  Downloaded redb v4.2.0
+  Downloaded syn v2.0.119
+  Downloaded rustls v0.23.43
+  Downloaded shake v0.1.0
+  Downloaded tracing v0.1.44
+  Downloaded sha3 v0.11.0
+  Downloaded web-sys v0.3.104
+  Downloaded tokio v1.53.1
+  Downloaded ring v0.17.14
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.47
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling getrandom v0.4.3
+   Compiling tinyvec_macros v0.1.1
+   Compiling signature v3.0.0
+   Compiling thiserror v2.0.20
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling once_cell v1.21.4
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling ed25519 v3.0.0
+   Compiling adler2 v2.0.1
+   Compiling arrayvec v0.7.8
+   Compiling constant_time_eq v0.4.2
+   Compiling base64ct v1.8.3
+   Compiling data-encoding v2.11.1
+   Compiling num-traits v0.2.19
+   Compiling bech32 v0.12.0
+   Compiling tracing-core v0.1.36
+   Compiling miniz_oxide v0.9.1
+   Compiling unicode-normalization v0.1.25
+   Compiling pin-project-lite v0.2.17
+   Compiling curve25519-dalek v5.0.0
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling universal-hash v0.6.1
+   Compiling kem v0.3.0
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling sha3 v0.12.0
+   Compiling sha2 v0.11.0
+   Compiling shake v0.1.0
+   Compiling hmac v0.13.0
+   Compiling turboshake v0.7.1
+   Compiling blake2 v0.11.0
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 37.04s
+/out/second.wasm  1629267 bytes
+host imports        fubix::host_random
+WASM source correspondence: two fresh builds and web/fubix_web.wasm match (1629267 bytes)
+SHA-256: f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245
+Canonical builder: linux/amd64 rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282
+/private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.3M3alpP91W/dist-first/fubix: replacing existing signature
+/private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.3M3alpP91W/dist-first/fubixd: replacing existing signature
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling libc v0.2.189
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling pin-project-lite v0.2.17
+   Compiling bytes v1.12.1
+   Compiling once_cell v1.21.4
+   Compiling futures-core v0.3.34
+   Compiling stable_deref_trait v1.2.1
+   Compiling itoa v1.0.18
+   Compiling subtle v2.6.1
+   Compiling dunce v1.0.5
+   Compiling slab v0.4.12
+   Compiling pkg-config v0.3.34
+   Compiling fs_extra v1.3.0
+   Compiling semver v1.0.28
+   Compiling smallvec v1.15.2
+   Compiling autocfg v1.5.1
+   Compiling ctutils v0.4.2
+   Compiling tracing-core v0.1.36
+   Compiling futures-sink v0.3.34
+   Compiling bitflags v2.13.1
+   Compiling futures-task v0.3.34
+   Compiling tower-service v0.3.3
+   Compiling percent-encoding v2.3.2
+   Compiling rustc_version v0.4.1
+   Compiling futures-util v0.3.34
+   Compiling aws-lc-rs v1.18.0
+   Compiling equivalent v1.0.2
+   Compiling httparse v1.10.1
+   Compiling litemap v0.8.3
+   Compiling hashbrown v0.17.1
+   Compiling writeable v0.6.4
+   Compiling http v1.5.0
+   Compiling num-traits v0.2.19
+   Compiling serde_core v1.0.229
+   Compiling try-lock v0.2.5
+   Compiling atomic-waker v1.1.2
+   Compiling icu_properties_data v2.3.0
+   Compiling icu_normalizer_data v2.3.0
+   Compiling tower-layer v0.3.3
+   Compiling curve25519-dalek v5.0.0
+   Compiling utf8_iter v1.0.4
+   Compiling fnv v1.0.7
+   Compiling want v0.3.1
+   Compiling sync_wrapper v1.0.2
+   Compiling futures-channel v0.3.34
+   Compiling getrandom v0.4.3
+   Compiling httpdate v1.0.3
+   Compiling errno v0.3.14
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling jobserver v0.1.35
+   Compiling signal-hook-registry v1.4.8
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.2
+   Compiling cpufeatures v0.3.1
+   Compiling indexmap v2.14.0
+   Compiling keccak v0.2.2
+   Compiling http-body v1.1.0
+   Compiling rustix v1.1.4
+   Compiling cc v1.4.4
+   Compiling http-body-util v0.1.5
+   Compiling untrusted v0.9.0
+   Compiling signature v3.0.0
+   Compiling tinyvec_macros v0.1.1
+   Compiling rustls v0.23.43
+   Compiling base64 v0.22.1
+   Compiling thiserror v2.0.20
+   Compiling ipnet v2.12.1
+   Compiling tinyvec v1.12.0
+   Compiling ed25519 v3.0.0
+   Compiling mime v0.3.17
+   Compiling redb v4.2.0
+   Compiling adler2 v2.0.1
+   Compiling core-foundation-sys v0.8.7
+   Compiling constant_time_eq v0.4.2
+   Compiling arrayvec v0.7.8
+   Compiling base64ct v1.8.3
+   Compiling miniz_oxide v0.9.1
+   Compiling data-encoding v2.11.1
+   Compiling bech32 v0.12.0
+   Compiling security-framework-sys v2.17.0
+   Compiling unicode-normalization v0.1.25
+   Compiling core-foundation v0.10.1
+   Compiling cmake v0.1.58
+   Compiling form_urlencoded v1.2.2
+   Compiling heck v0.5.0
+   Compiling regex-syntax v0.8.11
+   Compiling clap_lex v1.1.0
+   Compiling serde v1.0.229
+   Compiling anstyle v1.0.14
+   Compiling winnow v1.0.4
+   Compiling security-framework v3.7.0
+   Compiling terminal_size v0.4.4
+   Compiling lazy_static v1.5.0
+   Compiling toml_writer v1.1.2+spec-1.1.0
+   Compiling clap_builder v4.6.6
+   Compiling log v0.4.34
+   Compiling sharded-slab v0.1.7
+   Compiling toml_parser v1.1.3+spec-1.1.0
+   Compiling axum-core v0.5.6
+   Compiling encoding_rs v0.8.35
+   Compiling thread_local v1.1.10
+   Compiling option-ext v0.2.0
+   Compiling memchr v2.8.3
+   Compiling aws-lc-sys v0.44.0
+   Compiling blake3 v1.8.7
+   Compiling serde_spanned v1.1.1
+   Compiling toml_datetime v1.1.1+spec-1.1.0
+   Compiling humantime v2.4.0
+   Compiling regex-automata v0.4.18
+   Compiling toml v1.1.4+spec-1.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling matchit v0.8.4
+   Compiling dirs-sys v0.5.0
+   Compiling rtoolbox v0.0.6
+   Compiling dirs v6.0.0
+   Compiling rpassword v7.5.4
+   Compiling synstructure v0.13.2
+   Compiling tokio-macros v2.7.2
+   Compiling zerovec-derive v0.11.6
+   Compiling displaydoc v0.2.7
+   Compiling thiserror-impl v2.0.20
+   Compiling serde_derive v1.0.229
+   Compiling clap_derive v4.6.4
+   Compiling zeroize_derive v1.5.0
+   Compiling zerofrom-derive v0.1.7
+   Compiling yoke-derive v0.8.2
+   Compiling tokio v1.53.1
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling rustls-pki-types v1.15.1
+   Compiling matchers v0.2.0
+   Compiling webpki-roots v1.0.9
+   Compiling zerofrom v0.1.8
+   Compiling clap v4.6.6
+   Compiling yoke v0.8.3
+   Compiling tracing v0.1.44
+   Compiling zerovec v0.11.8
+   Compiling zerotrie v0.2.5
+   Compiling tracing-subscriber v0.3.23
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling tinystr v0.8.4
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.3.0
+   Compiling icu_locale_core v2.3.0
+   Compiling digest v0.11.3
+   Compiling kem v0.3.0
+   Compiling universal-hash v0.6.1
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling sha3 v0.12.0
+   Compiling hmac v0.13.0
+   Compiling shake v0.1.0
+   Compiling sha2 v0.11.0
+   Compiling chacha20 v0.10.2
+   Compiling blake2 v0.11.0
+   Compiling hkdf v0.13.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling icu_provider v2.3.1
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling icu_normalizer v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling tokio-util v0.7.19
+   Compiling tower-http v0.7.0
+   Compiling x-wing v0.1.0
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling h2 v0.4.19
+   Compiling tower v0.5.3
+   Compiling url v2.5.8
+   Compiling hpke v0.14.0
+   Compiling tower-http v0.6.11
+   Compiling fubix-proto v0.10.0 (/Users/int/dev/fubix/crates/fubix-proto)
+   Compiling hyper v1.11.0
+   Compiling hyper-util v0.1.20
+   Compiling fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+   Compiling axum v0.8.9
+   Compiling rustls-webpki v0.103.15
+   Compiling fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+   Compiling tokio-rustls v0.26.4
+   Compiling rustls-platform-verifier v0.6.2
+   Compiling hyper-rustls v0.27.9
+   Compiling reqwest v0.13.1
+   Compiling fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+   Compiling fubix-cli v0.10.0 (/Users/int/dev/fubix/crates/fubix-cli)
+    Finished `release` profile [optimized] target(s) in 27.04s
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded arrayvec v0.7.8
+  Downloaded cfg_aliases v0.2.2
+  Downloaded adler2 v2.0.1
+  Downloaded dunce v1.0.5
+  Downloaded mime v0.3.17
+  Downloaded fnv v1.0.7
+  Downloaded futures-task v0.3.34
+  Downloaded quinn-udp v0.5.15
+  Downloaded kem v0.3.0
+  Downloaded idna_adapter v1.2.2
+  Downloaded futures-core v0.3.34
+  Downloaded equivalent v1.0.2
+  Downloaded crypto-common v0.2.2
+  Downloaded cfg-if v1.0.4
+  Downloaded futures-sink v0.3.34
+  Downloaded lru-slab v0.1.2
+  Downloaded http-body v1.1.0
+  Downloaded poly1305 v0.9.1
+  Downloaded rustc-hash v2.1.3
+  Downloaded percent-encoding v2.3.2
+  Downloaded sync_wrapper v1.0.2
+  Downloaded block-buffer v0.12.1
+  Downloaded want v0.3.1
+  Downloaded atomic-waker v1.1.2
+  Downloaded tower-service v0.3.3
+  Downloaded untrusted v0.9.0
+  Downloaded form_urlencoded v1.2.2
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded turboshake v0.7.1
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded password-hash v0.6.1
+  Downloaded subtle v2.6.1
+  Downloaded potential_utf v0.1.6
+  Downloaded itoa v1.0.18
+  Downloaded openssl-probe v0.2.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded cpufeatures v0.3.1
+  Downloaded tokio-macros v2.7.2
+  Downloaded try-lock v0.2.5
+  Downloaded signature v3.0.0
+  Downloaded ctutils v0.4.2
+  Downloaded cipher v0.5.2
+  Downloaded rand_pcg v0.10.2
+  Downloaded inout v0.2.2
+  Downloaded http-body-util v0.1.5
+  Downloaded digest v0.11.3
+  Downloaded cmake v0.1.58
+  Downloaded sponge-cursor v0.1.0
+  Downloaded universal-hash v0.6.1
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded hyper-rustls v0.27.9
+  Downloaded data-encoding v2.11.1
+  Downloaded autocfg v1.5.1
+  Downloaded cmov v0.5.4
+  Downloaded jobserver v0.1.35
+  Downloaded keccak v0.2.2
+  Downloaded tower-layer v0.3.3
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded module-lattice v0.2.3
+  Downloaded thiserror v2.0.20
+  Downloaded tinystr v0.8.4
+  Downloaded thiserror-impl v2.0.20
+  Downloaded zerovec-derive v0.11.6
+  Downloaded zeroize_derive v1.5.0
+  Downloaded spki v0.8.0
+  Downloaded rand_core v0.10.1
+  Downloaded slab v0.4.12
+  Downloaded shlex v2.0.1
+  Downloaded zeroize v1.9.0
+  Downloaded tracing-attributes v0.1.31
+  Downloaded smallvec v1.15.2
+  Downloaded tokio-rustls v0.26.4
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded aead v0.6.1
+  Downloaded writeable v0.6.4
+  Downloaded web-time v1.1.0
+  Downloaded rustversion v1.0.23
+  Downloaded sha2 v0.11.0
+  Downloaded yoke v0.8.3
+  Downloaded x-wing v0.1.0
+  Downloaded semver v1.0.28
+  Downloaded fs_extra v1.3.0
+  Downloaded base64ct v1.8.3
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded serde_core v1.0.229
+  Downloaded pin-project-lite v0.2.17
+  Downloaded unicode-ident v1.0.24
+  Downloaded proc-macro2 v1.0.107
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded litemap v0.8.3
+  Downloaded futures-channel v0.3.34
+  Downloaded tinyvec v1.12.0
+  Downloaded argon2 v0.6.0
+  Downloaded rustls-webpki v0.103.15
+  Downloaded zerotrie v0.2.5
+  Downloaded x25519-dalek v3.0.0
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded tower v0.5.3
+  Downloaded zerovec v0.11.8
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded tower-http v0.6.11
+  Downloaded tokio-util v0.7.19
+  Downloaded sha3 v0.12.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded hmac v0.13.0
+  Downloaded quinn-proto v0.11.17
+  Downloaded getrandom v0.2.17
+  Downloaded constant_time_eq v0.4.2
+  Downloaded syn v3.0.4
+  Downloaded redb v4.2.0
+  Downloaded bumpalo v3.20.3
+  Downloaded rustls v0.23.43
+  Downloaded shake v0.1.0
+  Downloaded blake2 v0.11.0
+  Downloaded syn v2.0.119
+  Downloaded tracing v0.1.44
+  Downloaded log v0.4.34
+  Downloaded icu_provider v2.3.1
+  Downloaded pkcs8 v0.11.0
+  Downloaded getrandom v0.4.3
+  Downloaded ml-kem v0.3.2
+  Downloaded hybrid-array v0.4.14
+  Downloaded sha3 v0.11.0
+  Downloaded reqwest v0.13.1
+  Downloaded unicode-normalization v0.1.25
+  Downloaded once_cell v1.21.4
+  Downloaded num-traits v0.2.19
+  Downloaded typenum v1.20.1
+  Downloaded serde v1.0.229
+  Downloaded web-sys v0.3.104
+  Downloaded miniz_oxide v0.9.1
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded bytes v1.12.1
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded icu_locale_core v2.3.0
+  Downloaded const-oid v0.10.2
+  Downloaded bitflags v2.13.1
+  Downloaded rand v0.10.2
+  Downloaded quinn v0.11.11
+  Downloaded url v2.5.8
+  Downloaded bech32 v0.12.0
+  Downloaded ipnet v2.12.1
+  Downloaded httparse v1.10.1
+  Downloaded displaydoc v0.2.7
+  Downloaded tracing-core v0.1.36
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded tokio v1.53.1
+  Downloaded mio v1.2.2
+  Downloaded js-sys v0.3.104
+  Downloaded indexmap v2.14.0
+  Downloaded icu_collections v2.3.0
+  Downloaded icu_properties v2.3.0
+  Downloaded hyper-util v0.1.20
+  Downloaded der v0.8.1
+  Downloaded http v1.5.0
+  Downloaded cc v1.4.4
+  Downloaded base64 v0.22.1
+  Downloaded socket2 v0.6.5
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded pkg-config v0.3.34
+  Downloaded idna v1.1.0
+  Downloaded phc v0.6.1
+  Downloaded chacha20 v0.10.2
+  Downloaded quote v1.0.47
+  Downloaded synstructure v0.13.2
+  Downloaded ed25519 v3.0.0
+  Downloaded zerofrom v0.1.8
+  Downloaded yoke-derive v0.8.2
+  Downloaded ring v0.17.14
+  Downloaded icu_properties_data v2.3.0
+  Downloaded hkdf v0.13.0
+  Downloaded h2 v0.4.19
+  Downloaded futures-util v0.3.34
+  Downloaded hashbrown v0.17.1
+  Downloaded blake3 v1.8.7
+  Downloaded hyper v1.11.0
+  Downloaded rustc_version v0.4.1
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded icu_normalizer v2.3.0
+  Downloaded libc v0.2.189
+  Downloaded encoding_rs v0.8.35
+  Downloaded hpke v0.14.0
+  Downloaded aws-lc-sys v0.44.0
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling getrandom v0.4.3
+   Compiling tinyvec_macros v0.1.1
+   Compiling thiserror v2.0.20
+   Compiling signature v3.0.0
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling arrayvec v0.7.8
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling ed25519 v3.0.0
+   Compiling constant_time_eq v0.4.2
+   Compiling base64ct v1.8.3
+   Compiling adler2 v2.0.1
+   Compiling once_cell v1.21.4
+   Compiling num-traits v0.2.19
+   Compiling pin-project-lite v0.2.17
+   Compiling bech32 v0.12.0
+   Compiling unicode-normalization v0.1.25
+   Compiling data-encoding v2.11.1
+   Compiling miniz_oxide v0.9.1
+   Compiling curve25519-dalek v5.0.0
+   Compiling tracing-core v0.1.36
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling cipher v0.5.2
+   Compiling kem v0.3.0
+   Compiling universal-hash v0.6.1
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling sha3 v0.12.0
+   Compiling shake v0.1.0
+   Compiling hmac v0.13.0
+   Compiling sha2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling blake2 v0.11.0
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 36.91s
+/out/first.wasm  1629267 bytes
+host imports        fubix::host_random
+debconf: unable to initialize frontend: Dialog
+debconf: (TERM is not set, so the dialog frontend is not usable.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 15.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive
+info: downloading component 'rust-std' for 'wasm32-unknown-unknown'
+info: installing component 'rust-std' for 'wasm32-unknown-unknown'
+info: syncing channel updates for '1.90.0-x86_64-unknown-linux-gnu'
+info: latest update on 2025-09-18, rust version 1.90.0 (1159e78c4 2025-09-14)
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+info: downloading component 'clippy'
+info: downloading component 'rustfmt'
+info: installing component 'clippy'
+info: installing component 'rustfmt'
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.4
+  Downloaded equivalent v1.0.2
+  Downloaded block-buffer v0.12.1
+  Downloaded rustc-hash v2.1.3
+  Downloaded crypto-common v0.2.2
+  Downloaded fnv v1.0.7
+  Downloaded adler2 v2.0.1
+  Downloaded form_urlencoded v1.2.2
+  Downloaded dunce v1.0.5
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded mime v0.3.17
+  Downloaded atomic-waker v1.1.2
+  Downloaded quote v1.0.47
+  Downloaded poly1305 v0.9.1
+  Downloaded inout v0.2.2
+  Downloaded futures-core v0.3.34
+  Downloaded lru-slab v0.1.2
+  Downloaded tokio-macros v2.7.2
+  Downloaded rustc_version v0.4.1
+  Downloaded futures-task v0.3.34
+  Downloaded find-msvc-tools v0.1.11
+  Downloaded rand_pcg v0.10.2
+  Downloaded percent-encoding v2.3.2
+  Downloaded password-hash v0.6.1
+  Downloaded futures-sink v0.3.34
+  Downloaded itoa v1.0.18
+  Downloaded cfg_aliases v0.2.2
+  Downloaded idna_adapter v1.2.2
+  Downloaded http-body v1.1.0
+  Downloaded potential_utf v0.1.6
+  Downloaded digest v0.11.3
+  Downloaded ipnet v2.12.1
+  Downloaded fs_extra v1.3.0
+  Downloaded sync_wrapper v1.0.2
+  Downloaded aead v0.6.1
+  Downloaded signature v3.0.0
+  Downloaded tower-service v0.3.3
+  Downloaded cmov v0.5.4
+  Downloaded data-encoding v2.11.1
+  Downloaded cpufeatures v0.3.1
+  Downloaded displaydoc v0.2.7
+  Downloaded want v0.3.1
+  Downloaded http-body-util v0.1.5
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded openssl-probe v0.2.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded phc v0.6.1
+  Downloaded autocfg v1.5.1
+  Downloaded module-lattice v0.2.3
+  Downloaded turboshake v0.7.1
+  Downloaded universal-hash v0.6.1
+  Downloaded arrayvec v0.7.8
+  Downloaded argon2 v0.6.0
+  Downloaded pkg-config v0.3.34
+  Downloaded cipher v0.5.2
+  Downloaded untrusted v0.9.0
+  Downloaded subtle v2.6.1
+  Downloaded try-lock v0.2.5
+  Downloaded icu_provider v2.3.1
+  Downloaded wasm-bindgen-futures v0.4.77
+  Downloaded rand_core v0.10.1
+  Downloaded chacha20poly1305 v0.11.0
+  Downloaded num-traits v0.2.19
+  Downloaded zeroize_derive v1.5.0
+  Downloaded zerofrom v0.1.8
+  Downloaded log v0.4.34
+  Downloaded const-oid v0.10.2
+  Downloaded chacha20 v0.10.2
+  Downloaded bumpalo v3.20.3
+  Downloaded zerofrom-derive v0.1.7
+  Downloaded icu_locale_core v2.3.0
+  Downloaded bytes v1.12.1
+  Downloaded bech32 v0.12.0
+  Downloaded miniz_oxide v0.9.1
+  Downloaded sponge-cursor v0.1.0
+  Downloaded icu_collections v2.3.0
+  Downloaded base64 v0.22.1
+  Downloaded wasm-bindgen-macro v0.2.127
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded getrandom v0.4.3
+  Downloaded yoke-derive v0.8.2
+  Downloaded http v1.5.0
+  Downloaded rustls-native-certs v0.8.4
+  Downloaded quinn-udp v0.5.15
+  Downloaded mio v1.2.2
+  Downloaded der v0.8.1
+  Downloaded thiserror-impl v2.0.20
+  Downloaded idna v1.1.0
+  Downloaded hashbrown v0.17.1
+  Downloaded tinystr v0.8.4
+  Downloaded writeable v0.6.4
+  Downloaded zerovec-derive v0.11.6
+  Downloaded zeroize v1.9.0
+  Downloaded blake3 v1.8.7
+  Downloaded web-time v1.1.0
+  Downloaded aws-lc-rs v1.18.0
+  Downloaded hyper v1.11.0
+  Downloaded hkdf v0.13.0
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded sha2 v0.11.0
+  Downloaded rustversion v1.0.23
+  Downloaded h2 v0.4.19
+  Downloaded thiserror v2.0.20
+  Downloaded yoke v0.8.3
+  Downloaded x-wing v0.1.0
+  Downloaded tracing-attributes v0.1.31
+  Downloaded semver v1.0.28
+  Downloaded curve25519-dalek v5.0.0
+  Downloaded smallvec v1.15.2
+  Downloaded futures-util v0.3.34
+  Downloaded unicode-ident v1.0.24
+  Downloaded tracing-core v0.1.36
+  Downloaded icu_normalizer v2.3.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded tokio-rustls v0.26.4
+  Downloaded tinyvec v1.12.0
+  Downloaded serde_core v1.0.229
+  Downloaded icu_properties_data v2.3.0
+  Downloaded wasm-bindgen v0.2.127
+  Downloaded socket2 v0.6.5
+  Downloaded synstructure v0.13.2
+  Downloaded spki v0.8.0
+  Downloaded slab v0.4.12
+  Downloaded shlex v2.0.1
+  Downloaded js-sys v0.3.104
+  Downloaded indexmap v2.14.0
+  Downloaded cc v1.4.4
+  Downloaded wasm-bindgen-shared v0.2.127
+  Downloaded libc v0.2.189
+  Downloaded zerotrie v0.2.5
+  Downloaded tower v0.5.3
+  Downloaded wasm-bindgen-macro-support v0.2.127
+  Downloaded rand v0.10.2
+  Downloaded rustls-webpki v0.103.15
+  Downloaded quinn v0.11.11
+  Downloaded typenum v1.20.1
+  Downloaded x25519-dalek v3.0.0
+  Downloaded url v2.5.8
+  Downloaded serde v1.0.229
+  Downloaded rustls-platform-verifier v0.6.2
+  Downloaded icu_properties v2.3.0
+  Downloaded hyper-util v0.1.20
+  Downloaded zerovec v0.11.8
+  Downloaded tokio-util v0.7.19
+  Downloaded webpki-root-certs v1.0.9
+  Downloaded reqwest v0.13.1
+  Downloaded tower-http v0.6.11
+  Downloaded unicode-normalization v0.1.25
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded bitflags v2.13.1
+  Downloaded blake2 v0.11.0
+  Downloaded tower-layer v0.3.3
+  Downloaded tinyvec_macros v0.1.1
+  Downloaded pkcs8 v0.11.0
+  Downloaded pin-project-lite v0.2.17
+  Downloaded once_cell v1.21.4
+  Downloaded litemap v0.8.3
+  Downloaded encoding_rs v0.8.35
+  Downloaded sha3 v0.12.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded ml-kem v0.3.2
+  Downloaded quinn-proto v0.11.17
+  Downloaded hybrid-array v0.4.14
+  Downloaded httparse v1.10.1
+  Downloaded hmac v0.13.0
+  Downloaded getrandom v0.2.17
+  Downloaded futures-channel v0.3.34
+  Downloaded kem v0.3.0
+  Downloaded jobserver v0.1.35
+  Downloaded keccak v0.2.2
+  Downloaded hyper-rustls v0.27.9
+  Downloaded ed25519 v3.0.0
+  Downloaded ctutils v0.4.2
+  Downloaded constant_time_eq v0.4.2
+  Downloaded cmake v0.1.58
+  Downloaded base64ct v1.8.3
+  Downloaded hpke v0.14.0
+  Downloaded syn v3.0.4
+  Downloaded syn v2.0.119
+  Downloaded rustls v0.23.43
+  Downloaded shake v0.1.0
+  Downloaded redb v4.2.0
+  Downloaded tracing v0.1.44
+  Downloaded sha3 v0.11.0
+  Downloaded web-sys v0.3.104
+  Downloaded tokio v1.53.1
+  Downloaded ring v0.17.14
+  Downloaded aws-lc-sys v0.44.0
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.24
+   Compiling cmov v0.5.4
+   Compiling typenum v1.20.1
+   Compiling rand_core v0.10.1
+   Compiling cfg-if v1.0.4
+   Compiling semver v1.0.28
+   Compiling autocfg v1.5.1
+   Compiling subtle v2.6.1
+   Compiling find-msvc-tools v0.1.11
+   Compiling shlex v2.0.1
+   Compiling getrandom v0.4.3
+   Compiling thiserror v2.0.20
+   Compiling tinyvec_macros v0.1.1
+   Compiling signature v3.0.0
+   Compiling keccak v0.2.2
+   Compiling tinyvec v1.12.0
+   Compiling base64ct v1.8.3
+   Compiling once_cell v1.21.4
+   Compiling ctutils v0.4.2
+   Compiling rustc_version v0.4.1
+   Compiling cc v1.4.4
+   Compiling ed25519 v3.0.0
+   Compiling constant_time_eq v0.4.2
+   Compiling arrayvec v0.7.8
+   Compiling adler2 v2.0.1
+   Compiling num-traits v0.2.19
+   Compiling bech32 v0.12.0
+   Compiling data-encoding v2.11.1
+   Compiling unicode-normalization v0.1.25
+   Compiling pin-project-lite v0.2.17
+   Compiling miniz_oxide v0.9.1
+   Compiling tracing-core v0.1.36
+   Compiling curve25519-dalek v5.0.0
+   Compiling blake3 v1.8.7
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling thiserror-impl v2.0.20
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.0
+   Compiling tracing v0.1.44
+   Compiling hybrid-array v0.4.14
+   Compiling sponge-cursor v0.1.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling inout v0.2.2
+   Compiling module-lattice v0.2.3
+   Compiling digest v0.11.3
+   Compiling kem v0.3.0
+   Compiling universal-hash v0.6.1
+   Compiling cipher v0.5.2
+   Compiling aead v0.6.1
+   Compiling poly1305 v0.9.1
+   Compiling sha3 v0.11.0
+   Compiling sha2 v0.11.0
+   Compiling hmac v0.13.0
+   Compiling sha3 v0.12.0
+   Compiling shake v0.1.0
+   Compiling blake2 v0.11.0
+   Compiling turboshake v0.7.1
+   Compiling chacha20 v0.10.2
+   Compiling hkdf v0.13.0
+   Compiling chacha20poly1305 v0.11.0
+   Compiling argon2 v0.6.0
+   Compiling ml-kem v0.3.2
+   Compiling x25519-dalek v3.0.0
+   Compiling ed25519-dalek v3.0.0
+   Compiling x-wing v0.1.0
+   Compiling hpke v0.14.0
+   Compiling fubix-proto v0.10.0 (/usr/src/fubix/crates/fubix-proto)
+   Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+   Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+    Finished `release` profile [optimized] target(s) in 36.97s
+/out/second.wasm  1629267 bytes
+host imports        fubix::host_random
+WASM source correspondence: two fresh builds and web/fubix_web.wasm match (1629267 bytes)
+SHA-256: f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245
+Canonical builder: linux/amd64 rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282
+/private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.3M3alpP91W/dist-second/fubix: replacing existing signature
+/private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.3M3alpP91W/dist-second/fubixd: replacing existing signature
+reproducible release: every staged byte matched across two clean builds
+
+
+===== final-static-checks.json =====
+SHA256: 388b76cd81d4d4a3c08b381494f54a673d3b4312a0219fdf4a376cec89066978
+{
+  "revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "python": "3.14.5 (main, May 10 2026, 10:21:34) [Clang 21.0.0 (clang-2100.0.123.102)]",
+  "versions": {
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)\nbinary: rustc\ncommit-hash: 1159e78c4747b02ef996e55082b704c09b970588\ncommit-date: 2025-09-14\nhost: aarch64-apple-darwin\nrelease: 1.90.0\nLLVM version: 20.1.8",
+    "nightly": "rustc 1.100.0-nightly (f248f4038 2026-09-05)\nbinary: rustc\ncommit-hash: f248f4038796913873f11ca65b1b901e311c8dae\ncommit-date: 2026-09-05\nhost: aarch64-apple-darwin\nrelease: 1.100.0-nightly\nLLVM version: 23.1.1",
+    "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+    "node": "v25.8.1",
+    "git": "git version 2.54.0",
+    "docker": "Docker version 29.4.0, build 9d7ad9f",
+    "linker": "Apple clang version 21.0.0 (clang-2100.3.25.1)\nTarget: arm64-apple-darwin27.0.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+  },
+  "python_sources": 60,
+  "checks": [
+    {
+      "label": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "diff whitespace",
+      "command": [
+        "git",
+        "diff",
+        "--check",
+        "f100aa1..HEAD"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "Python syntax",
+      "command": [
+        "python3",
+        "-m",
+        "py_compile",
+        "docs/fubix-nonce-reuse-probe.py",
+        "docs/fubix-v10-1-purge-crash-resume-model.py",
+        "docs/fubix-v10-1-purge-linearization-model.py",
+        "docs/fubix-v10-false-rejection-journal-model.py",
+        "docs/fubix-v10-mutation-journal-model.py",
+        "docs/fubix-v10-state-regression-model.py",
+        "docs/fubix-v3-head-splice-model.py",
+        "docs/fubix-v4-epoch-visibility-model.py",
+        "docs/fubix-v4-nonce-confusion-model.py",
+        "docs/fubix-v4-state-model.py",
+        "docs/fubix-v5-authority-divergence-model.py",
+        "docs/fubix-v5-history-pruning-model.py",
+        "docs/fubix-v5-liveness-model.py",
+        "docs/fubix-v5-release-quorum-toctou-model.py",
+        "docs/fubix-v6-grant-evidence-model.py",
+        "docs/fubix-v6-resource-deletion-model.py",
+        "docs/fubix-v6-transition-semantic-mismatch-model.py",
+        "docs/fubix-v7-epoch-substitution-model.py",
+        "docs/fubix-v7-repair-lineage-model.py",
+        "docs/fubix-v7-repair-rollback-model.py",
+        "docs/fubix-v7-transition-authority-laundering-model.py",
+        "docs/fubix-v8-authorization-chain-liveness-model.py",
+        "docs/fubix-v8-checkpoint-fork-model.py",
+        "docs/fubix-v8-policy-laundering-model.py",
+        "docs/fubix-v9-catalog-clock-purge-model.py",
+        "docs/fubix-v9-catalog-merge-model.py",
+        "docs/fubix-v9-checkpoint-recovery-model.py",
+        "docs/fubix-v9-clean-recovery-freshness-model.py",
+        "docs/fubix-v9-quota-grant-model.py",
+        "formal/executable/protocol_v10_browser_durability_model.py",
+        "formal/executable/protocol_v10_delete_journal_model.py",
+        "formal/executable/protocol_v10_descendant_anchor.py",
+        "formal/executable/protocol_v10_local_writer_model.py",
+        "formal/executable/protocol_v10_purge_transaction_model.py",
+        "formal/executable/v10_1_addressed2_collector_failure_model.py",
+        "formal/executable/v10_1_addressed2_collector_no_spin_model.py",
+        "formal/executable/v10_1_addressed2_collector_prefix_model.py",
+        "formal/executable/v10_1_addressed2_pending_index_model.py",
+        "formal/executable/v10_1_addressed2_schema_upgrade_model.py",
+        "formal/executable/v10_1_addressed2_terminal_cleanup_coupling_model.py",
+        "formal/executable/v10_1_collector_starvation_model.py",
+        "formal/executable/v10_1_retained_purge_transaction_model.py",
+        "formal/executable/v10_2_atomic_compaction_node_receipts_model.py",
+        "formal/fubix-v10-executable-model.py",
+        "formal/fubix-v5-executable-model.py",
+        "formal/fubix-v6-executable-model.py",
+        "formal/fubix-v7-executable-model.py",
+        "formal/fubix-v8-executable-model.py",
+        "formal/fubix-v9-executable-model.py",
+        "formal/fubix_v10_false_rejection_journal_model.py",
+        "scripts/adversarial_tests/test_terminal_purge_decoupling.py",
+        "scripts/normalize-macho.py",
+        "scripts/test-browser.py",
+        "scripts/test-cli-compaction.py",
+        "scripts/test-macho-normalization.py",
+        "scripts/test-release-verification.py",
+        "scripts/test-source-export.py",
+        "scripts/verify-release.py",
+        "scripts/verify-trusted-release.py",
+        "scripts/write-release-manifest.py"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/build-web.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/build-web.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/export-source.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/export-source.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/reproducible-build.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/reproducible-build.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/sign-release.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/sign-release.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/stage-release.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/stage-release.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/verify-executable-model.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/verify-executable-model.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/verify-proverif-model.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/verify-proverif-model.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/verify-tla-model.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/verify-tla-model.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "shell syntax scripts/verify-web-build.sh",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/verify-web-build.sh"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_bundle.js",
+      "command": [
+        "node",
+        "--check",
+        "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_bundle.js"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax mockup/ds-base.js",
+      "command": [
+        "node",
+        "--check",
+        "mockup/ds-base.js"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax mockup/support.js",
+      "command": [
+        "node",
+        "--check",
+        "mockup/support.js"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax scripts/browser-test.mjs",
+      "command": [
+        "node",
+        "--check",
+        "scripts/browser-test.mjs"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax web/app.js",
+      "command": [
+        "node",
+        "--check",
+        "web/app.js"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "JavaScript syntax web/storage.js",
+      "command": [
+        "node",
+        "--check",
+        "web/storage.js"
+      ],
+      "exit_code": 0,
+      "output": ""
+    },
+    {
+      "label": "WASM import/export shape",
+      "command": [
+        "node",
+        "--input-type=module",
+        "-e",
+        "import fs from 'node:fs'; const data=fs.readFileSync('web/fubix_web.wasm'); if(!WebAssembly.validate(data)) throw Error('invalid WASM'); const mod=new WebAssembly.Module(data);const imports=WebAssembly.Module.imports(mod),exports=WebAssembly.Module.exports(mod);if(imports.length!==1||imports[0].module!=='fubix'||imports[0].name!=='host_random'||imports[0].kind!=='function')throw Error('unexpected imports');if(exports.length!==38||!exports.some(x=>x.name==='fubix_op_compact_history'))throw Error('unexpected exports');console.log(JSON.stringify({bytes:data.length,imports,exports:exports.length,compaction_export:true}));"
+      ],
+      "exit_code": 0,
+      "output": "{\"bytes\":1629267,\"imports\":[{\"module\":\"fubix\",\"name\":\"host_random\",\"kind\":\"function\"}],\"exports\":38,\"compaction_export\":true}\n"
+    }
+  ]
+}
+
+===== intake.json =====
+SHA256: 01bdf2a800f16f0c9c4ec5f0a8f95826d79815deaab8223ce8354994d9c359d6
+{
+  "baseline_revision": "f100aa127682199e7fdd9df5d1860ff7dfe008e9",
+  "input_files": {
+    "docs/fubix-latest-comparison.json": {
+      "bytes": 65435,
+      "sha256": "3045e5ae322830a2e423df667a86565bfce93844b6434484d72f96c968573ee7"
+    },
+    "docs/fubix-latest-identity.json": {
+      "bytes": 59016,
+      "sha256": "764bdecab3ea70b164e3fdc705c682ad361cc4b77f2311353c6ed188d22972a1"
+    },
+    "docs/fubix-latest-review-SHA256SUMS": {
+      "bytes": 566,
+      "sha256": "2dd510518cc35c78f1992e57bcaab7a7867f0e95079dd5e207471be9900c9ea7"
+    },
+    "docs/fubix-latest-review.md": {
+      "bytes": 16461,
+      "sha256": "e5ddfcd554359aeb47a3980b55a31971b2b4581b40e51fe1fbbff0c62382e1c9"
+    },
+    "docs/fubix-latest-source-evidence.txt": {
+      "bytes": 67494,
+      "sha256": "535355dc6bbd92ca3968c71f2277b645b5999e6848e34b17b9e006b503e98bb1"
+    },
+    "docs/fubix-latest-verification.txt": {
+      "bytes": 10596,
+      "sha256": "cc43b9c096c7765b91e239297c6e426e089a2cbf8f6cff877e2a24e69bc62da3"
+    }
+  },
+  "unavailable_original_archives": [
+    "fubix.zip",
+    "fubix-f100aa1-source.tar.xz"
+  ],
+  "baseline_verified_counts": {
+    "comparison_file_identities": 375,
+    "declared_file_hashes": 31,
+    "export_file_hashes": 374,
+    "retained_original_review_inputs": 4
+  },
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "python": "3.14.5",
+  "git": "git version 2.54.0"
+}
+
+===== storage-downgrade.json =====
+SHA256: eab2e5254c8e72c995c2ff9599d2a194ec9bae8efc573f6824bc37f90706209a
+{
+  "old_binary_sha256": "248af265afa8dc8ff92c134582d2672005d6f81e4d5774dff0a3f6910990081c",
+  "old_source_revision": "ddd154dcf764932d9b2bf10f5c8b009f02f3b815",
+  "new_store_check_exit": 0,
+  "old_binary_check_exit": 1,
+  "old_binary_error": "2026-09-06T05:44:25.036950Z ERROR fubixd failed error=invalid store configuration: destructive-operation storage schema is unsupported; migrate or use a new directory",
+  "new_schema_refuses_older_binary": true
+}
+
+===== release-readback.json =====
+SHA256: d412e8ed6a1ba074f05a8a1707cf3fe3806914b399cb6c65cdadcf2adcc561f4
+{
+  "source_revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+  "source_tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c",
+  "files": {
+    "fubix": {
+      "bytes": 6820048,
+      "sha256": "2ba2ccb22439d5e4bf4566e2c6c60001074472bf0be076bc5b13e6a5b4c56614",
+      "executable": true
+    },
+    "fubixd": {
+      "bytes": 4465504,
+      "sha256": "33dd077c28ea84b214e881fd71edb3c859a4a269817b965012b13f10ef20e32d",
+      "executable": true
+    },
+    "release-manifest.json": {
+      "bytes": 1660,
+      "sha256": "32f64789e40c104b2e1831cc17e3afc01b4a4b95e59b32b43a8af54183f5b4f0",
+      "executable": false
+    },
+    "web/app.css": {
+      "bytes": 24785,
+      "sha256": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+      "executable": false
+    },
+    "web/app.js": {
+      "bytes": 69337,
+      "sha256": "95292cdfed1f601287e490c6b442451d165f4bbb417d44ec7fab06b4b96764dd",
+      "executable": false
+    },
+    "web/favicon.svg": {
+      "bytes": 299,
+      "sha256": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+      "executable": false
+    },
+    "web/fubix_web.wasm": {
+      "bytes": 1629267,
+      "sha256": "f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245",
+      "executable": true
+    },
+    "web/index.html": {
+      "bytes": 3380,
+      "sha256": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+      "executable": false
+    },
+    "web/security-headers.txt": {
+      "bytes": 752,
+      "sha256": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+      "executable": false
+    },
+    "web/storage.js": {
+      "bytes": 8923,
+      "sha256": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66",
+      "executable": false
+    }
+  },
+  "manifest": {
+    "assets": [
+      {
+        "path": "fubix",
+        "sha256": "2ba2ccb22439d5e4bf4566e2c6c60001074472bf0be076bc5b13e6a5b4c56614",
+        "size": 6820048
+      },
+      {
+        "path": "fubixd",
+        "sha256": "33dd077c28ea84b214e881fd71edb3c859a4a269817b965012b13f10ef20e32d",
+        "size": 4465504
+      },
+      {
+        "path": "web/app.css",
+        "sha256": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+        "size": 24785
+      },
+      {
+        "path": "web/app.js",
+        "sha256": "95292cdfed1f601287e490c6b442451d165f4bbb417d44ec7fab06b4b96764dd",
+        "size": 69337
+      },
+      {
+        "path": "web/favicon.svg",
+        "sha256": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+        "size": 299
+      },
+      {
+        "path": "web/fubix_web.wasm",
+        "sha256": "f4d2df2916265568f9ea517a6e6dd81473010baebbe837d620c2ed53a9a35245",
+        "size": 1629267
+      },
+      {
+        "path": "web/index.html",
+        "sha256": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+        "size": 3380
+      },
+      {
+        "path": "web/security-headers.txt",
+        "sha256": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+        "size": 752
+      },
+      {
+        "path": "web/storage.js",
+        "sha256": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66",
+        "size": 8923
+      }
+    ],
+    "build_workflow_sha256": "d0f8c19fe631a290789464ed003173e80041d906ec08e0e98e89c319e91103e7",
+    "linker": "Apple clang version 21.0.0 (clang-2100.3.25.1)",
+    "manifest_version": 2,
+    "package_version": "0.10.0",
+    "protocol_version": 10,
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14);binary: rustc;commit-hash: 1159e78c4747b02ef996e55082b704c09b970588;commit-date: 2025-09-14;host: aarch64-apple-darwin;release: 1.90.0;LLVM version: 20.1.8",
+    "source_date_epoch": 1788673646,
+    "source_repository": "git@github.com:19h/fubix.git",
+    "source_revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+    "source_tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c"
+  },
+  "checks": [
+    {
+      "command": [
+        "python3",
+        "scripts/verify-release.py",
+        "/Users/int/dev/fubix/target/latest-verification/release",
+        "0.10.0"
+      ],
+      "exit_code": 0,
+      "output": "verified release 0.10.0 (9 assets)\n"
+    },
+    {
+      "command": [
+        "codesign",
+        "--verify",
+        "--strict",
+        "--verbose=2",
+        "/Users/int/dev/fubix/target/latest-verification/release/fubix"
+      ],
+      "exit_code": 0,
+      "output": "/Users/int/dev/fubix/target/latest-verification/release/fubix: valid on disk\n/Users/int/dev/fubix/target/latest-verification/release/fubix: satisfies its Designated Requirement\n"
+    },
+    {
+      "command": [
+        "codesign",
+        "--verify",
+        "--strict",
+        "--verbose=2",
+        "/Users/int/dev/fubix/target/latest-verification/release/fubixd"
+      ],
+      "exit_code": 0,
+      "output": "/Users/int/dev/fubix/target/latest-verification/release/fubixd: valid on disk\n/Users/int/dev/fubix/target/latest-verification/release/fubixd: satisfies its Designated Requirement\n"
+    },
+    {
+      "command": [
+        "/Users/int/dev/fubix/target/latest-verification/release/fubix",
+        "--version"
+      ],
+      "exit_code": 0,
+      "output": "fubix 0.10.0\n"
+    },
+    {
+      "command": [
+        "/Users/int/dev/fubix/target/latest-verification/release/fubixd",
+        "--version"
+      ],
+      "exit_code": 0,
+      "output": "fubixd 0.10.0\n"
+    }
+  ],
+  "two_clean_builds_equal": true,
+  "reproducible_command_exit": 0
+}
+
+===== independent source ZIP/directory comparison =====
+COMMAND: python3 target/latest-verification/verify-source.py 6e2bcb5 target/latest-verification/fubix-6e2bcb5-source.zip target/latest-verification/source-6e2bcb5 target/latest-verification/source-6e2bcb5-manifest.json
+OBSERVED_EXIT_CODE: 0
+{
+  "revision": "6e2bcb5d45d37e0188079c198bdc42eaa3dc65e5",
+  "tree": "cf78bfd641eb7f01ae770a5f3a2bea757a7b724c",
+  "archive": "fubix-6e2bcb5-source.zip",
+  "archive_bytes": 6977647,
+  "archive_sha256": "e0bb32263eace659099b8de45af11877620da50ab249cbd334eb4db1508fb266",
+  "zip_crc": true,
+  "duplicate_members": 0,
+  "prohibited_files": 0,
+  "path_collisions": 0,
+  "zip_and_directory_equal_git": true,
+  "file_count": 386,
+  "omitted_tracked_paths": [
+    "fubixd.toml"
+  ],
+  "review_inputs_preserved": 6
+}
+
+===== independent source verifier used for readback =====
+#!/usr/bin/env python3
+"""Independent Git-blob, ZIP and extracted-directory identity comparison."""
+from pathlib import Path,PurePosixPath
+import hashlib,json,stat,subprocess,sys,unicodedata,zipfile
+revision,archive_name,directory_name,report_name=sys.argv[1:]
+revision=subprocess.check_output(['git','rev-parse',revision],text=True).strip()
+archive,directory,report=map(Path,(archive_name,directory_name,report_name))
+allow={'.cargo','.github','.gitattributes','.gitignore','Cargo.lock','Cargo.toml','README.md','crates','deny.toml','docs','formal','mockup','release','rust-toolchain.toml','scripts','web'}
+records=subprocess.check_output(['git','ls-tree','-r','-z',revision]).split(b'\0')[:-1]
+expected={};omitted=[];portable={}
+for record in records:
+ meta,path=record.split(b'\t',1);mode,kind,oid=meta.decode().split();path=path.decode()
+ if PurePosixPath(path).parts[0] not in allow:
+  omitted.append(path);continue
+ assert kind=='blob' and mode in ('100644','100755'),(path,kind,mode)
+ parts=PurePosixPath(path).parts
+ assert not any(x.casefold() in ('.git','__macosx','__pycache__','fubix-data','.ds_store') or x.startswith('._') for x in parts),path
+ assert PurePosixPath(path).suffix.casefold() not in ('.redb','.sqlite','.sqlite3','.pyc','.pyo'),path
+ for end in range(1,len(parts)+1):
+  prefix='/'.join(parts[:end]);key=unicodedata.normalize('NFC',prefix).casefold()
+  assert portable.setdefault(key,prefix)==prefix,path
+ data=subprocess.check_output(['git','cat-file','blob',oid])
+ expected[path]=(data,mode)
+assert omitted==['fubixd.toml'],omitted
+with zipfile.ZipFile(archive) as z:
+ assert z.testzip() is None
+ assert z.comment.decode()==revision
+ assert len(z.namelist())==len(set(z.namelist()))
+ files={}
+ for i in z.infolist():
+  assert i.filename=='fubix/' or i.filename.startswith('fubix/'),i.filename
+  assert '..' not in PurePosixPath(i.filename).parts
+  if i.is_dir():continue
+  path=i.filename.removeprefix('fubix/')
+  assert path in expected,path
+  data,mode=expected[path]
+  assert z.read(i)==data,path
+  assert bool((i.external_attr>>16)&0o111)==(mode=='100755'),path
+  files[path]={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'git_mode':mode}
+ assert set(files)==set(expected)
+actual={p.relative_to(directory).as_posix() for p in directory.rglob('*') if p.is_file() or p.is_symlink()}
+assert actual==set(expected),(actual-set(expected),set(expected)-actual)
+for path,(data,mode) in expected.items():
+ f=directory/path
+ assert not f.is_symlink() and f.read_bytes()==data,path
+ assert bool(f.stat().st_mode&0o111)==(mode=='100755'),path
+intake=json.loads(Path('target/latest-verification/intake.json').read_text())
+for path,identity in intake['input_files'].items():
+ data=Path(path).read_bytes()
+ assert len(data)==identity['bytes'] and hashlib.sha256(data).hexdigest()==identity['sha256'],path
+output={'revision':revision,'tree':subprocess.check_output(['git','rev-parse',revision+'^{tree}'],text=True).strip(),'archive':archive.name,'archive_bytes':archive.stat().st_size,'archive_sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),'zip_crc':True,'duplicate_members':0,'prohibited_files':0,'path_collisions':0,'zip_and_directory_equal_git':True,'file_count':len(files),'omitted_tracked_paths':omitted,'review_inputs_preserved':len(intake['input_files']),'files':files}
+report.write_text(json.dumps(output,indent=2)+'\n')
+print(json.dumps({k:v for k,v in output.items() if k!='files'},indent=2))
+
+===== new finite compaction/node model output =====
+atomic compaction and pinned-node receipt composition model
+reachable states: 24; explored transitions: 52
+all crash/abort prefixes preserve atomic cutover and complete inventory: True
+terminal recovery retains one openable snapshot and all authorization proofs: True
+journal retirement requires one durable authenticated checkpoint/receipt update: True
+phase/identity/batch/count substitutions rejected: 8
+split-cutover negative control rejected: True
+prior schema-2 model refuses node-policy schema 3: True
