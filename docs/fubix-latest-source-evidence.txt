@@ -1,0 +1,1250 @@
+Source excerpts from fubix.zip
+HEAD f100aa127682199e7fdd9df5d1860ff7dfe008e9
+Archive SHA-256 b06c966cad27ef21bb728a2ac91985bf97808c2b6bab213d425fb826641fb25c
+All line numbers refer to the uploaded file bytes.
+
+--- crates/fubix-store/src/engine.rs:486-504 ---
+486:     TableDefinition::new("object_expiry_cursor_v10_1");
+487: /// Persistent bounded-scan cursor for the child-permit expiry index.
+488: pub(crate) const CHILD_PERMIT_EXPIRY_CURSOR: TableDefinition<'static, u8, &[u8; 56]> =
+489:     TableDefinition::new("child_permit_expiry_cursor_v10_1");
+490: /// Persistent bounded-scan cursor for destructive-operation expiry.
+491: ///
+492: /// This is an exclusive scan boundary, not a reference to a live index row.
+493: /// Collection and repair may remove that row without invalidating the boundary.
+494: /// A complete sweep wraps it; a boundary beyond the horizon starts a new sweep.
+495: pub(crate) const PURGE_BATCH_EXPIRY_CURSOR: TableDefinition<'static, u8, &[u8; 60]> =
+496:     TableDefinition::new("purge_batch_expiry_cursor_v10_1");
+497: const COLLECT_CURSOR_KEY: u8 = 0;
+498: 
+499: /// How long a recorded request outcome is retained for idempotent replay.
+500: pub const NONCE_RETENTION: Duration = Duration::from_secs(24 * 3600);
+501: /// Maximum time between a linearized child authorization and its persistence.
+502: pub(crate) const CHILD_PERMIT_TTL: Duration = Duration::from_secs(10 * 60);
+503: /// Maximum immutable children (including pending reservations) per Drop.
+504: pub(crate) const MAX_DROP_CHILD_OBJECTS: u32 = 4_096;
+
+--- crates/fubix-store/src/engine.rs:4610-4637 ---
+4610:     pub child_permits_reclaimed: usize,
+4611:     /// Expired one-use Invitation claims that were reclaimed.
+4612:     pub invitation_claims_reclaimed: usize,
+4613:     /// Terminal destructive-operation or target-disposition records reclaimed.
+4614:     pub purge_batches_reclaimed: usize,
+4615:     /// Whether the budget was exhausted, meaning more work remains.
+4616:     pub more_work: bool,
+4617:     /// A bounded expiry cursor advanced even if no object could yet be removed.
+4618:     ///
+4619:     /// Kept internal so callers cannot infer per-object state from it; the
+4620:     /// public [`Self::made_progress`] predicate lets the collector distinguish
+4621:     /// useful scanning from a no-op retry loop.
+4622:     pub(crate) scan_progress: bool,
+4623:     /// A durable destructive-operation cursor advanced during this pass.
+4624:     pub(crate) destructive_progress: bool,
+4625:     /// Malformed destructive-cleanup records skipped during this bounded pass.
+4626:     ///
+4627:     /// These are reported to the facade only after the transaction commits, so
+4628:     /// one poisoned operation cannot roll back unrelated terminal cleanup on the
+4629:     /// same shard. Storage and I/O errors still abort the transaction normally.
+4630:     pub(crate) corrupt_purge_cleanup_entries: usize,
+4631:     /// Internal cross-shard fences. The facade drains these before returning.
+4632:     pub(crate) expired_child_fences: Vec<ExpiredChildFence>,
+4633: }
+4634: 
+4635: impl CollectReport {
+4636:     /// Whether the pass changed externally visible storage accounting.
+4637:     pub const fn is_empty(&self) -> bool {
+
+--- crates/fubix-store/src/engine.rs:4839-4937 ---
+4839: fn purge_cleanup_ready(txn: &WriteTransaction, key: &[u8; 60]) -> Result<bool> {
+4840:     let batch_key = <[u8; 52]>::try_from(&key[8..]).map_err(|_| StoreError::Corrupt {
+4841:         context: "purge expiry index key",
+4842:     })?;
+4843:     let expiry = Timestamp::from_secs(u64::from_be_bytes(key[..8].try_into().map_err(|_| {
+4844:         StoreError::Corrupt {
+4845:             context: "purge expiry index expiry",
+4846:         }
+4847:     })?));
+4848:     if let Some(stored) = txn.open_table(PURGE_BATCH)?.get(&batch_key)? {
+4849:         let record: PurgeOperationRecord = decode(stored.value(), "purge operation")?;
+4850:         let anchor = Locator::from_slice(&batch_key[..32]).ok_or(StoreError::Corrupt {
+4851:             context: "purge operation anchor key",
+4852:         })?;
+4853:         if batch_key[32..48] != *record.manifest.operation_id.as_bytes()
+4854:             || batch_key[48..] != 0u32.to_be_bytes()
+4855:             || record.absolute_max_expiry != expiry
+4856:             || !purge_record_is_executable(anchor, &record)
+4857:             || (!record.terminal && !purge_anchor_state_valid(txn, anchor, &record)?)
+4858:         {
+4859:             return Err(StoreError::Corrupt {
+4860:                 context: "purge operation is malformed at collection boundary",
+4861:             });
+4862:         }
+4863:         return Ok(record.terminal && txn.open_table(PURGE_SYNCED)?.get(&batch_key)?.is_some());
+4864:     }
+4865:     let evidence = txn.open_table(PURGE_TERMINAL_EVIDENCE)?;
+4866:     let Some(stored) = evidence.get(&batch_key)? else {
+4867:         // A target disposition may be committed before its anchor operation
+4868:         // terminalizes. Absence of local terminal evidence is never authority
+4869:         // to reclaim it.
+4870:         return Ok(false);
+4871:     };
+4872:     let receipt: DestructiveReceipt = decode(stored.value(), "terminal purge evidence")?;
+4873:     if !terminal_evidence_matches(&batch_key, &receipt, expiry) {
+4874:         return Err(StoreError::Corrupt {
+4875:             context: "terminal purge evidence does not match its expiry index",
+4876:         });
+4877:     }
+4878:     Ok(true)
+4879: }
+4880: 
+4881: fn selectable_expired_purge_batches(
+4882:     txn: &WriteTransaction,
+4883:     horizon: &[u8; 60],
+4884:     budget: usize,
+4885: ) -> Result<(Vec<[u8; 60]>, bool, bool, usize)> {
+4886:     if budget == 0 {
+4887:         return Ok((Vec::new(), false, false, 0));
+4888:     }
+4889:     let previous_cursor = txn
+4890:         .open_table(PURGE_BATCH_EXPIRY_CURSOR)?
+4891:         .get(&COLLECT_CURSOR_KEY)?
+4892:         .map(|stored| *stored.value());
+4893:     let resumed = previous_cursor.is_some_and(|cursor| cursor < *horizon);
+4894:     let start = previous_cursor
+4895:         .filter(|cursor| cursor < horizon)
+4896:         .unwrap_or([0; 60]);
+4897:     let index = txn.open_table(PURGE_BATCH_EXPIRY)?;
+4898:     let mut selected = Vec::with_capacity(budget);
+4899:     let mut examined = 0usize;
+4900:     let mut last_examined = None;
+4901:     let mut corrupt_entries = 0usize;
+4902:     for entry in index.range::<&[u8; 60]>(&start..horizon)? {
+4903:         let (key, _) = entry?;
+4904:         let key = *key.value();
+4905:         if resumed && key == start {
+4906:             continue;
+4907:         }
+4908:         if examined == budget {
+4909:             break;
+4910:         }
+4911:         examined = examined.saturating_add(1);
+4912:         last_examined = Some(key);
+4913:         match purge_cleanup_ready(txn, &key) {
+4914:             Ok(true) => selected.push(key),
+4915:             Ok(false) => {}
+4916:             Err(StoreError::Corrupt { .. }) => {
+4917:                 // Keep the row and surface corruption after this transaction
+4918:                 // commits. Failing here would roll back every unrelated cleanup
+4919:                 // selected earlier in the same bounded pass and would leave the
+4920:                 // cursor pinned forever on this poisoned prefix.
+4921:                 corrupt_entries = corrupt_entries.saturating_add(1);
+4922:             }
+4923:             Err(error) => return Err(error),
+4924:         }
+4925:     }
+4926:     let exhausted_budget = examined == budget;
+4927:     drop(index);
+4928:     let mut cursor = txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)?;
+4929:     if exhausted_budget {
+4930:         if let Some(last_examined) = last_examined {
+4931:             cursor.insert(&COLLECT_CURSOR_KEY, &last_examined)?;
+4932:         }
+4933:     } else {
+4934:         cursor.remove(&COLLECT_CURSOR_KEY)?;
+4935:     }
+4936:     Ok((selected, exhausted_budget, examined > 0, corrupt_entries))
+4937: }
+
+--- crates/fubix-store/src/engine.rs:5280-5325 ---
+5280:             false
+5281:         }
+5282:     };
+5283:     if stale_permit_cursor {
+5284:         txn.open_table(CHILD_PERMIT_EXPIRY_CURSOR)?
+5285:             .remove(&COLLECT_CURSOR_KEY)?;
+5286:     }
+5287: 
+5288:     // Terminal operations and target dispositions are independently reclaimable
+5289:     // only after this shard holds exact durable terminal evidence. A persistent
+5290:     // cursor rotates past not-yet-terminal entries without a global cleanup gate
+5291:     // or a zero-delay all-blocked loop.
+5292:     let mut purge_horizon = [0u8; 60];
+5293:     purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+5294:     let (reclaimable, purge_work_remains, purge_scan_progress, corrupt_purge_cleanup_entries) =
+5295:         selectable_expired_purge_batches(txn, &purge_horizon, budget)?;
+5296:     report.more_work |= purge_work_remains;
+5297:     report.scan_progress |= purge_scan_progress;
+5298:     report.corrupt_purge_cleanup_entries = report
+5299:         .corrupt_purge_cleanup_entries
+5300:         .saturating_add(corrupt_purge_cleanup_entries);
+5301:     for key in reclaimable {
+5302:         let batch_key = <[u8; 52]>::try_from(key.get(8..).ok_or(StoreError::Corrupt {
+5303:             context: "purge expiry index key",
+5304:         })?)
+5305:         .map_err(|_| StoreError::Corrupt {
+5306:             context: "purge expiry index key",
+5307:         })?;
+5308:         clear_purge_dispositions(txn, &batch_key)?;
+5309:         remove_pending_purge(txn, &batch_key)?;
+5310:         txn.open_table(PURGE_SYNCED)?.remove(&batch_key)?;
+5311:         txn.open_table(PURGE_TERMINAL_EVIDENCE)?
+5312:             .remove(&batch_key)?;
+5313:         txn.open_table(PURGE_BATCH)?.remove(&batch_key)?;
+5314:         txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
+5315:         report.purge_batches_reclaimed = report.purge_batches_reclaimed.saturating_add(1);
+5316:     }
+5317: 
+5318:     // Keep the exclusive boundary even when the last examined row was
+5319:     // reclaimed. Resetting here would repeatedly rescan the blocked prefix.
+5320:     Ok(report)
+5321: }
+5322: 
+5323: /// The result of a cross-table consistency check.
+5324: #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+5325: pub struct ConsistencyReport {
+
+--- crates/fubix-store/src/engine.rs:5635-5700 ---
+5635:     {
+5636:         let cursors = txn.open_table(CHILD_PERMIT_EXPIRY_CURSOR)?;
+5637:         if let Some(cursor) = cursors.get(&COLLECT_CURSOR_KEY)?
+5638:             && txn
+5639:                 .open_table(CHILD_PERMIT_EXPIRY)?
+5640:                 .get(cursor.value())?
+5641:                 .is_none()
+5642:         {
+5643:             report.stale_collection_cursors = report.stale_collection_cursors.saturating_add(1);
+5644:             stale_permit_cursor = true;
+5645:         }
+5646:     }
+5647:     {
+5648:         let cursors = txn.open_table(PURGE_PENDING_CURSOR)?;
+5649:         if let Some(cursor) = cursors.get(&COLLECT_CURSOR_KEY)?
+5650:             && txn
+5651:                 .open_table(PURGE_PENDING)?
+5652:                 .get(cursor.value())?
+5653:                 .is_none()
+5654:         {
+5655:             report.stale_collection_cursors = report.stale_collection_cursors.saturating_add(1);
+5656:             stale_pending_cursor = true;
+5657:         }
+5658:     }
+5659:     // PURGE_BATCH_EXPIRY_CURSOR is an exclusive key boundary. An absent row
+5660:     // is valid, including after repair below removes an orphan expiry entry.
+5661: 
+5662:     if repair {
+5663:         for (key, record) in rewrite_operations {
+5664:             txn.open_table(PURGE_BATCH)?
+5665:                 .insert(&key, record.to_canonical().as_slice())?;
+5666:         }
+5667:         for key in add_expiry {
+5668:             txn.open_table(PURGE_BATCH_EXPIRY)?.insert(&key, ())?;
+5669:         }
+5670:         for key in add_work {
+5671:             txn.open_table(PURGE_PENDING)?.insert(&key, ())?;
+5672:         }
+5673:         for key in remove_work {
+5674:             remove_pending_purge(txn, &key)?;
+5675:         }
+5676:         for key in remove_synced {
+5677:             txn.open_table(PURGE_SYNCED)?.remove(&key)?;
+5678:         }
+5679:         for key in remove_expiry {
+5680:             txn.open_table(PURGE_BATCH_EXPIRY)?.remove(&key)?;
+5681:         }
+5682:         if stale_object_cursor {
+5683:             txn.open_table(OBJECT_EXPIRY_CURSOR)?
+5684:                 .remove(&COLLECT_CURSOR_KEY)?;
+5685:         }
+5686:         if stale_permit_cursor {
+5687:             txn.open_table(CHILD_PERMIT_EXPIRY_CURSOR)?
+5688:                 .remove(&COLLECT_CURSOR_KEY)?;
+5689:         }
+5690:         if stale_pending_cursor {
+5691:             txn.open_table(PURGE_PENDING_CURSOR)?
+5692:                 .remove(&COLLECT_CURSOR_KEY)?;
+5693:         }
+5694:     }
+5695:     Ok(())
+5696: }
+5697: 
+5698: /// Checks cross-table consistency, optionally repairing what it finds.
+5699: ///
+5700: /// redb commits atomically, so a crash cannot produce an inconsistency here; this
+
+--- crates/fubix-store/src/engine.rs:7319-7440 ---
+7319:     fn assert_cleanup_schedule(kinds: [u8; 4], budget: usize, malformed_evidence: bool) {
+7320:         let directory = tempfile::tempdir().unwrap();
+7321:         let path = directory.path().join("schedule.redb");
+7322:         let database = Database::create(&path).unwrap();
+7323:         let txn = database.begin_write().unwrap();
+7324:         initialize(&txn).unwrap();
+7325:         let keys = seed_cleanup_schedule(&txn, kinds, malformed_evidence);
+7326:         txn.commit().unwrap();
+7327: 
+7328:         let txn = database.begin_write().unwrap();
+7329:         assert_eq!(
+7330:             collect(&txn, Timestamp::from_secs(100), 4).unwrap(),
+7331:             CollectReport::default()
+7332:         );
+7333:         let zero_budget = collect(&txn, Timestamp::from_secs(101), 0).unwrap();
+7334:         assert!(!zero_budget.made_progress());
+7335:         assert_eq!(zero_budget.corrupt_purge_cleanup_entries, 0);
+7336:         let candidate = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+7337:         assert_eq!(candidate.purge_batches_reclaimed, 1);
+7338:         assert_eq!(candidate.corrupt_purge_cleanup_entries, 2);
+7339:         txn.abort().unwrap();
+7340:         drop(database);
+7341: 
+7342:         let mut reclaimed = 0;
+7343:         let mut corrupt = 0;
+7344:         let mut finished = false;
+7345:         // At most four budget-one passes plus one
+7346:         // horizon pass; reopening verifies durable cursor progress.
+7347:         for pass in 0..5 {
+7348:             let database = Database::open(&path).unwrap();
+7349:             let txn = database.begin_write().unwrap();
+7350:             if pass == 0 {
+7351:                 assert_eq!(
+7352:                     txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+7353:                     4
+7354:                 );
+7355:                 assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 4);
+7356:                 assert!(
+7357:                     txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7358:                         .unwrap()
+7359:                         .get(&COLLECT_CURSOR_KEY)
+7360:                         .unwrap()
+7361:                         .is_none()
+7362:                 );
+7363:             }
+7364:             let report = collect(&txn, Timestamp::from_secs(101), budget).unwrap();
+7365:             assert!(
+7366:                 report.corrupt_purge_cleanup_entries + report.purge_batches_reclaimed <= budget
+7367:             );
+7368:             reclaimed += report.purge_batches_reclaimed;
+7369:             corrupt += report.corrupt_purge_cleanup_entries;
+7370:             finished = !report.more_work;
+7371:             let cursor = txn
+7372:                 .open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7373:                 .unwrap()
+7374:                 .get(&COLLECT_CURSOR_KEY)
+7375:                 .unwrap()
+7376:                 .map(|value| *value.value());
+7377:             assert_eq!(cursor.is_some(), report.more_work);
+7378:             // A zero-budget retry must preserve an existing cursor.
+7379:             let zero_budget = collect(&txn, Timestamp::from_secs(101), 0).unwrap();
+7380:             assert!(!zero_budget.made_progress());
+7381:             assert_eq!(zero_budget.corrupt_purge_cleanup_entries, 0);
+7382:             assert_eq!(
+7383:                 txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7384:                     .unwrap()
+7385:                     .get(&COLLECT_CURSOR_KEY)
+7386:                     .unwrap()
+7387:                     .map(|value| *value.value()),
+7388:                 cursor
+7389:             );
+7390:             txn.commit().unwrap();
+7391:             if finished {
+7392:                 break;
+7393:             }
+7394:         }
+7395:         assert!(finished, "bounded sweep did not reach its horizon");
+7396:         assert_eq!(reclaimed, 1);
+7397:         assert_eq!(corrupt, 2);
+7398:         let database = Database::open(&path).unwrap();
+7399:         let txn = database.begin_write().unwrap();
+7400:         for (index, key) in keys.iter().enumerate() {
+7401:             assert_eq!(
+7402:                 txn.open_table(PURGE_BATCH_EXPIRY)
+7403:                     .unwrap()
+7404:                     .get(key)
+7405:                     .unwrap()
+7406:                     .is_some(),
+7407:                 kinds[index] != 3
+7408:             );
+7409:         }
+7410:         assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 3);
+7411:         // The cursor wraps and reports retained corruption again.
+7412:         let report = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+7413:         assert_eq!(report.corrupt_purge_cleanup_entries, 2);
+7414:         assert_eq!(report.purge_batches_reclaimed, 0);
+7415:         assert!(!report.more_work);
+7416:         txn.commit().unwrap();
+7417:     }
+7418: 
+7419:     #[test]
+7420:     fn poisoned_cleanup_cursor_commits_and_wraps_across_all_schedules() {
+7421:         let mut schedules = 0;
+7422:         // Enumerate all 4^4 assignments and keep exactly the 4! permutations.
+7423:         for encoded in 0..256usize {
+7424:             let kinds =
+7425:                 core::array::from_fn(|index| u8::try_from((encoded >> (2 * index)) & 3).unwrap());
+7426:             if (0..4).any(|i| (i + 1..4).any(|j| kinds[i] == kinds[j])) {
+7427:                 continue;
+7428:             }
+7429:             for budget in 1..=4 {
+7430:                 for malformed_evidence in [false, true] {
+7431:                     assert_cleanup_schedule(kinds, budget, malformed_evidence);
+7432:                     schedules += 1;
+7433:                 }
+7434:             }
+7435:         }
+7436:         assert_eq!(schedules, 192);
+7437:     }
+7438: 
+7439:     #[test]
+7440:     fn cleanup_boundary_survives_removal_and_consistency_repair() {
+
+--- crates/fubix-store/src/engine.rs:7440-7576 ---
+7440:     fn cleanup_boundary_survives_removal_and_consistency_repair() {
+7441:         let directory = tempfile::tempdir().unwrap();
+7442:         let database = Database::create(directory.path().join("removed-boundary.redb")).unwrap();
+7443:         let txn = database.begin_write().unwrap();
+7444:         initialize(&txn).unwrap();
+7445:         let keys = seed_cleanup_schedule(&txn, [3, 2, 2, 2], false);
+7446:         let first = collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+7447:         assert_eq!(first.purge_batches_reclaimed, 1);
+7448:         assert!(first.more_work);
+7449:         assert!(check(&txn, false).unwrap().is_consistent());
+7450:         assert!(check(&txn, true).unwrap().is_consistent());
+7451:         assert_eq!(
+7452:             *txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7453:                 .unwrap()
+7454:                 .get(&COLLECT_CURSOR_KEY)
+7455:                 .unwrap()
+7456:                 .unwrap()
+7457:                 .value(),
+7458:             keys[0]
+7459:         );
+7460:         txn.commit().unwrap();
+7461:         let txn = database.begin_write().unwrap();
+7462:         collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+7463:         assert_eq!(
+7464:             *txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7465:                 .unwrap()
+7466:                 .get(&COLLECT_CURSOR_KEY)
+7467:                 .unwrap()
+7468:                 .unwrap()
+7469:                 .value(),
+7470:             keys[1]
+7471:         );
+7472:     }
+7473: 
+7474:     #[test]
+7475:     fn cleanup_sweep_revisits_insertions_behind_the_boundary() {
+7476:         let directory = tempfile::tempdir().unwrap();
+7477:         let database = Database::create(directory.path().join("new-expiry.redb")).unwrap();
+7478:         let txn = database.begin_write().unwrap();
+7479:         initialize(&txn).unwrap();
+7480:         seed_cleanup_schedule(&txn, [3, 2, 2, 2], false);
+7481:         collect(&txn, Timestamp::from_secs(101), 1).unwrap();
+7482:         let receipt = cleanup_test_receipt(Locator::from_bytes([0; 32]), Timestamp::from_secs(100));
+7483:         let batch = purge_batch_key(receipt.locator, receipt.manifest.operation_id, 0);
+7484:         let key = purge_batch_expiry_key(receipt.absolute_max_expiry, batch);
+7485:         txn.open_table(PURGE_TERMINAL_EVIDENCE)
+7486:             .unwrap()
+7487:             .insert(&batch, receipt.to_canonical().as_slice())
+7488:             .unwrap();
+7489:         txn.open_table(PURGE_BATCH_EXPIRY)
+7490:             .unwrap()
+7491:             .insert(&key, ())
+7492:             .unwrap();
+7493:         txn.commit().unwrap();
+7494: 
+7495:         let txn = database.begin_write().unwrap();
+7496:         let tail = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+7497:         assert_eq!(tail.purge_batches_reclaimed, 0);
+7498:         assert!(!tail.more_work);
+7499:         assert!(
+7500:             txn.open_table(PURGE_BATCH_EXPIRY)
+7501:                 .unwrap()
+7502:                 .get(&key)
+7503:                 .unwrap()
+7504:                 .is_some()
+7505:         );
+7506:         txn.commit().unwrap();
+7507:         let txn = database.begin_write().unwrap();
+7508:         assert_eq!(
+7509:             collect(&txn, Timestamp::from_secs(101), 4)
+7510:                 .unwrap()
+7511:                 .purge_batches_reclaimed,
+7512:             1
+7513:         );
+7514:         assert!(
+7515:             txn.open_table(PURGE_BATCH_EXPIRY)
+7516:                 .unwrap()
+7517:                 .get(&key)
+7518:                 .unwrap()
+7519:                 .is_none()
+7520:         );
+7521:         // An arbitrary future boundary is derived scan state, not deletion
+7522:         // authority: the next pass ignores it and starts at the current horizon.
+7523:         txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7524:             .unwrap()
+7525:             .insert(&COLLECT_CURSOR_KEY, &[0xff; 60])
+7526:             .unwrap();
+7527:         let restarted = collect(&txn, Timestamp::from_secs(101), 4).unwrap();
+7528:         assert_eq!(restarted.purge_batches_reclaimed, 0);
+7529:         assert!(!restarted.more_work);
+7530:         assert!(
+7531:             txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7532:                 .unwrap()
+7533:                 .get(&COLLECT_CURSOR_KEY)
+7534:                 .unwrap()
+7535:                 .is_none()
+7536:         );
+7537:     }
+7538: 
+7539:     #[test]
+7540:     fn purge_cleanup_storage_errors_remain_transaction_fatal() {
+7541:         let directory = tempfile::tempdir().unwrap();
+7542:         let database = Database::create(directory.path().join("storage-error.redb")).unwrap();
+7543:         let txn = database.begin_write().unwrap();
+7544:         initialize(&txn).unwrap();
+7545:         seed_cleanup_schedule(&txn, [3, 0, 1, 2], false);
+7546:         txn.commit().unwrap();
+7547: 
+7548:         let txn = database.begin_write().unwrap();
+7549:         // Real redb TableAlreadyOpen failure: only record corruption is deferred.
+7550:         let held_table = txn.open_table(PURGE_TERMINAL_EVIDENCE).unwrap();
+7551:         assert!(matches!(
+7552:             collect(&txn, Timestamp::from_secs(101), 4),
+7553:             Err(StoreError::Engine(_))
+7554:         ));
+7555:         drop(held_table);
+7556:         txn.abort().unwrap();
+7557:         let txn = database.begin_write().unwrap();
+7558:         assert_eq!(
+7559:             txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+7560:             4
+7561:         );
+7562:         assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 4);
+7563:         assert!(
+7564:             txn.open_table(PURGE_BATCH_EXPIRY_CURSOR)
+7565:                 .unwrap()
+7566:                 .get(&COLLECT_CURSOR_KEY)
+7567:                 .unwrap()
+7568:                 .is_none()
+7569:         );
+7570:     }
+7571: 
+7572:     #[test]
+7573:     fn consistency_checker_repairs_purge_relations_and_stale_cursors() {
+7574:         let directory = tempfile::tempdir().unwrap();
+7575:         let database = Database::create(directory.path().join("purge-consistency.redb")).unwrap();
+7576:         let anchor = Locator::from_bytes([0x41; 32]);
+
+--- crates/fubix-store/src/store.rs:628-660 ---
+628: 
+629:     /// Runs one bounded collection pass across every shard.
+630:     pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
+631:         let (resumed, had_destructive_work, mut deferred_error) =
+632:             self.resume_pending_purges_pass(budget_per_shard).await;
+633:         let mut report = CollectReport {
+634:             destructive_progress: resumed > 0,
+635:             more_work: had_destructive_work,
+636:             ..CollectReport::default()
+637:         };
+638:         // One conservative follow-up observes whether this pass drained the
+639:         // queue; partial target work and terminal-evidence fan-out therefore
+640:         // continue immediately without a global cleanup dependency.
+641: 
+642:         for shard in &self.shards {
+643:             let mut partial = match shard.collect(now, budget_per_shard).await {
+644:                 Ok(partial) => partial,
+645:                 Err(error) => {
+646:                     if deferred_error.is_none() {
+647:                         deferred_error = Some(error);
+648:                     }
+649:                     continue;
+650:                 }
+651:             };
+652:             if partial.corrupt_purge_cleanup_entries != 0 && deferred_error.is_none() {
+653:                 // engine::collect deliberately commits unrelated cleanup before
+654:                 // reporting malformed per-operation metadata. Preserve that
+655:                 // isolation while still making the storage fault visible to the
+656:                 // collector/operator.
+657:                 deferred_error = Some(StoreError::Corrupt {
+658:                     context: "one or more destructive cleanup records are malformed",
+659:                 });
+660:             }
+
+--- crates/fubix-store/src/store.rs:710-721 ---
+710:                         }
+711:                     }
+712:                 }
+713:             }
+714:             report.merge(partial);
+715:         }
+716:         if let Some(error) = deferred_error {
+717:             Err(error)
+718:         } else {
+719:             Ok(report)
+720:         }
+721:     }
+
+--- crates/fubix-store/src/store.rs:796-942 ---
+796:         key[48..].copy_from_slice(target.as_bytes());
+797:         key
+798:     }
+799: 
+800:     #[tokio::test]
+801:     #[expect(
+802:         clippy::too_many_lines,
+803:         reason = "the regression fixture exposes both the committed cleanup and retained poison row"
+804:     )]
+805:     async fn collect_commits_terminal_cleanup_before_reporting_a_poisoned_row() {
+806:         let directory = tempfile::tempdir().unwrap();
+807:         let mut config = StoreConfig::new(directory.path());
+808:         config.shards = 2;
+809:         config.durable = true;
+810:         config.repair_on_open = false;
+811:         let store = Store::open(&config).unwrap();
+812:         let database = store.shards[0].database();
+813: 
+814:         let expiry = Timestamp::from_secs(100);
+815:         let poison_anchor = Locator::from_bytes([0x10; 32]);
+816:         let poison_id = RequestNonce::from_bytes([0x11; 16]);
+817:         let terminal_anchor = Locator::from_bytes([0x20; 32]);
+818:         let terminal_id = RequestNonce::from_bytes([0x21; 16]);
+819:         let terminal_target = Locator::from_bytes([0x22; 32]);
+820:         let target_set_hash = purge_target_set_hash(&[terminal_target]);
+821:         let receipt = DestructiveReceipt {
+822:             operation: Operation::Purge,
+823:             locator: terminal_anchor,
+824:             expected_generation: 7,
+825:             expected_manifest: Digest::from_bytes([0x23; 32]),
+826:             manifest: PurgeManifest {
+827:                 operation_id: terminal_id,
+828:                 target_set_hash,
+829:                 total_targets: 1,
+830:                 batch_count: 1,
+831:             },
+832:             request_commitment: Digest::from_bytes([0x24; 32]),
+833:             absolute_max_expiry: expiry,
+834:             target_count: 1,
+835:             removed_count: 1,
+836:             missing_count: 0,
+837:             terminal_manifest: target_set_hash,
+838:         };
+839:         assert!(receipt.accounting_valid());
+840: 
+841:         let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
+842:         let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
+843:         let poison_expiry_key = purge_batch_expiry_key(expiry, poison_key);
+844:         let terminal_expiry_key = purge_batch_expiry_key(expiry, terminal_key);
+845:         assert!(poison_expiry_key < terminal_expiry_key);
+846: 
+847:         let txn = database.begin_write().unwrap();
+848:         txn.open_table(PURGE_BATCH)
+849:             .unwrap()
+850:             .insert(&poison_key, &[0xff_u8][..])
+851:             .unwrap();
+852:         for key in [poison_expiry_key, terminal_expiry_key] {
+853:             txn.open_table(PURGE_BATCH_EXPIRY)
+854:                 .unwrap()
+855:                 .insert(&key, ())
+856:                 .unwrap();
+857:         }
+858:         txn.open_table(PURGE_TERMINAL_EVIDENCE)
+859:             .unwrap()
+860:             .insert(&terminal_key, receipt.to_canonical().as_slice())
+861:             .unwrap();
+862:         txn.open_table(PURGE_DISPOSITION)
+863:             .unwrap()
+864:             .insert(
+865:                 &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
+866:                 1,
+867:             )
+868:             .unwrap();
+869:         txn.commit().unwrap();
+870: 
+871:         // A deferred fault in shard zero must also allow the next shard to commit.
+872:         let later_database = store.shards[1].database();
+873:         let txn = later_database.begin_write().unwrap();
+874:         txn.open_table(PURGE_BATCH_EXPIRY)
+875:             .unwrap()
+876:             .insert(&terminal_expiry_key, ())
+877:             .unwrap();
+878:         txn.open_table(PURGE_TERMINAL_EVIDENCE)
+879:             .unwrap()
+880:             .insert(&terminal_key, receipt.to_canonical().as_slice())
+881:             .unwrap();
+882:         txn.open_table(PURGE_DISPOSITION)
+883:             .unwrap()
+884:             .insert(
+885:                 &purge_disposition_key(terminal_anchor, terminal_id, terminal_target),
+886:                 1,
+887:             )
+888:             .unwrap();
+889:         txn.commit().unwrap();
+890: 
+891:         assert!(matches!(
+892:             store.collect(Timestamp::from_secs(101), 16).await,
+893:             Err(StoreError::Corrupt {
+894:                 context: "one or more destructive cleanup records are malformed"
+895:             })
+896:         ));
+897: 
+898:         let txn = database.begin_read().unwrap();
+899:         assert!(
+900:             txn.open_table(PURGE_BATCH)
+901:                 .unwrap()
+902:                 .get(&poison_key)
+903:                 .unwrap()
+904:                 .is_some()
+905:         );
+906:         assert!(
+907:             txn.open_table(PURGE_BATCH_EXPIRY)
+908:                 .unwrap()
+909:                 .get(&poison_expiry_key)
+910:                 .unwrap()
+911:                 .is_some()
+912:         );
+913:         assert!(
+914:             txn.open_table(PURGE_TERMINAL_EVIDENCE)
+915:                 .unwrap()
+916:                 .get(&terminal_key)
+917:                 .unwrap()
+918:                 .is_none()
+919:         );
+920:         assert!(
+921:             txn.open_table(PURGE_BATCH_EXPIRY)
+922:                 .unwrap()
+923:                 .get(&terminal_expiry_key)
+924:                 .unwrap()
+925:                 .is_none()
+926:         );
+927:         assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+928:         let txn = later_database.begin_read().unwrap();
+929:         assert_eq!(
+930:             txn.open_table(PURGE_BATCH_EXPIRY).unwrap().len().unwrap(),
+931:             0
+932:         );
+933:         assert_eq!(
+934:             txn.open_table(PURGE_TERMINAL_EVIDENCE)
+935:                 .unwrap()
+936:                 .len()
+937:                 .unwrap(),
+938:             0
+939:         );
+940:         assert_eq!(txn.open_table(PURGE_DISPOSITION).unwrap().len().unwrap(), 0);
+941:     }
+942: }
+
+--- crates/fubix-store/src/shard.rs:284-301 ---
+284:         let mut builder = Database::builder();
+285:         builder.set_cache_size(config.cache_bytes);
+286:         let database = Arc::new(builder.create(path)?);
+287: 
+288:         {
+289:             let txn = database.begin_write()?;
+290:             engine::initialize(&txn)?;
+291:             if config.repair_on_open {
+292:                 let _ = engine::check(&txn, true)?;
+293:                 if !engine::check(&txn, false)?.is_consistent() {
+294:                     return Err(StoreError::Corrupt {
+295:                         context: "startup repair left an unsafe cross-table inconsistency",
+296:                     });
+297:                 }
+298:             }
+299:             txn.commit()?;
+300:         }
+301: 
+
+--- crates/fubix-store/src/shard.rs:749-780 ---
+749:         };
+750: 
+751:         match applied {
+752:             Ok(item) => pending.push(item),
+753:             Err(error) => failure = Some(error),
+754:         }
+755:     }
+756: 
+757:     if let Some(error) = failure {
+758:         txn.abort()?;
+759:         for item in pending {
+760:             item.fail(&error);
+761:         }
+762:         return Err(error);
+763:     }
+764: 
+765:     match txn.commit() {
+766:         Ok(()) => {
+767:             for item in pending {
+768:                 item.release();
+769:             }
+770:             Ok(())
+771:         }
+772:         Err(error) => {
+773:             let error = StoreError::from(error);
+774:             for item in pending {
+775:                 item.fail(&error);
+776:             }
+777:             Err(error)
+778:         }
+779:     }
+780: }
+
+--- crates/fubix-proto/src/wire.rs:74-90 ---
+74: /// Largest number of locators one server-owned purge batch processes.
+75: pub const MAX_PURGE_TARGETS: usize = 256;
+76: /// Largest number of internal batches one purge operation may require.
+77: pub const MAX_PURGE_BATCHES: u32 = 16;
+78: /// Largest complete target set one purge operation may register.
+79: pub const MAX_PURGE_TOTAL_TARGETS: u32 = 4_096;
+80: 
+81: /// Protocol-v10.1 policy for creating a new retained-Drop Purge operation.
+82: ///
+83: /// The snapshot cutover and destructive intent do not yet share one durable
+84: /// client/server linearization point. Existing server-owned operations remain
+85: /// replayable, but every new retained Purge must fail before side effects.
+86: pub const NEW_RETAINED_DROP_PURGE_ALLOWED: bool = false;
+87: 
+88: /// The endpoint paths of §16.1.
+89: pub mod endpoint {
+90:     /// Retrieve an object by locator.
+
+--- crates/fubix-proto/src/wire.rs:982-1035 ---
+982: }
+983: 
+984: /// Request-bound record of one exact purge/delete operation's terminal state.
+985: ///
+986: /// The receipt is bound to the client's already authenticated signed request;
+987: /// a client accepts it only when every field and request commitment equals its
+988: /// crash-surviving journal. For Delete, its commitment is also stored in the
+989: /// active store's locator tombstone through the original lifetime boundary. It
+990: /// is not a server-signed third-party erasure attestation.
+991: #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+992: pub struct DestructiveReceipt {
+993:     /// Destructive operation that reached its terminal state.
+994:     pub operation: Operation,
+995:     /// Head anchor against which it was authorized.
+996:     pub locator: Locator,
+997:     /// Exact predecessor generation.
+998:     pub expected_generation: u64,
+999:     /// Exact predecessor Head manifest.
+1000:     pub expected_manifest: Digest,
+1001:     /// Complete operation identity and signed Purge target-set commitment.
+1002:     pub manifest: PurgeManifest,
+1003:     /// Commitment to the exact signed complete-plan request.
+1004:     pub request_commitment: Digest,
+1005:     /// Immutable lifetime through which the terminal proof is retained.
+1006:     pub absolute_max_expiry: Timestamp,
+1007:     /// Complete authoritative target inventory processed by the operation.
+1008:     pub target_count: u32,
+1009:     /// Targets physically removed by this operation.
+1010:     pub removed_count: u32,
+1011:     /// Targets already absent under an authenticated operation disposition.
+1012:     pub missing_count: u32,
+1013:     /// Commitment to the exact authoritative target inventory processed.
+1014:     ///
+1015:     /// For Purge this equals the signed manifest target-set hash. For Delete,
+1016:     /// whose inventory is resolved atomically by the server, it commits that
+1017:     /// server-owned inventory.
+1018:     pub terminal_manifest: Digest,
+1019: }
+1020: 
+1021: impl DestructiveReceipt {
+1022:     /// Canonical commitment stored in a Delete tombstone and local terminal anchor.
+1023:     pub fn commitment(&self) -> Digest {
+1024:         hash::tagged(labels::DESTRUCTIVE_TERMINAL, &[&self.to_canonical()])
+1025:     }
+1026: 
+1027:     /// Whether terminal accounting is complete and internally consistent.
+1028:     pub fn accounting_valid(&self) -> bool {
+1029:         self.removed_count
+1030:             .checked_add(self.missing_count)
+1031:             .is_some_and(|processed| processed == self.target_count)
+1032:             && (self.operation == Operation::Delete
+1033:                 || self.terminal_manifest == self.manifest.target_set_hash)
+1034:     }
+1035: 
+
+--- scripts/export-source.sh:15-65 ---
+15: cd "$root"
+16: # Keep the export surface explicit. A newly committed operator file or
+17: # top-level data directory is not silently promoted into a source release.
+18: allow=(
+19:   .cargo .github .gitattributes .gitignore Cargo.lock Cargo.toml README.md crates deny.toml
+20:   docs formal mockup release rust-toolchain.toml scripts web
+21: )
+22: selected=()
+23: for path in "${allow[@]}"; do
+24:   if git cat-file -e "HEAD:$path" 2>/dev/null; then
+25:     selected+=("$path")
+26:   fi
+27: done
+28: if [[ ${#selected[@]} -eq 0 ]]; then
+29:   printf 'source tree contains no allowlisted paths\n' >&2
+30:   exit 2
+31: fi
+32: # Validate committed names before extraction, including directory components.
+33: # A case-insensitive checkout can hide a duplicate even from `git diff`.
+34: python3 - "${selected[@]}" <<'PY'
+35: from pathlib import PurePosixPath
+36: import subprocess
+37: import sys
+38: import unicodedata
+39: 
+40: paths = subprocess.check_output(
+41:     ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *sys.argv[1:]]
+42: ).decode("utf-8").split("\0")[:-1]
+43: seen = {}
+44: for path in paths:
+45:     parts = PurePosixPath(path).parts
+46:     if (any(part.casefold() in {"__pycache__", "fubix-data", ".ds_store"} for part in parts)
+47:             or PurePosixPath(path).suffix.casefold() in {".pyc", ".pyo", ".redb", ".sqlite", ".sqlite3"}):
+48:         sys.exit(f"source tree contains prohibited generated or operational state: {path}")
+49:     for end in range(1, len(parts) + 1):
+50:         prefix = "/".join(parts[:end])
+51:         portable = unicodedata.normalize("NFC", prefix).casefold()
+52:         previous = seen.setdefault(portable, prefix)
+53:         if previous != prefix:
+54:             sys.exit(f"source tree contains case/normalization-colliding paths: {previous}, {prefix}")
+55: PY
+56: if ! git diff --quiet --ignore-submodules -- ||
+57:    ! git diff --cached --quiet --ignore-submodules -- ||
+58:    [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+59:   printf 'source export requires a clean, committed source tree\n' >&2
+60:   exit 2
+61: fi
+62: mkdir -p "$output"
+63: git archive --format=tar HEAD -- "${selected[@]}" | tar -xf - -C "$output"
+64: printf 'exported commit %s tree %s\n' \
+65:   "$(git rev-parse --verify HEAD)" "$(git rev-parse --verify 'HEAD^{tree}')"
+
+--- scripts/verify-web-build.sh:1-43 ---
+1: #!/usr/bin/env bash
+2: # Compare two canonical locked WASM builds and the checked-in engine bytes.
+3: set -euo pipefail
+4: 
+5: root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+6: if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--update" ) ]]; then
+7:   printf 'usage: %s [--update]\n' "$0" >&2
+8:   exit 2
+9: fi
+10: scratch="$(mktemp -d)"
+11: trap 'rm -rf -- "$scratch"' EXIT
+12: # Native macOS/Linux builds differed even with remapped visible paths. Use the same
+13: # host, toolchain image, source path, and Cargo home on developer machines and CI.
+14: readonly builder="rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282"
+15: for build in first second; do
+16:   docker run --rm --platform linux/amd64 \
+17:     -v "$root:/usr/src/fubix:ro" -v "$scratch:/out" \
+18:     -e "FUBIX_WEB_OUTPUT=/out/$build.wasm" \
+19:     "$builder" bash -c '
+20:       set -euo pipefail
+21:       apt-get update -qq
+22:       apt-get install -y -qq python3 >/dev/null
+23:       rustup target add --toolchain 1.90.0 wasm32-unknown-unknown
+24:       cd /usr/src/fubix
+25:       CARGO_TARGET_DIR=/tmp/fubix-target CARGO_INCREMENTAL=0 \
+26:         FUBIX_REPRO_FLAGS="" bash scripts/build-web.sh --locked
+27:     '
+28: done
+29: cmp "$scratch/first.wasm" "$scratch/second.wasm"
+30: if [[ "${1:-}" == "--update" ]]; then
+31:   cp "$scratch/first.wasm" "$root/web/fubix_web.wasm"
+32: fi
+33: cmp "$scratch/first.wasm" "$root/web/fubix_web.wasm"
+34: python3 - "$root/web/fubix_web.wasm" <<'PY'
+35: from pathlib import Path
+36: import hashlib
+37: import sys
+38: 
+39: data = Path(sys.argv[1]).read_bytes()
+40: print(f"WASM source correspondence: two fresh builds and web/fubix_web.wasm match ({len(data)} bytes)")
+41: print(f"SHA-256: {hashlib.sha256(data).hexdigest()}")
+42: PY
+43: printf 'Canonical builder: linux/amd64 %s\n' "$builder"
+
+--- scripts/normalize-macho.py:1-69 ---
+1: #!/usr/bin/env python3
+2: """Normalize local Mach-O build identity, then restore an ad-hoc code signature.
+3: 
+4: Apple linker UUIDs can differ between clean builds even when every byte outside
+5: the UUID and code signature matches. Hash the unsigned executable with its UUID
+6: zeroed, use the first 16 digest bytes as its UUID, and regenerate the required
+7: ad-hoc signature. This does not create a trusted release signature.
+8: """
+9: 
+10: from pathlib import Path
+11: import hashlib
+12: import struct
+13: import subprocess
+14: import sys
+15: 
+16: 
+17: def commands(data: bytes) -> list[tuple[int, int, int]]:
+18:     if len(data) < 32 or struct.unpack_from("<I", data)[0] != 0xFEEDFACF:
+19:         raise ValueError("expected a little-endian 64-bit Mach-O executable")
+20:     if struct.unpack_from("<I", data, 12)[0] != 2:
+21:         raise ValueError("expected an executable Mach-O file type")
+22:     count, length = struct.unpack_from("<II", data, 16)
+23:     end = 32 + length
+24:     if end > len(data) or count > length // 8:
+25:         raise ValueError("invalid Mach-O load-command bounds")
+26:     offset = 32
+27:     result = []
+28:     for _ in range(count):
+29:         if offset + 8 > end:
+30:             raise ValueError("truncated Mach-O load command")
+31:         kind, size = struct.unpack_from("<II", data, offset)
+32:         if size < 8 or size % 8 or offset + size > end:
+33:             raise ValueError("invalid Mach-O load-command size")
+34:         result.append((kind, offset, size))
+35:         offset += size
+36:     if offset != end:
+37:         raise ValueError("Mach-O load-command length mismatch")
+38:     return result
+39: 
+40: 
+41: def normalize(path: Path) -> None:
+42:     original = path.read_bytes()
+43:     uuids = [(offset, size) for kind, offset, size in commands(original) if kind == 0x1B]
+44:     if len(uuids) != 1 or uuids[0][1] != 24:
+45:         raise ValueError("expected exactly one LC_UUID command")
+46:     signing = ["codesign", "--force", "--sign", "-", "--timestamp=none",
+47:                "--identifier", path.name, path]
+48:     # Canonicalize the linker's signature padding before hashing. Removing a
+49:     # compiler signature directly can retain padding that codesign itself drops
+50:     # on subsequent runs, which would otherwise break idempotence.
+51:     subprocess.run(signing, check=True)
+52:     subprocess.run(["codesign", "--remove-signature", path], check=True)
+53:     data = bytearray(path.read_bytes())
+54:     uuids = [(offset, size) for kind, offset, size in commands(data) if kind == 0x1B]
+55:     if len(uuids) != 1 or uuids[0][1] != 24:
+56:         raise ValueError("expected exactly one LC_UUID command")
+57:     start = uuids[0][0] + 8
+58:     data[start:start + 16] = bytes(16)
+59:     data[start:start + 16] = hashlib.sha256(data).digest()[:16]
+60:     path.write_bytes(data)
+61:     subprocess.run(signing, check=True)
+62:     subprocess.run(["codesign", "--verify", "--strict", path], check=True)
+63: 
+64: 
+65: if __name__ == "__main__":
+66:     if len(sys.argv) < 2:
+67:         raise SystemExit("usage: normalize-macho.py EXECUTABLE...")
+68:     for argument in sys.argv[1:]:
+69:         normalize(Path(argument))
+
+--- docs/fubix-archive2-remediation.md:1-44 ---
+1: # Archive(2) remediation and verification
+2: 
+3: The four supplied review artifacts were applied to the working repository beginning at `c2c16e53937e0cea3345ea0857f25c30449b8bb8`. The cleanup-isolation patch existed as a file but its source changes were absent. Its six-file remediation was integrated, then strengthened using native regressions. The original review and patch files retain their exact input bytes. Their SHA-256 values are recorded in the accompanying verification evidence.
+4: 
+5: This ledger addresses the review's integration, collection, packaging, and verification impediments. The historical ZIP/TAR comparison was not repeated: those archives were not supplied in this workspace. Their identity remains evidence reported by the input review, not a new measurement here. The repository is the primary implementation evidence. The verified implementation revision is `ddd154dcf764932d9b2bf10f5c8b009f02f3b815`; the final documentation commit adds this ledger and its evidence without changing implementation files.
+6: 
+7: | Requirement derived from the review | Implementation and authoritative verification |
+8: |---|---|
+9: | Integrate the six-file cleanup-isolation patch | `engine.rs`, `store.rs`, the disposition, the adversarial model and its expected output, and the model runner are present in the committed source. Subsequent changes are described below; final files are not claimed to reproduce the original patch's six hashes. |
+10: | A malformed due operation/evidence row must not roll back independent terminal cleanup | Only per-record `StoreError::Corrupt` is deferred during selection. Corrupt rows and their dispositions remain. The shard commits cleanup and cursor progress before the facade reports the generic fault. Native engine and two-shard facade regressions pass. [A1, A2] |
+11: | Continue collection on later shards | The facade regression places a corrupt operation and terminal evidence on shard zero and terminal evidence on shard one, enables durable writes, awaits the corruption error, and reads the committed results from both databases. [A1, A2] |
+12: | Preserve transaction-fatal storage failures | A real redb `TableAlreadyOpen` error is not converted into deferred record corruption. The regression aborts the transaction and verifies retained expiry rows, dispositions, and cursor state. This is not a disk-failure or power-loss simulation. [A2] |
+13: | Bounded progress past poisoned prefixes | Native coverage enumerates 192 schedules, including malformed operation bytes, malformed or mismatched terminal evidence, missing local evidence, and a valid terminal row. It verifies abort/reopen, durable cursor advancement, bounded passes, and wrap. Zero budget changes no cleanup state. [A1, A2] |
+14: | Preserve the scan boundary after reclaiming its row | An additional defect was found by native testing: collection and repair cleared a cursor when its last examined row was reclaimed. The purge-expiry cursor now remains an exclusive key boundary, even if its row is absent. Separate tests exercise repair, insertion behind the boundary, and an arbitrary future boundary. [A1, A2] |
+15: | Retain existing destructive-state checks and protocol boundaries | Existing schema, operation/evidence validation, startup repair, and terminal replay tests pass. New retained-Drop Purge remains disabled by `NEW_RETAINED_DROP_PURGE_ALLOWED = false`. `DestructiveReceipt` remains request-bound and is not a server-signed third-party erasure attestation. |
+16: | Remove the case-colliding tracked document | Both Git blobs were identical: 20,128 bytes, SHA-256 `2ae0e6952bbe2941b805bcc1f1dcea4b51df9852e25de469885a4c80f5cf1a66`. The uppercase path is retained; the redundant lowercase path is removed. Historical source excerpts remain unchanged. |
+17: | Export committed source without operational databases | The exporter retains its clean-commit and explicit-root gates. It now handles macOS paths and rejects case/NFC collisions, including directory components, before extraction. Runtime databases and caches are excluded; accidentally tracked database or desktop metadata inside exported roots is rejected. Twelve fixture tests pass. Actual committed-source export also passed; the delivered archive has a per-file identity manifest. [A3] |
+18: | Execute the previously unavailable native gates | 530 locked workspace tests pass, as do formatting, Clippy with warnings denied, Rust documentation with warnings denied, and native release compilation. Two selected storage regressions also pass under nightly Miri. [A2, A4] |
+19: | Exercise the browser and establish source/WASM correspondence | The isolated Chromium regression passes create, durable IndexedDB state, writer fencing, capability open/fragment scrubbing, and Delete with no console errors. Two fresh canonical builder containers produce the checked-in WASM byte-for-byte. CI now executes these gates, and release staging uses the verified bytes. [A4] |
+20: | Re-run models and release/export verifiers | Executable model outputs match, including the 96-schedule supplied model plus a zero-budget preservation assertion. All eight release-verifier fixtures pass. TLC checks 12,336,121 generated / 894,648 distinct states at depth 23; the two ProVerif correspondence results match the committed evidence. [A5] |
+21: | Verify complete release staging | Two complete clean builds match byte-for-byte: nine assets plus the canonical manifest. The resulting manifest verifies and both native executables run. The native staging build is macOS/aarch64; the browser engine uses the canonical Linux/amd64 builder. [A4, A6] |
+22: 
+23: The native collection schedules use `4! × 4 × 2 = 192` cases: four distinct row classes, budgets 1–4, and two evidence-corruption encodings. The static four-row sweep reaches its horizon within `ceil(4/B) + 1` passes for positive budget `B`; this is a pass-count bound, not a wall-clock latency guarantee. Fixture expiry is exactly 100 s, with checks at 100 s and 101 s. Collection retains the existing strict `< now` expiry boundary.
+24: 
+25: The selection algorithm is: resume strictly after the stored key when it precedes the current horizon; inspect at most `B` records; select only validated terminal records; count and retain record corruption; propagate other errors; persist the last examined boundary or wrap after reaching the horizon; reclaim selected records and commit; then report deferred corruption. For `N` indexed entries, per-row validation cost `V`, and temporary validation storage `M`, selection uses `O(log N + B(log N + V))` time and `O(B + M)` additional space. The selected-key vector contains at most `60B` bytes of key payload, excluding allocator metadata. Reclaiming `D` dispositions additionally costs `O(D log N)` time and `O(D)` temporary keys under the existing cleanup implementation. No constant-time or constant-memory claim is made for arbitrary database corruption.
+26: 
+27: The source-export validator processes path components in expected `O(L)` time and `O(L)` space, where `L` is the total path-component data in the selected commit. Python dictionary hashing supplies the expected-time bound; the actual archive byte comparison additionally costs `O(S)` for `S` exported bytes.
+28: 
+29: | Assumption | Dependent result | Stress test / falsification probe |
+30: |---|---|---|
+31: | A1: Corruption is a logical stored-record fault, and bounded collection continues to be scheduled. | Isolation and eventual progress under the specified corruption condition. | Inject both undecodable and semantically mismatched rows before and after terminal work; enumerate orderings/budgets; retain pending/unproven dispositions. All native cases pass. No remote corruption-creation mechanism is asserted. |
+32: | A2: redb commit/abort semantics and the host storage stack implement the tested transaction contract. | Durability, error ordering, cursor preservation. | Abort then reopen; commit then reopen; inspect both shard databases after a returned facade error; induce a real redb table error; run two focused tests under Miri. Actual power-loss behavior and arbitrary hardware failures remain unknown. |
+33: | A3: The deliverable is a source package rather than an operational backup. | Runtime database exclusion and explicit export allowlist. | Test ignored and committed operational files; compare every exported file to the committed tree; reject missing, staged, untracked, case-colliding, and normalization-colliding source. Operational backups require a separate workflow. |
+34: | A4: Release WASM uses the declared canonical builder; native tests use the recorded host/toolchain. | Byte correspondence and reproducibility claims. | Build twice in separate Linux/amd64 containers from the pinned Rust image and fixed `/usr/src/fubix` path; compare every byte, then run the resulting engine in Chromium. Native macOS/Linux builds differed even after path remapping; their exact variance mechanism was not isolated. The canonical verifier therefore fixes the host and paths. Bootstrap Python packages are fetched through APT and are not claimed to be a hermetic dependency set. |
+35: | A6: Darwin release inputs are compiler-produced, little-endian 64-bit Mach-O executables with an LC_UUID command. | Native identity normalization. | Reject invalid input without modifying it; verify load-command bounds; derive the UUID from the unsigned image with a zeroed UUID after canonicalizing signature padding; regenerate and verify an ad-hoc signature; test executable behavior, equality across three builds, and idempotence. This is local build identity, not trusted release signing. |
+36: | A5: The executable/formal abstractions and TLC state fingerprints represent their declared models. | Bounded model results only. | Compare checked output, run native fault-injection tests independently, and preserve model/native distinctions. A model run is not a proof of the Rust implementation, the browser, or physical erasure. |
+37: 
+38: Bounded additional findings: **high impact** — a reclaimed cursor row caused prefix rescanning; the cursor and repair semantics now agree and are covered natively. **Medium impact** — source export and verification used GNU-specific commands, and native WASM bytes varied across hosts; portable path/size/hash operations and the canonical builder address these observed failures. **Low impact** — desktop/cache files could dirty a source checkout; ignore rules and export rejection handle these without removing runtime state. CLI keyfile fixtures now resolve the macOS temporary-directory alias before testing symlink rejection; the production rejection policy is unchanged. macOS release staging uses the linker's reproducible mode and normalizes the residual UUID/ad-hoc-signature variation. Three separate local native builds match after normalization; their executable behavior and normalization idempotence are verified. Two additional normalization regressions pass. [A6]
+39: 
+40: Quality-gate audit: QG1 — the task required technical implementation and verification, with no normative determination. QG2 — assumptions and falsification probes are registered above. QG3 — each review impediment maps to implementation and current evidence. QG4 — counts, timestamp units, byte lengths, and algorithm bounds are explicit and reproducible. QG5 — zero budget, expiry boundary, retained corruption, missing evidence, removed/future cursors, insertion behind the cursor, aborted transactions, and later-shard progress are covered. QG6 — provenance consists of preserved input hashes, repository source, exact commands, raw test output, builder digest, and artifact hashes. QG7 — bounded additional findings and residual limits are stated.
+41: 
+42: These results do not assert new retained-purge linearization, signed erasure attestations, an exhaustive audit, independent rebuild operators, hosted release attestations, or new deployment approval. No service, PR, release, or source was published remotely.
+43: 
+44: Verification output and input hashes: [`security-review/fubix-archive2-remediation-verification.txt`](security-review/fubix-archive2-remediation-verification.txt). Implementation and protected-boundary hashes: [`security-review/fubix-archive2-remediation-files.json`](security-review/fubix-archive2-remediation-files.json). The delivered source archive has an external per-file manifest identifying its final documentation-inclusive commit.
+
+--- docs/security-review/fubix-archive2-remediation-verification.txt:1-26 ---
+1: Archive(2) remediation verification, 2026-09-06
+2: Implementation revision: ddd154dcf764932d9b2bf10f5c8b009f02f3b815
+3: Input SHA-256 values (original bytes retained):
+4: {
+5:   "docs/fubix-archive2-review.md": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+6:   "docs/fubix-archive2-source-evidence.txt": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+7:   "docs/fubix-archive2-verification.txt": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+8:   "docs/fubix-terminal-cleanup-isolation.patch": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8"
+9: }
+10: Native toolchain: rustc 1.90.0 (1159e78c4 2025-09-14), aarch64-apple-darwin
+11: Miri: 0.1.0 (ad3d0bc141 2026-07-31), rustc 1.99.0-nightly
+12: Python: 3.14.5
+13: Node: v25.8.1
+14: Scope: these are local verification results. Miri is limited to the named tests. The initial supplied-patch Miri run preceded the boundary correction; the separate boundary Miri run exercises that correction. Native full-workspace testing covers the final implementation. The first source export predates the final release tooling and ledger; the delivered source manifest records the final export.
+15: Additional checks with no stdout and exit status 0: cargo fmt --all -- --check; node --check web/app.js; node --check web/storage.js; bash -n on the modified build/export/verification scripts; git diff --check c2c16e5 (immutable raw input whitespace handled by the two explicit .gitattributes entries).
+16: 
+17: COMMAND: cargo test --locked --workspace --all-targets --all-features
+18:    Compiling fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+19:    Compiling fubix-server v0.10.0 (/Users/int/dev/fubix/crates/fubix-server)
+20:    Compiling fubix-client v0.10.0 (/Users/int/dev/fubix/crates/fubix-client)
+21:     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.05s
+22:      Running unittests src/main.rs (target/debug/deps/fubix-47d0d63034645be5)
+23: 
+24: running 27 tests
+25: test app::tests::command_line_secrets_are_redacted_from_debug_output ... ok
+26: test render::tests::a_sigil_is_labelled_as_a_recognition_aid ... ok
+
+--- docs/security-review/fubix-archive2-remediation-verification.txt:983-1025 ---
+983:    Compiling universal-hash v0.6.1
+984:    Compiling cipher v0.5.2
+985:    Compiling aead v0.6.1
+986:    Compiling poly1305 v0.9.1
+987:    Compiling sha3 v0.11.0
+988:    Compiling hmac v0.13.0
+989:    Compiling sha2 v0.11.0
+990:    Compiling shake v0.1.0
+991:    Compiling sha3 v0.12.0
+992:    Compiling turboshake v0.7.1
+993:    Compiling blake2 v0.11.0
+994:    Compiling chacha20 v0.10.2
+995:    Compiling hkdf v0.13.0
+996:    Compiling chacha20poly1305 v0.11.0
+997:    Compiling argon2 v0.6.0
+998:    Compiling ml-kem v0.3.2
+999:    Compiling x25519-dalek v3.0.0
+1000:    Compiling ed25519-dalek v3.0.0
+1001:    Compiling x-wing v0.1.0
+1002:    Compiling hpke v0.14.0
+1003:    Compiling fubix-proto v0.10.0 (/Users/int/dev/fubix/crates/fubix-proto)
+1004:    Compiling fubix-store v0.10.0 (/Users/int/dev/fubix/crates/fubix-store)
+1005:     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.95s
+1006:      Running unittests src/lib.rs (target/miri/aarch64-apple-darwin/debug/build/fubix-store/3d91a6085dd5814e/out/fubix_store-3d91a6085dd5814e)
+1007: 
+1008: running 1 test
+1009: test engine::tests::malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup ... ok
+1010: 
+1011: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 18.47s
+1012: 
+1013: 
+1014: EXIT: 0
+1015: 
+1016: COMMAND: MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p fubix-store --lib cleanup_boundary_survives_removal_and_consistency_repair
+1017:     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+1018:      Running unittests src/lib.rs (target/miri/aarch64-apple-darwin/debug/build/fubix-store/3d91a6085dd5814e/out/fubix_store-3d91a6085dd5814e)
+1019: 
+1020: running 1 test
+1021: test engine::tests::cleanup_boundary_survives_removal_and_consistency_repair ... ok
+1022: 
+1023: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 21.96s
+1024: 
+1025: 
+
+--- docs/security-review/fubix-archive2-remediation-verification.txt:1598-1608 ---
+1598:    Compiling fubix-client v0.10.0 (/usr/src/fubix/crates/fubix-client)
+1599:    Compiling fubix-web v0.10.0 (/usr/src/fubix/crates/fubix-web)
+1600:     Finished `release` profile [optimized] target(s) in 40.48s
+1601: /out/second.wasm  1603145 bytes
+1602: host imports        fubix::host_random
+1603: WASM source correspondence: two fresh builds and web/fubix_web.wasm match (1603145 bytes)
+1604: SHA-256: 88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3
+1605: Canonical builder: linux/amd64 rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282
+1606: 
+1607: EXIT: 0
+1608: 
+
+--- docs/security-review/fubix-archive2-remediation-verification.txt:1630-1680 ---
+1630:   "link": "http://127.0.0.1:56505/#v10/pwGiAQoCAQJQFMkPKvUm",
+1631:   "locationHash": "#/drop",
+1632:   "readBack": "from a real browsercreated through the page",
+1633:   "revisionCount": 1,
+1634:   "dropLayout": {
+1635:     "header": true,
+1636:     "trust": true,
+1637:     "history": true
+1638:   },
+1639:   "shelfCount": "1",
+1640:   "persistence": {
+1641:     "shelf": true,
+1642:     "mutations": null,
+1643:     "destructive": null,
+1644:     "fence": {
+1645:       "revision": 2,
+1646:       "owner": null,
+1647:       "expiresAt": 0
+1648:     },
+1649:     "legacyShelf": null,
+1650:     "legacyMutations": null
+1651:   },
+1652:   "writerSerialization": true,
+1653:   "malformedFenceRejected": true,
+1654:   "staleWriterRejected": true,
+1655:   "fragmentAfterOpen": "#/drop",
+1656:   "fragmentCarriesKey": false,
+1657:   "openedContent": "from a real browsercreated through the p",
+1658:   "openedTier": "control",
+1659:   "afterOpenBody": "fubix\n[ new ]\n[ shelf ]1\n[ key ]\nE64A46DB\nprotocol v10 · no account · no reset\nCONTROL\nSCOPE CTEQ6KXVEZQL\nuntitled\ngeneration 2\n29d23h left\nread+append+edit+merge+hide+expiry+delegate+revoke+rotate+pu",
+1660:   "afterOpenErrors": "[]",
+1661:   "sessionKeyRetained": true,
+1662:   "deletedShelfCount": "0",
+1663:   "afterDeletePersistence": {
+1664:     "shelf": true,
+1665:     "mutations": null,
+1666:     "destructive": null,
+1667:     "fence": {
+1668:       "revision": 8,
+1669:       "owner": null,
+1670:       "expiresAt": 0
+1671:     }
+1672:   }
+1673: }
+1674: console errors: none
+1675: 
+1676: OK
+1677: 
+1678: EXIT: 0
+1679: 
+1680: COMMAND: bash scripts/export-source.sh target/archive2-verification/implementation-source
+
+--- docs/security-review/fubix-archive2-remediation-verification.txt:3238-3268 ---
+3238:     Finished `release` profile [optimized] target(s) in 41.08s
+3239: /out/second.wasm  1603145 bytes
+3240: host imports        fubix::host_random
+3241: WASM source correspondence: two fresh builds and web/fubix_web.wasm match (1603145 bytes)
+3242: SHA-256: 88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3
+3243: Canonical builder: linux/amd64 rust@sha256:618466f4caae45cd6b7b6adfa98764ad462aacf67e7149c6d277c625da9f1282
+3244: /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.ljGL3hSzvl/dist-second/fubix: replacing existing signature
+3245: /private/var/folders/m5/xcy1lpz12mb19rld1y8vxphh0000gn/T/tmp.ljGL3hSzvl/dist-second/fubixd: replacing existing signature
+3246: reproducible release: every staged byte matched across two clean builds
+3247: 
+3248: EXIT: 0
+3249: 
+3250: COMMAND: python3 scripts/verify-release.py target/archive2-verification/release; target/archive2-verification/release/fubix --version; target/archive2-verification/release/fubixd --version
+3251: verified release 0.10.0 (9 assets)
+3252: fubix 0.10.0
+3253: fubixd 0.10.0
+3254: 
+3255: EXIT: 0
+3256: 
+3257: COMMAND: git fsck --full
+3258: dangling blob 18a019e93ec95c2d90001cf6733a009957134095
+3259: dangling blob 2600ad7277b73faf9de46804ff7f62b11d3bdad0
+3260: dangling blob 877055862632e8bbe3b19579cc976eae2a0c979a
+3261: dangling blob 74b4b8aa4e2f05ec495b4ea8ffb2603abc3357af
+3262: dangling blob ba8469add5441a11292819244ba1ca1dfddfcbac
+3263: dangling blob 81d64fdd018473312754f5c3fcd174244bcd2606
+3264: dangling blob 9e46edb1321e1b9d3d1add7be02f94ec4619a40c
+3265: dangling blob 549cef3ac8888bc7d8c29bf99001560bafc4042d
+3266: dangling blob f5bcbcece6e67670916d913b944d77e294258fb8
+3267: 
+3268: EXIT: 0
+

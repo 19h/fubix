@@ -1,0 +1,818 @@
+{
+  "archive_sha256": "b06c966cad27ef21bb728a2ac91985bf97808c2b6bab213d425fb826641fb25c",
+  "head": "f100aa127682199e7fdd9df5d1860ff7dfe008e9",
+  "tree": "751c5fc5a3de26c7cf722b9305616bbbe1e47c5d",
+  "implementation_revision": "ddd154dcf764932d9b2bf10f5c8b009f02f3b815",
+  "changes_after_implementation": [
+    "docs/fubix-archive2-remediation.md",
+    "docs/security-review/fubix-archive2-remediation-files.json",
+    "docs/security-review/fubix-archive2-remediation-verification.txt"
+  ],
+  "tracked_file_count": 375,
+  "tracked_files_match_HEAD": true,
+  "declared_file_hash_checks": [
+    {
+      "path": ".gitattributes",
+      "expected": "b3d58f0ac03f5a6c27683920e5fdd8d363cd818ba76d10102038bc2ced3d4c3c",
+      "actual": "b3d58f0ac03f5a6c27683920e5fdd8d363cd818ba76d10102038bc2ced3d4c3c",
+      "match": true
+    },
+    {
+      "path": ".github/workflows/security.yml",
+      "expected": "03f8e801e6c976558edb669682e85afa11ff9a18aefdf0df51ac0772b0669ed2",
+      "actual": "03f8e801e6c976558edb669682e85afa11ff9a18aefdf0df51ac0772b0669ed2",
+      "match": true
+    },
+    {
+      "path": ".gitignore",
+      "expected": "c57eca1fddf6bd9a81af838c4e4b2b236e74e3ea493383eaaf24225ef4ae7207",
+      "actual": "c57eca1fddf6bd9a81af838c4e4b2b236e74e3ea493383eaaf24225ef4ae7207",
+      "match": true
+    },
+    {
+      "path": "Cargo.lock",
+      "expected": "bc5605b56c50c1f0ab37422ad1831b4961e0e01b5311aa719d0bbe924a19e8d0",
+      "actual": "bc5605b56c50c1f0ab37422ad1831b4961e0e01b5311aa719d0bbe924a19e8d0",
+      "match": true
+    },
+    {
+      "path": "Cargo.toml",
+      "expected": "11219d8d292aeeb881dda5b37ae3a4f8abc77c64a3622d01b6989923485ceb1b",
+      "actual": "11219d8d292aeeb881dda5b37ae3a4f8abc77c64a3622d01b6989923485ceb1b",
+      "match": true
+    },
+    {
+      "path": "README.md",
+      "expected": "d38837dfcada1bb76a072e773dc08b562af18b20e431502abd122b429fc85adf",
+      "actual": "d38837dfcada1bb76a072e773dc08b562af18b20e431502abd122b429fc85adf",
+      "match": true
+    },
+    {
+      "path": "crates/fubix-cli/src/keyfile.rs",
+      "expected": "cdd5466c0d29d06016ba75228ec4e632bbe33e16f341adc8c632cc2cb03e8acb",
+      "actual": "cdd5466c0d29d06016ba75228ec4e632bbe33e16f341adc8c632cc2cb03e8acb",
+      "match": true
+    },
+    {
+      "path": "crates/fubix-proto/src/wire.rs",
+      "expected": "c5afee65a2ef3ff202d9009dc7441b95e5dad293f84655a79d1b81953ab02434",
+      "actual": "c5afee65a2ef3ff202d9009dc7441b95e5dad293f84655a79d1b81953ab02434",
+      "match": true
+    },
+    {
+      "path": "crates/fubix-store/src/engine.rs",
+      "expected": "bae2f0fc90723bc05b3ac71c31d0cb201107ee01699b37095ec68182e2523cb6",
+      "actual": "bae2f0fc90723bc05b3ac71c31d0cb201107ee01699b37095ec68182e2523cb6",
+      "match": true
+    },
+    {
+      "path": "crates/fubix-store/src/shard.rs",
+      "expected": "128a18df2ee664eca7eec520e2723ea734ebcf0df660c48b53e61a377825fa1f",
+      "actual": "128a18df2ee664eca7eec520e2723ea734ebcf0df660c48b53e61a377825fa1f",
+      "match": true
+    },
+    {
+      "path": "crates/fubix-store/src/store.rs",
+      "expected": "a597cb1e2feaa6e49bb637703f68cdcfc94e74b4aaad322ed4e60b52876f95f5",
+      "actual": "a597cb1e2feaa6e49bb637703f68cdcfc94e74b4aaad322ed4e60b52876f95f5",
+      "match": true
+    },
+    {
+      "path": "docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md",
+      "expected": "e9ae42c6c7d334bc7971759628048c6e9434252c3a22a22fc6399b28dc1a4fba",
+      "actual": "e9ae42c6c7d334bc7971759628048c6e9434252c3a22a22fc6399b28dc1a4fba",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-archive2-review.md",
+      "expected": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+      "actual": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-archive2-source-evidence.txt",
+      "expected": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+      "actual": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-archive2-verification.txt",
+      "expected": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+      "actual": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-terminal-cleanup-isolation.patch",
+      "expected": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+      "actual": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+      "match": true
+    },
+    {
+      "path": "docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt",
+      "expected": "115673cc7bf2f8c1667f4509c1d0a0eb29678e43016bfca7e5213ed234fcf06b",
+      "actual": "115673cc7bf2f8c1667f4509c1d0a0eb29678e43016bfca7e5213ed234fcf06b",
+      "match": true
+    },
+    {
+      "path": "rust-toolchain.toml",
+      "expected": "ef994db2f5b4d597d6641f1c9d1a39224b2a3cd2476de2723680394e010bf2be",
+      "actual": "ef994db2f5b4d597d6641f1c9d1a39224b2a3cd2476de2723680394e010bf2be",
+      "match": true
+    },
+    {
+      "path": "scripts/adversarial_tests/test_terminal_purge_decoupling.py",
+      "expected": "309bfedcf9e715684bb81cde60a7d8b3dbe687d1275aca1e94659b01f00c6171",
+      "actual": "309bfedcf9e715684bb81cde60a7d8b3dbe687d1275aca1e94659b01f00c6171",
+      "match": true
+    },
+    {
+      "path": "scripts/build-web.sh",
+      "expected": "37df10a2891c96c4e65f6073e2af95a327a5a5090e744eb1cd59231332f422af",
+      "actual": "37df10a2891c96c4e65f6073e2af95a327a5a5090e744eb1cd59231332f422af",
+      "match": true
+    },
+    {
+      "path": "scripts/export-source.sh",
+      "expected": "1292b99ae0d663b5c4a2b641dc56936a8b692ca20300b47a301f3709da74aeb8",
+      "actual": "1292b99ae0d663b5c4a2b641dc56936a8b692ca20300b47a301f3709da74aeb8",
+      "match": true
+    },
+    {
+      "path": "scripts/normalize-macho.py",
+      "expected": "83447acdf9fd5344a209a52cf7e658981d7386da6f9efcc64c5da5637dc8e646",
+      "actual": "83447acdf9fd5344a209a52cf7e658981d7386da6f9efcc64c5da5637dc8e646",
+      "match": true
+    },
+    {
+      "path": "scripts/reproducible-build.sh",
+      "expected": "c943961770d6544dae38fc6a728f63be67ecc986de8d3129927f62b4a218e9ed",
+      "actual": "c943961770d6544dae38fc6a728f63be67ecc986de8d3129927f62b4a218e9ed",
+      "match": true
+    },
+    {
+      "path": "scripts/stage-release.sh",
+      "expected": "95469314fc64b8e6c04b53a344c6e57eefb9828d3f6633fc9920927d8c1948b8",
+      "actual": "95469314fc64b8e6c04b53a344c6e57eefb9828d3f6633fc9920927d8c1948b8",
+      "match": true
+    },
+    {
+      "path": "scripts/test-browser.py",
+      "expected": "c630651d3e7f4bd67e05fc85ed9364f2dfb662ed1e463f468363e013c93fefe8",
+      "actual": "c630651d3e7f4bd67e05fc85ed9364f2dfb662ed1e463f468363e013c93fefe8",
+      "match": true
+    },
+    {
+      "path": "scripts/test-macho-normalization.py",
+      "expected": "81f589c9fca8fd55b7a666f740c0cf1c6341b5149bf422dd236504d74c1e59a3",
+      "actual": "81f589c9fca8fd55b7a666f740c0cf1c6341b5149bf422dd236504d74c1e59a3",
+      "match": true
+    },
+    {
+      "path": "scripts/test-source-export.py",
+      "expected": "7cbaf06fd80ee2215d7ea9dc4f51782e95d093737cc8b9b4ff2b3560ae7c6f62",
+      "actual": "7cbaf06fd80ee2215d7ea9dc4f51782e95d093737cc8b9b4ff2b3560ae7c6f62",
+      "match": true
+    },
+    {
+      "path": "scripts/verify-executable-model.sh",
+      "expected": "99c016b792b0ad7b63338a7a73d02cf9de7e892cb3ec0d1e9bf5960fe39be412",
+      "actual": "99c016b792b0ad7b63338a7a73d02cf9de7e892cb3ec0d1e9bf5960fe39be412",
+      "match": true
+    },
+    {
+      "path": "scripts/verify-tla-model.sh",
+      "expected": "01b6ef5942afd141c43d21d6e8b4cdb3144988402c53ddf560b1671d85714ed3",
+      "actual": "01b6ef5942afd141c43d21d6e8b4cdb3144988402c53ddf560b1671d85714ed3",
+      "match": true
+    },
+    {
+      "path": "scripts/verify-web-build.sh",
+      "expected": "de4bb286044694487e410965125b0d5741cc643ed4aa369e99bd101d5e82a583",
+      "actual": "de4bb286044694487e410965125b0d5741cc643ed4aa369e99bd101d5e82a583",
+      "match": true
+    },
+    {
+      "path": "web/fubix_web.wasm",
+      "expected": "88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3",
+      "actual": "88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3",
+      "match": true
+    }
+  ],
+  "input_evidence_hash_checks": [
+    {
+      "path": "docs/fubix-archive2-review.md",
+      "original_sha256": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+      "retained_sha256": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+      "expected_sha256": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-archive2-source-evidence.txt",
+      "original_sha256": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+      "retained_sha256": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+      "expected_sha256": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-archive2-verification.txt",
+      "original_sha256": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+      "retained_sha256": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+      "expected_sha256": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+      "match": true
+    },
+    {
+      "path": "docs/fubix-terminal-cleanup-isolation.patch",
+      "original_sha256": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+      "retained_sha256": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+      "expected_sha256": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+      "match": true
+    }
+  ],
+  "source_export_file_count": 374,
+  "source_export_matches_HEAD": true,
+  "source_export_omitted_tracked_paths": [
+    "fubixd.toml"
+  ],
+  "zip_only_metadata_files": {
+    "__MACOSX/web/._fubix_web.wasm": {
+      "sha256": "ae69bd89ae8909ec925d16a054f238417a895ee857f2e34f7850d77e05b1955a",
+      "bytes": 163
+    },
+    "__MACOSX/._rust-toolchain.toml": {
+      "sha256": "cb0b18b3f6fdd24890eea3207f09bb0608ed7cdb4bbfc0de244b0b9b11fc9595",
+      "bytes": 219
+    },
+    "__MACOSX/._README.md": {
+      "sha256": "260329b6184e368136f8586340f6942b47270ec6f53788013bb6b121b0e84147",
+      "bytes": 219
+    },
+    "__MACOSX/._fubixd.toml": {
+      "sha256": "89e9e3e72f0e6b7617dacfcc2f1e4060de298f73b06be1cf574987849f77d0a9",
+      "bytes": 219
+    },
+    "__MACOSX/._deny.toml": {
+      "sha256": "44cd97038b77ef65931a973e370745c5ecb48dcc973dc0e437c60334245dd8fa",
+      "bytes": 219
+    },
+    "__MACOSX/docs/._fubix-archive2-review.md": {
+      "sha256": "8b84277dcea9bcf7aa7cb1ae4327ce93e07932b448f560ab32c394bac375d66c",
+      "bytes": 750
+    },
+    "__MACOSX/docs/._fubix-archive2-source-evidence.txt": {
+      "sha256": "f8e2d42cd66868861bce3aad7fb70ebe4b0645c9d8b65c8a87d9ffc7d97f3499",
+      "bytes": 760
+    },
+    "__MACOSX/docs/._fubix-archive2-verification.txt": {
+      "sha256": "313e1b61c131efdd284f6889950388ad92e3e35eb6c31a206d5500c4a11d9350",
+      "bytes": 757
+    },
+    "__MACOSX/docs/._fubix-terminal-cleanup-isolation.patch": {
+      "sha256": "2a48dd5da8b9aec2631685b9d55ed99b79a4ab9eea773316c014aa7e11f5c72c",
+      "bytes": 764
+    },
+    "__MACOSX/._.gitignore": {
+      "sha256": "dcb48e681474e2fb0bd4e180480cfcff3b062516cc0505f2e401f2ad9fbe852c",
+      "bytes": 176
+    },
+    "__MACOSX/._Cargo.lock": {
+      "sha256": "70c84efdcb2d7290818f2da9aaa829657562b1f3db8847b3f896555632d4b64c",
+      "bytes": 219
+    },
+    "__MACOSX/._Cargo.toml": {
+      "sha256": "ac6c6cc48be24cf4a03f4f402bf64b9a9ac801f8aff53762e2c3b5ea4ee4c692",
+      "bytes": 219
+    },
+    "__MACOSX/._.gitattributes": {
+      "sha256": "a69c519fa5fc404ccfb416913dee81bca4efdfd09df07ae964611cd6aeb1f84e",
+      "bytes": 176
+    }
+  },
+  "native_evidence_command_results": [
+    {
+      "command": "cargo test --locked --workspace --all-targets --all-features",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": [
+        27,
+        57,
+        39,
+        283,
+        0,
+        25,
+        0,
+        12,
+        36,
+        28,
+        23
+      ]
+    },
+    {
+      "command": "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "RUSTDOCFLAGS=\"-D warnings\" cargo doc --locked --workspace --all-features --no-deps",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "cargo build --locked --release -p fubix-cli -p fubix-server",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "bash scripts/verify-executable-model.sh",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "bash scripts/verify-tla-model.sh",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "bash scripts/verify-proverif-model.sh",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "python3 scripts/test-source-export.py",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "python3 scripts/test-release-verification.py",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "python3 scripts/test-macho-normalization.py",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "MIRIFLAGS=\"-Zmiri-disable-isolation\" cargo +nightly miri test --locked -p fubix-store --lib malformed_purge_expiry_does_not_rollback_unrelated_terminal_cleanup",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": [
+        1
+      ]
+    },
+    {
+      "command": "MIRIFLAGS=\"-Zmiri-disable-isolation\" cargo +nightly miri test --locked -p fubix-store --lib cleanup_boundary_survives_removal_and_consistency_repair",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": [
+        1
+      ]
+    },
+    {
+      "command": "bash scripts/verify-web-build.sh --update",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "FUBIX_CHROME=\"/Users/int/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell\" python3 scripts/test-browser.py",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "bash scripts/export-source.sh target/archive2-verification/implementation-source",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "SOURCE_DATE_EPOCH=\"$(git log -1 --pretty=%ct)\" FUBIX_SOURCE_REVISION=\"$(git rev-parse HEAD)\" bash scripts/reproducible-build.sh target/archive2-verification/release",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "python3 scripts/verify-release.py target/archive2-verification/release; target/archive2-verification/release/fubix --version; target/archive2-verification/release/fubixd --version",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    },
+    {
+      "command": "git fsck --full",
+      "exit_markers": [
+        "0"
+      ],
+      "passed_counts": []
+    }
+  ],
+  "workspace_passed_count_in_provided_log": 530,
+  "duplicate_document": {
+    "retained": "docs/FUBIX-v10-POSTREMEDIATION-SECURITY-REVIEW.md",
+    "removed": "docs/fubix-v10-postremediation-security-review.md",
+    "identical_at_base": true,
+    "bytes": 20128,
+    "sha256": "2ae0e6952bbe2941b805bcc1f1dcea4b51df9852e25de469885a4c80f5cf1a66"
+  },
+  "export_files": {
+    ".cargo/config.toml": "c105687b2fc1e2b59affa38d141810c5bdfbaf3ee65f4220786926a1bdbb6735",
+    ".gitattributes": "b3d58f0ac03f5a6c27683920e5fdd8d363cd818ba76d10102038bc2ced3d4c3c",
+    ".github/workflows/fubix-v10-journal-model.yml": "e17514e85fa84d0d33541052766d69b7408acb6ab8b6412948a056dbbf6e2364",
+    ".github/workflows/security.yml": "03f8e801e6c976558edb669682e85afa11ff9a18aefdf0df51ac0772b0669ed2",
+    ".gitignore": "c57eca1fddf6bd9a81af838c4e4b2b236e74e3ea493383eaaf24225ef4ae7207",
+    "Cargo.lock": "bc5605b56c50c1f0ab37422ad1831b4961e0e01b5311aa719d0bbe924a19e8d0",
+    "Cargo.toml": "11219d8d292aeeb881dda5b37ae3a4f8abc77c64a3622d01b6989923485ceb1b",
+    "README.md": "d38837dfcada1bb76a072e773dc08b562af18b20e431502abd122b429fc85adf",
+    "crates/fubix-cli/Cargo.toml": "3548f1fa401a53653f43be57b414842406dad6c02cffd017f39905177e5e52fc",
+    "crates/fubix-cli/src/app.rs": "ebddb7d6bead75ba042b000198ad96a333208cbda51a6299ca320487dee09a1e",
+    "crates/fubix-cli/src/envelope.rs": "885f83803122aa66b30224772187b41423942dddf72f332c8930c6ff46f6a4d8",
+    "crates/fubix-cli/src/error.rs": "67ac22c9887c18d12897640dc1cdfc7e6c6fb6aeb7fea30878493b73849e531e",
+    "crates/fubix-cli/src/keyfile.rs": "cdd5466c0d29d06016ba75228ec4e632bbe33e16f341adc8c632cc2cb03e8acb",
+    "crates/fubix-cli/src/main.rs": "6516e0ee27adce71926bb147365b0cd13257f6b058d6dc52d55c60db53bd2778",
+    "crates/fubix-cli/src/render.rs": "80409919ac7f5250e3791e0be9101baa0aa388fb153c9964f26ffd9f32863e7f",
+    "crates/fubix-client/Cargo.toml": "8ed5958733dbef6c5f7e8c4292d5561a32924e1928a65476dc98e424b46deff1",
+    "crates/fubix-client/src/drop.rs": "cad0766eb00b6340040d3b43cc89f99fd860dc40b2590faf7cb630144c005894",
+    "crates/fubix-client/src/error.rs": "ce1f193dc97c4d28017f7f6717bb27271bd4ad724947ce02345a588b5575df88",
+    "crates/fubix-client/src/grants.rs": "2542d84862a1004b96d7d5af300484b38d6827c4cc5bf5d0a443eef5086f91c6",
+    "crates/fubix-client/src/join.rs": "4dd1fd48c414a5c4a4cef46366cadc4156d00214bc976baa24cffd6f4e3c811b",
+    "crates/fubix-client/src/lib.rs": "92496e7a2c81529be614440ba78184bb797d8f3e8a72852827af4476e8411d31",
+    "crates/fubix-client/src/local.rs": "9fc0ba61e07b3dc1ac6c6acfed46602cad4fa22008af6f3384101910da57fbec",
+    "crates/fubix-client/src/mutation.rs": "a5f9935fa68691c69b0af69626326683086d0c38dcb272cf334383e569cb8a7f",
+    "crates/fubix-client/src/retained_purge_guard.rs": "7dcfe4cafc9b3925cc927e87e84b774e842b3ae96079e99db79fededfe4fabd7",
+    "crates/fubix-client/src/session.rs": "4520a5c459e2140fc3be0ab12f491efd15b1c486b46f1096c83a49de01bf2e6c",
+    "crates/fubix-client/src/shelf.rs": "b65e2f2227a783fd708003bcfb9c5b56dfb08f40bbe586cfe14fdb7ab9951b74",
+    "crates/fubix-client/src/status.rs": "86b8d6cc1acdf3e057eae4198bf2c0711ebcfe1f91a0c160b6b9b9b99cd78b22",
+    "crates/fubix-client/src/transport.rs": "65ad2954026e46eb1cbb6cf2b3ae58f5363d2cab76cf524b9f556d6a616c404a",
+    "crates/fubix-client/tests/protocol.rs": "d41bb32d335e06ca00321ace35d692cdb1298a71e7d65c63e9b440b6768c7da8",
+    "crates/fubix-proto/Cargo.toml": "90d3b25d75f13c526181e65ed1b6fd3b57fcd6306792f0c2181888553192e733",
+    "crates/fubix-proto/examples/admission-benchmark.rs": "f3928dadfaf2277e030ac8d1c0aef30b0ef614edd75a1501e003d03747b7a725",
+    "crates/fubix-proto/src/capability.rs": "590a512977ef7170f275c4971a1180a93837849b5ecce8fdb96051344315d033",
+    "crates/fubix-proto/src/codec.rs": "456a38439ba6d72ac34497f3edd36f834fb8961f662887b37fd6d41f101ebbe2",
+    "crates/fubix-proto/src/compress.rs": "e9a4884741eb24b505a52590399ea678f9d9d5986b330a8ce98230c7665f19fe",
+    "crates/fubix-proto/src/crypto/aead.rs": "cb71d216d3f67f1a3699fed78c44c7ad61a5b1ef30ab1e8f1ef4cb69126e001b",
+    "crates/fubix-proto/src/crypto/hash.rs": "3440916428e429889e3dadd8f3d05cea294368afd28fcb59226ba973aacc9b21",
+    "crates/fubix-proto/src/crypto/hpke.rs": "7d9306d2308a9ad5179cef0629c422c1aed9bcd754201f4bd01979c926cdde02",
+    "crates/fubix-proto/src/crypto/kdf.rs": "7be0cfc14a30ede286d61424c53a3853157e6bafcc1ae81edd17fcb54e120de5",
+    "crates/fubix-proto/src/crypto/mod.rs": "82a4e3b669dc2941f7dee138826296ce458b4a1ee4c03b4acd469d8b827b595b",
+    "crates/fubix-proto/src/crypto/pow.rs": "23ebb62a2da0ff8a7a4e5854f4ff787b4eb47ea2a8026daae2e2a73f77f2cbec",
+    "crates/fubix-proto/src/crypto/random.rs": "3008bda7d12ebd218d3631b1dea58c5e87b55f94352573f0ef3d455bc8c8b38b",
+    "crates/fubix-proto/src/crypto/secret.rs": "c936c9842d325d6a30604c02a29e96c2671f7fdb0ef3dfad11a0a6bef232aefd",
+    "crates/fubix-proto/src/crypto/sign.rs": "3d6c2ba1133d78bf652d5059f99421ba9acd94c6b36bd4928aeda7337776b426",
+    "crates/fubix-proto/src/ids.rs": "d4ffb44b4e21b90c10a174a5102474c8437183500420fa49cba32b60dd356b25",
+    "crates/fubix-proto/src/keys.rs": "d07bcf17e93fef7e9e985f9208e31bad04674112350211e7a5cecfaf96a6775f",
+    "crates/fubix-proto/src/labels.rs": "2ce3137962d34e584215112314e301d374d0629bf4d644df5dd83c6f1a2ee623",
+    "crates/fubix-proto/src/lib.rs": "44065553f4c632dd7bf32b1d653c6e30477b2701ae94da01d680e21d664cb38b",
+    "crates/fubix-proto/src/objects/authorization.rs": "4127f2b14ac645ce9c7ec3e46d71336d982e6d6fbaef91d119f8bcebfb17f366",
+    "crates/fubix-proto/src/objects/catalog.rs": "0bd3a2c48ade9fc257e09c3def6958911f9627f8c0120b19c727b72904a43e5a",
+    "crates/fubix-proto/src/objects/document.rs": "d8faed6e02bfdbcb90108f9d8be35d92f27f3e10b9f433d68cf3bac7b9547906",
+    "crates/fubix-proto/src/objects/grant.rs": "21f6704cc4c29109ccfa7ec51718b818b389419297226b574bffd9d526f6cdda",
+    "crates/fubix-proto/src/objects/head.rs": "9e264d6bb198527944766aeb787e660ae223b15c0fe5afd09d13babd3697555b",
+    "crates/fubix-proto/src/objects/mod.rs": "b6e8853a709c8b884de77631a0267d56940847b3432d24a16c444ffaa2c91de9",
+    "crates/fubix-proto/src/objects/revision.rs": "f8b6be2adac97b4e0d3c30a7fb1c609aa95e2c407830c8f6faf7a6ba9f082882",
+    "crates/fubix-proto/src/objects/transition.rs": "a0352d04cd59a497c501f710dda7e8fb04fdc8686bdd23a660dcf03862cecd86",
+    "crates/fubix-proto/src/objects/visibility.rs": "bc17488497b38cd41f4096d3c5af5a18effb296fbab0bc6c47bbbe6c7d575d9a",
+    "crates/fubix-proto/src/padding.rs": "e6d2db354a88733ab917a7babda9b2bb96dbf1d3f1f712e2fbd0e87310995363",
+    "crates/fubix-proto/src/recovery.rs": "72631ea81fa80ff7ba5cd1ba946811da69789592c1d25d7516f925d115e9f8f7",
+    "crates/fubix-proto/src/rights.rs": "b761acb4f7a902f9bb9ff7db1087051604708fb55e19ae19ba7987b41728fb7a",
+    "crates/fubix-proto/src/sigil.rs": "aaef05dbab817955b483d4fc16478296840d321826902024e6035e0f4086e403",
+    "crates/fubix-proto/src/suite.rs": "c36d66fb38b97352924cce1db5c0a9e06914fb2c00691fe5b0ed668734ae9940",
+    "crates/fubix-proto/src/time.rs": "ae1fddd87888635ede40e0dcecc1fa83fef6adedd52373a815e00cad38a500f1",
+    "crates/fubix-proto/src/wire.rs": "c5afee65a2ef3ff202d9009dc7441b95e5dad293f84655a79d1b81953ab02434",
+    "crates/fubix-proto/src/witness.rs": "9041c553be1e5ae8679f2335a56631da8730d38c20eb9c6d3b83c399f0d8bd3b",
+    "crates/fubix-server/Cargo.toml": "558dc337310b5de6446bcf91105dfe74b6cd27824b01219bacaee98143abefc6",
+    "crates/fubix-server/src/admission.rs": "4bec122a34c2dc34552d8cfb28a25787c4630fd1a51e14ea44b1c6412545a616",
+    "crates/fubix-server/src/api.rs": "585bdb45d2ff9d11179aaacff756b957883b38c76d86aa7fc16aad3cf5b4ea63",
+    "crates/fubix-server/src/collector.rs": "acf9a64f7e1c757f0128712c789353487dfe18802f8400e68069731ba875c82e",
+    "crates/fubix-server/src/config.rs": "ff60afd2194d7557698e37bec3be8d003115540af171544711c122dd71ddeb99",
+    "crates/fubix-server/src/lib.rs": "d12413007423ac516e151f426cd7b80282a47a962017d9da8accebff82757ae0",
+    "crates/fubix-server/src/main.rs": "2568441b82a32139c0fd4fbd66f23c8ea35e40e8d834d65be5568f9cfd472184",
+    "crates/fubix-server/src/security.rs": "8a2dd6d7b552c6e64835de3050ba98fcadafb2ca8e493b209b5bb4e91393af0f",
+    "crates/fubix-server/src/shell.rs": "be4a661300dfb6cf2c5712ae4ec53c7d101a3e1a50d9ec14b782d7a3116bb605",
+    "crates/fubix-server/src/state.rs": "415b9469d8804bc972cb16e9938e2a419f991b9ec7e63edab09e523a6d12dac0",
+    "crates/fubix-server/tests/service.rs": "c50e82fed66889b9476f25ee78871c3cf5fb8633a6f8ec7f1cae9633ae4c6475",
+    "crates/fubix-store/Cargo.toml": "c3edec06387cfcdde423da93d6b043be7c0019ab5ab96e47123298ee47d9bbfa",
+    "crates/fubix-store/src/command.rs": "19d91c5df54629c2c8f04f7dd5c4b3ad6487ee182035ae70d6cbd627c6aa9a8e",
+    "crates/fubix-store/src/engine.rs": "bae2f0fc90723bc05b3ac71c31d0cb201107ee01699b37095ec68182e2523cb6",
+    "crates/fubix-store/src/error.rs": "c9e05db9f009baf9d28e0b8f5520960aa873348aa21bbd6f5b41af3baec961aa",
+    "crates/fubix-store/src/lib.rs": "b6521edbf25016fc9030dcd415d66211070255af2b2f26eb5113ca3883572266",
+    "crates/fubix-store/src/record.rs": "25f1b1908544c029c7564032785733f1e6708241be87b9c17c25351d74576c23",
+    "crates/fubix-store/src/shard.rs": "128a18df2ee664eca7eec520e2723ea734ebcf0df660c48b53e61a377825fa1f",
+    "crates/fubix-store/src/store.rs": "a597cb1e2feaa6e49bb637703f68cdcfc94e74b4aaad322ed4e60b52876f95f5",
+    "crates/fubix-store/tests/invariants.rs": "bde0a916f0b8e945a1af267e4bf65bb4d7f827954f92760fda28c8fa2486a6e1",
+    "crates/fubix-web/Cargo.toml": "ec9b7b50cf9eabf781df4676b8e8c7d1b654a54845d92e2d60607068575698df",
+    "crates/fubix-web/src/abi.rs": "692ca9b931f07a49067bbd2dbd385268a3d2983aaaafd35b011a5441ecf0fe45",
+    "crates/fubix-web/src/driver.rs": "ffb50848b472b51928a10bfc841299546c1b995cae43a389b2c598909785dad7",
+    "crates/fubix-web/src/engine.rs": "374ca4a9b8f89411d9bb0bd50dc383687d8e366a30ec408ff124bfb7426a543b",
+    "crates/fubix-web/src/json.rs": "63a69a4025c0766da125720e4e2aaa79efcd56c3a3745a6149341698c299602c",
+    "crates/fubix-web/src/lib.rs": "936d135a11639fc9cbb6700e2e65b201a7168b2d3c988529aeb3144514d89d82",
+    "crates/fubix-web/src/random.rs": "0a4b97b294afbd56b77dfbeeef746f9ea310eb98a5741cae2789193ad5b35fd0",
+    "deny.toml": "ca9615cf1edb1cb27acce8dd6e00e9b58dcdb1e8b67b0a11d1a438c8c78026dd",
+    "docs/FUBIX-v10-POSTREMEDIATION-SECURITY-REVIEW.md": "2ae0e6952bbe2941b805bcc1f1dcea4b51df9852e25de469885a4c80f5cf1a66",
+    "docs/FUBIX-v10-POSTREVIEW-CI-CORRECTIONS.md": "58e7e8464d23ffb4459dddb64321ead0a1f82ca2b04dc2148012d6504a6f476d",
+    "docs/FUBIX-v10-SECURITY-DISPOSITION.md": "a24125a86476582f3ce0fd2fe07968ad1a7409287d51115305948787e24688ab",
+    "docs/FUBIX-v10.1-ADDRESSED-2-SECURITY-DISPOSITION.md": "e9ae42c6c7d334bc7971759628048c6e9434252c3a22a22fc6399b28dc1a4fba",
+    "docs/FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md": "f6a5f47d25863cd1f1021f07fa6c20ad87c758d706f78c4ad7e714f85d5c277d",
+    "docs/FUBIX-v4-SECURITY-DISPOSITION.md": "4a2b8cafdaaf8c407825d1d28872fa3089c38573aa1c3fb468cb443347d2550f",
+    "docs/FUBIX-v5-SECURITY-DISPOSITION.md": "2ef3be97c1650eb6d926706c62eb10fcc585a22fd1073a7bca3c2140e0bd8afc",
+    "docs/FUBIX-v6-SECURITY-DISPOSITION.md": "69963b220a4a1423cde8fb046e0e21c3a8fb304a05cde003d837b6365e0aed51",
+    "docs/FUBIX-v7-SECURITY-DISPOSITION.md": "a74b3a232096ae8c52292c3581e459f547c40d44c66de01d0ff4a3509c678726",
+    "docs/FUBIX-v8-SECURITY-DISPOSITION.md": "d10d3fd850b72d677729e6b1fb1320fcc8372200ac23dad66ae1354e965305e0",
+    "docs/FUBIX-v9-SECURITY-DISPOSITION.md": "3fcd3cf3b40fb57057d28ccacf04a28229920d28fa9ac4e728ab0687fe4fa213",
+    "docs/IMPLEMENTATION.md": "910f3c5a11a0b267d8ded78008bb4c4579c0fed954f09006c6d7c4ef5b54ab36",
+    "docs/PROTOCOL-v10.md": "f1af5376a0cf9694b13b9d0984d9e4afa3c736bcbf7e371aee45a2a9810504ad",
+    "docs/PROTOCOL-v4.md": "3513f36b09a88a8c880677640412d586d28331a7f817cb96c866d8fd688c0182",
+    "docs/PROTOCOL-v5.md": "e56b1b12825318ea95b203ae13acf7a1fc244adedc880bcfba846242abd22f43",
+    "docs/PROTOCOL-v6.md": "6e0146fa001ccf68b3b239688a16d654ec6ae2085d18be2da427525f2bf0f35b",
+    "docs/PROTOCOL-v7.md": "95fdfe238b5a48bb695363d8009ca35523e8ed23fcaf0db8c3b9dd72985f0282",
+    "docs/PROTOCOL-v8.md": "438b5ea273a7734e26a9eaca8bdf02aec74c41df4ffff051d4cf9a06eeecbbf6",
+    "docs/PROTOCOL-v9.md": "bbcc113bbd8eeb33bbd47806d530e2b11bd791caf2b19072bb268bb0118d55e9",
+    "docs/SECURITY-REMEDIATION-v3.md": "50cd835bd0db8e007bb87f4fe8b470b580d6a8154b1b52508b9d62705b3b1bd2",
+    "docs/asd13-v5-static-evidence.md": "4bf7ce7e23341f29d655e6a487dac7e6d77f180c3c5af387d25f2fbeb6c53bbf",
+    "docs/asd2-v3-static-evidence.md": "ab502c7495c06004d90e3fb7a473c166ea516d62d3b59c7aecdaedebdf85e42c",
+    "docs/asd2-v7-static-evidence.md": "0b181854baccff0e0f7f5e5b1bdc513435cdc28a044803d96be648cbde1b8850",
+    "docs/asd3-v4-static-evidence.md": "277318fdcf6cdc497177c83924ce121ab4711eb0facecbbeeb855208d83b1e8a",
+    "docs/colleague-review-integrated-architecture-v2.md": "baa380aa648a088b42590f528a6fced661e3112a2e57e20bd8f6398a37968b77",
+    "docs/fubix-archive2-remediation.md": "2ed14e002931c47a566a76064037c64dfa3f1a2e697597467ad039c9d047499e",
+    "docs/fubix-archive2-review.md": "111c7be1857502320fddcebf6dbcdb040524e60cddf3631e46764d9f27c8a33f",
+    "docs/fubix-archive2-source-evidence.txt": "ad0d5940f536cd723b11d8e1af2dd5e32d0fe3add1e1c72e42859c4bfa7a5868",
+    "docs/fubix-archive2-verification.txt": "e12a3f09acfc327533591eafdbbf48186c5d17660515f63bbbace81b02c7023d",
+    "docs/fubix-nonce-reuse-probe.py": "eaf6c0aac39e8d536a392be62510c18209e82c4c254bdde03973fdde9417d1cb",
+    "docs/fubix-terminal-cleanup-isolation.patch": "d3e62fa9c68c6dbcfc4b9f1d641b80ca89069f0eab06ad978f6e1b72a79cadd8",
+    "docs/fubix-v10-1-extract-metadata.json": "34d471dee50c393079b4ff05e2c61d460e58f1860fd0c5248cfaba24962546a8",
+    "docs/fubix-v10-1-failclosed-patch-status.json": "139f6ca62ec821e3c6b121ebc5966971cd7eb6c3929f1dac85540ee7640954e2",
+    "docs/fubix-v10-1-focused-paths.txt": "f4e53ef4acb114531251fe96d96f9ee54b50692f3f78f8580ca5b7cbd9c28022",
+    "docs/fubix-v10-1-modified-files-full.md": "919b0963d291321c66da91913ac02a17a09e3639075f0f31ce0b16d3ca119668",
+    "docs/fubix-v10-1-modified-paths.json": "0712c961b5525881315c99b94f57272f8de7b082e41fbf08e507cc147136e4a2",
+    "docs/fubix-v10-1-modified-paths.txt": "e1eca6b06cdccf906dc1d0ac59367f3efbd788bcac24d05b8fd23e12b1a5c6c4",
+    "docs/fubix-v10-1-purge-crash-resume-model-output.txt": "34783695d81ad524f7502e98e767761993cee068cc703be51c9fcf360944dec3",
+    "docs/fubix-v10-1-purge-crash-resume-model.py": "db5a4460584de00a016362e606cef5f106786ddefa108d490cc7cae7a7414b0d",
+    "docs/fubix-v10-1-purge-linearization-model-output.txt": "e28c5795066420ec995e4c1ff141f87c2ff9fdc0097fdad42c7a892c45fb8799",
+    "docs/fubix-v10-1-purge-linearization-model.py": "80ef52eb8ea53448c099fd0bd05da4a4d40e639e5cb4329e511420284e03120a",
+    "docs/fubix-v10-1-remediation-repo-tree.txt": "dfb5a08eb56cb10837f149a0546ffa383b7662110ed6390135bf63854edc5dd3",
+    "docs/fubix-v10-1-remediation.patch": "9c5a6750a9f6dfc0888b215d6fb0e925a4cf18352089b77a18fa959cae7bd9cf",
+    "docs/fubix-v10-1-security-review.md": "f978d912914086ca6e2e78d4c45ec7709a14c7cf79fac30f20a07737e43fb68b",
+    "docs/fubix-v10-1-source-correction-status.json": "98917fd0e0af21d6d3fc958e2e52792bfe541488589c2a7c9d1a12d758306c26",
+    "docs/fubix-v10-1-source-scan.json": "0929dddee3b9417303569e4b3c4691acb9fb89807a6e50cac630bb4d76b64e6e",
+    "docs/fubix-v10-1-source-scan.md": "e580ecf0f1e696f072b3de665cae4dfa8b3322d980e3b9ebcb218a2d03ea6229",
+    "docs/fubix-v10-1-static-evidence.json": "799a3600206b4f45bd7872296b61e1d5b92a211c3de466be903344db5cf53b0a",
+    "docs/fubix-v10-1-static-evidence.md": "c09544ec9967b683e1a70176cc88c2bd03e385138a92113f23ae7843ffc79348",
+    "docs/fubix-v10-1-verification-output.txt": "ca8177aa40020099cfa737395350b6320a9b408116bc01d695e021a6ce08b24e",
+    "docs/fubix-v10-1-verification-summary.json": "7ba750410e8b77785fab1a25f0fb20d1010b212703c70ad0daf53174ecedc11a",
+    "docs/fubix-v10-2da-build-metadata.json": "6cd5da2c55fe6e78d02b2ea1c506d1ae1844860ababacab70f493a3f994fa068",
+    "docs/fubix-v10-2da-excluded-artifacts.txt": "2fdbaf0bf71977a236cf794623938ef41214279e46175bf11ad9fb5e5d032055",
+    "docs/fubix-v10-2da-fixed-repo-tree.txt": "9b965325100b0de0df0bd4ee319a9a10833d7f64237cdc830146451b79e8bdbe",
+    "docs/fubix-v10-2da-fixed-source-tree.zip.sha256": "bbb519e18b8b3acc85de125234b00ae055dc05f84f94ee5962fe02d36bede85b",
+    "docs/fubix-v10-2da-fixed.patch": "4b8d4d8f15b7645fd530cca6d5e2a1efa4b02de46d074499b42ba9e1865f9439",
+    "docs/fubix-v10-2da-modified-files-full.md": "2f1999d7dfaadd10278deff9199a68062168d329ecdb88ee3a92f27731da7f64",
+    "docs/fubix-v10-2da-modified-files.zip.sha256": "ad1801353c9f4f4afe5bdbb21393d9302c171f45c8004125d8a2b51170b1a82d",
+    "docs/fubix-v10-2da-modified-paths.txt": "9b7c3ecb474d3ca1527bdb8e102de6a07eda36a3239379723ac7162bd5f80ce3",
+    "docs/fubix-v10-2da-relevant-source-context.md": "b35a0a16010e34e481030806aea438136174f0f6129db93b015a7d1298d8c3fb",
+    "docs/fubix-v10-2da-review-manifest.sha256": "8cb4ad05a12ebf14f40c42177c3dd7594469a0f6324d54634e7a4fec144c4414",
+    "docs/fubix-v10-2da-security-review.md": "475b3065466dd2fe82542b8c232463c47e8c22bd3a9af39844c940d11dd38b0d",
+    "docs/fubix-v10-2da-source-correction-status.json": "0a27aac20064ba6478aae273b354217c41199422a8d7b4831f3b85e8a5ef7614",
+    "docs/fubix-v10-2da-static-evidence.md": "cd625cd61492a9226b2a9596190fa36473a53f5f106adcc47aa595eeff241f73",
+    "docs/fubix-v10-executable-model-output.txt": "ac373ca212d929837e6e982b919a0e663f5b0346d62bc289eaadd3a739b2fc03",
+    "docs/fubix-v10-false-rejection-journal-checked-output.txt": "c2e5c012e30d20d306a47c0d3d21c7b87cbdaa27396a7d44eb3e7a4957ab34f5",
+    "docs/fubix-v10-false-rejection-journal-model-output.txt": "7fbe88ba910ff909697b10837de17f32af3b2984a50c5998b6b13b9da60acd99",
+    "docs/fubix-v10-false-rejection-journal-model.py": "2a74856b6ca6d7383b7d229d6f84c018ec2a64e80017da6bfe07fa585cc33f66",
+    "docs/fubix-v10-fixed-repo-tree.txt": "27849efb1228043d54e22b7722e81c07ab7d3f6f3101c6d2b7a99d59a1110bbe",
+    "docs/fubix-v10-fixed-source-tree.sha256": "9883d3ad6c45c7998834eb07504f3cd62abf75fda99569174aef39ab066e4d6f",
+    "docs/fubix-v10-fixed.patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "docs/fubix-v10-modified-files-full.md": "968de14c3c6fe45e02f5c5b584f71ca4ed4cedc97d155dfb38abae36c6e5be46",
+    "docs/fubix-v10-modified-files.sha256": "7da8ed0ab8ca598050f5757bb172f81a7b5793f2b0f91868c552bf08334b85a7",
+    "docs/fubix-v10-modified-paths.txt": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "docs/fubix-v10-mutation-journal-model-output.txt": "c131be1c21a77df51b3473c01a8b651ab34b340ef657a5d8fa318f265f0a2ca7",
+    "docs/fubix-v10-mutation-journal-model.py": "e10a9d4de409d3fde5952d14c3fc0d44e59e83283a866a212a3e2a1866f00563",
+    "docs/fubix-v10-postremediation-build-metadata.json": "cfe4a749dbd420f1dcf6e96803c82cf69bbd101d3c84e895246ed7e596cf451a",
+    "docs/fubix-v10-postremediation-fixed-repo-tree.txt": "63fb70f814c5395a892300221598c6fa64a84c561494bdd6d50422442f9740e3",
+    "docs/fubix-v10-postremediation-fixed.patch": "941a5b0d16a017cbea43159f84db900a8447bfe1730f558036651ad2e80b460f",
+    "docs/fubix-v10-postremediation-modified-files-full.md": "8cee15e0c93cc7a18c71071ce08a644a93481cea0596ab8564db14a40498de65",
+    "docs/fubix-v10-postremediation-modified-paths.txt": "7483a5cbb59fa4f792cce9ceab45498aae31f23bbb962400544882037c4db1ad",
+    "docs/fubix-v10-postremediation-review-manifest.sha256": "6fd5b9753f2daa14f212bd0b606ebf946e94fe6938e0468a5e0e4e48dbb6d114",
+    "docs/fubix-v10-postremediation-source-correction-checks.json": "ecbb182843b5e4ad8a063ed62dd009f1b5b3196ca6a3196cd6f46e114524d388",
+    "docs/fubix-v10-postremediation-source-correction-checks.md": "df715311334689b4d1cb17014c695514e73ee926fce17e6895fe47216e552ca6",
+    "docs/fubix-v10-postremediation-verification-output.txt": "b8fb62b92a768c10bc96d2f3f76d2c81951e5dddb8437b9439a8119421888712",
+    "docs/fubix-v10-postremediation-verification-summary.json": "253a2e5e19530492af819212718845137dd2de82b43dc91b8ebda040607d22a6",
+    "docs/fubix-v10-proverif-output.txt": "82438e92797a5d50efeaf0cdb0b2ef21e627bfc80213ba08e2c9283de8d2028e",
+    "docs/fubix-v10-security-review.md": "9d3d7545f39249a9a0a56d78b5e21f725c2d2bdd57d65d0f1d23d1ebba417c03",
+    "docs/fubix-v10-state-regression-model-output.txt": "46ced5c1e08a3b0a8b6ff787a1a6266e583c21504a1eb2331849bb3a41899e83",
+    "docs/fubix-v10-state-regression-model.py": "2b70d14495ea428db37a775a6ba2364dc1f89b86ac8580e818c4ee75d09309af",
+    "docs/fubix-v10-tla-model-output.txt": "17f610af1f56b3d89a3f318479ea7e7dde39446aa38bbcc3af41001d67518982",
+    "docs/fubix-v10-verification-command-output.txt": "4b9f41b1a6d700100fb5deea1c93d101a4b31c7b8da5609588fb0d79faedce4d",
+    "docs/fubix-v2-security-review.md": "8147982ca4df8cabe503dd459c63ea2b2d83ed4539e5c9b8c6863ec3b1d847ee",
+    "docs/fubix-v3-head-splice-model-output.txt": "861089ea741fb10e062a2606adaae44d97caec739560169b223482a78c944b7b",
+    "docs/fubix-v3-head-splice-model.py": "ba5016a5c20b6cb51b3dfc0cba0a5fed4ed2e985f2e946d3071e57788563c114",
+    "docs/fubix-v3-security-review.md": "7475edef82311a63802c553ea731c47b513866f860998185347a3437fa847939",
+    "docs/fubix-v4-epoch-visibility-model-output.txt": "52f0184379852861e8598aa6ffd051049ce44542b3ebf498d19566ba6602d506",
+    "docs/fubix-v4-epoch-visibility-model.py": "638bfba17c6e4f2873339b4ef26da2adb9566563b2b84040cd4960b2180da549",
+    "docs/fubix-v4-nonce-confusion-model-output.txt": "886178f122eb3be1a76571f68c4958dbcb497f92bc7372acd1dfc69d383875c6",
+    "docs/fubix-v4-nonce-confusion-model.py": "09952f82c47cc527f87ea346de6379b719ea40c97a2f918cca5421ce19054bf4",
+    "docs/fubix-v4-security-review.md": "f1e5e6263f6f70605b37c762bbd7c9a41678a0e306f5e0e9ada2f14a57e91844",
+    "docs/fubix-v4-state-model-output.txt": "4bc56a6532b2ee9a1792cde2dd9588a0e55d1e16e889aef7eb707653f66317ee",
+    "docs/fubix-v4-state-model.py": "18dd69e74900b3226ddd6922424eebf2d7f6cfef3206da625ef23e15a63df8f0",
+    "docs/fubix-v5-admission-benchmark-local.txt": "0b793c761b60945273840cb334c254bc49947f703e4ee890df1af6b2628aa724",
+    "docs/fubix-v5-authority-divergence-model-output.txt": "09d0d3562d915ca29a42d56f78f4b74a00217b689fd7390c1c29c53417031a28",
+    "docs/fubix-v5-authority-divergence-model.py": "5626d79335b58bd4f5c084b0f9ef600a4815ba41d9b3e96c9107bda047216e54",
+    "docs/fubix-v5-executable-model-output.txt": "7b3265e1aef543dcf56399fd855f0bc35c83562592fa2f496dd2637d31aa02d3",
+    "docs/fubix-v5-history-pruning-model-output.txt": "5633f5cabf2d27533ce397cfc7374fce0d42f8dfe6a4f8e66ae0f9b2ca6e9b26",
+    "docs/fubix-v5-history-pruning-model.py": "312c91adb3d286304d3af21e2f3b13b73c313814ab88f0e17626a85038bdaad8",
+    "docs/fubix-v5-liveness-model-output.txt": "09c6fca4d991f0f896f1ed35d0bc86669d5964d4e27c87154120aa9ac5f40dd9",
+    "docs/fubix-v5-liveness-model.py": "9a2f43ad731a23e90f44e58193cdcaac06899649988bbd2cc09d871908e10c2a",
+    "docs/fubix-v5-release-quorum-toctou-model-output.txt": "7acbb80a3edaaa9c25dc519b451e50f2cb350ea05d1e6cc2fa6a683afe18a34c",
+    "docs/fubix-v5-release-quorum-toctou-model.py": "9a34dfb851e98999c8f04c983843fa12bfe30af87e1a38805a18dafdc264190b",
+    "docs/fubix-v5-review-manifest.sha256": "5d69069e1f6bdb0f362d832c24e96e5950a52e21abffed16ae60c3e120b13b6c",
+    "docs/fubix-v5-security-review.md": "6ae1f0828039e840fe9a36bffc1c8da47ef2966e89671481fe2ba339f1302a18",
+    "docs/fubix-v5-tlc-output.txt": "931d65a9e25ddc780321984629bd4e5bf1e041423935a551991e06e5716419df",
+    "docs/fubix-v6-executable-model-output.txt": "67d112d50cc367dee18e3a03fe0ca6a2ae3fc5543b7f32648d39ecd112fda7a9",
+    "docs/fubix-v6-grant-evidence-model-output.txt": "210731c9c154865d2e07b96aac7f409551018a9503631f22337bf08888876653",
+    "docs/fubix-v6-grant-evidence-model.py": "8e9158b01be4deb72cbd1b3ea0cd1c6b1a6eb63c3620950334fbd4bbaa5f4ede",
+    "docs/fubix-v6-resource-deletion-model-output.txt": "b6a9f31b579a6fd40febc8b481653bb1c6fd3f6e40e0384a903ce0272f5cd4b0",
+    "docs/fubix-v6-resource-deletion-model.py": "9ca09320588f3ebf0f3258d37d5a15b9b1289825660745428a0d83d04c970faf",
+    "docs/fubix-v6-review-manifest.sha256": "f88ead5269b7cdb8481a857f6b920150f13f9e4ca34d1059ddb577a918fa0eaf",
+    "docs/fubix-v6-security-review.md": "f45d15c70b5b4e3da729254f27c8af8750641260374d25675ea7fb5c81ff5183",
+    "docs/fubix-v6-tlc-output.txt": "5466d6b4ad4817fd7ada8b407b30a6d19b6b639d2ac328d94f336d4f057ea149",
+    "docs/fubix-v6-transition-semantic-mismatch-model-output.txt": "37bf1450ee47b46f4c84aad36c107d87be9105cac58d70450266c6adf5b2386c",
+    "docs/fubix-v6-transition-semantic-mismatch-model.py": "031d2a8877039724843f96229b20e1eb21e98e8bbae681489c7b79605a886c6e",
+    "docs/fubix-v6-verification-command-output.txt": "664033544e356c19e1920c9679edf0f9bee78e5880e94ee422adc48551fbf5fc",
+    "docs/fubix-v7-epoch-substitution-model-output.txt": "4d4822f21ebd88aa2ef4e4e1588c6a398b4c19d2b638de52e775948b9776bc4d",
+    "docs/fubix-v7-epoch-substitution-model.py": "f4b5f991abce6c4893bb5b2b7ad62eb534ab93e288322d9c09d8b3868fdf4194",
+    "docs/fubix-v7-executable-model-output.txt": "dfe389fd55ebd7ba8d721264d55a7ce697c41f8a5839e762034da7aad75e0064",
+    "docs/fubix-v7-repair-lineage-model-output.txt": "fab962bfeba0e3b2a93bea715f23960ebe14625190db7d78a2e1d080238de933",
+    "docs/fubix-v7-repair-lineage-model.py": "4b8787df5edada880680811aea88a760fae34df65d2a3cbf1897596808e5abea",
+    "docs/fubix-v7-repair-rollback-model-output.txt": "ddff3de2573d4bc555d6e03ec9ad7922eee9009db0f6aa2dff4f41adb86432e1",
+    "docs/fubix-v7-repair-rollback-model.py": "c837d436a6d1c97199006cbc0b75dc57751b47229cd7f40b7cb9cb1b8fdf8cac",
+    "docs/fubix-v7-review-manifest.sha256": "c2cdc50573be31ab91f1f3b9f3fb2875f4c685996a7bc5a877e17f38fb8ce169",
+    "docs/fubix-v7-security-review.md": "0dc08226e632d8d805c0cdedc513e66908b9555a92c5c017056bd9263068feaf",
+    "docs/fubix-v7-tla-model-output.txt": "1127ff529a656280f6642731a66128723aa9e79f9e9a70f0fa8720c3bf908bc0",
+    "docs/fubix-v7-transition-authority-laundering-model-output.txt": "451518740ea1ac4ae2361db8e0e4a8ff4bfb161fcfb6777dc1980e25d24d98a3",
+    "docs/fubix-v7-transition-authority-laundering-model.py": "29d52c707943cce7f7edc6e66a664e10acb76b787e7f873fede26bc1d982716b",
+    "docs/fubix-v7-verification-command-output.txt": "a3c13c7e504b9039314a17fed04bfb50b22a59967017e7c673f7c868e93c5446",
+    "docs/fubix-v8-authorization-chain-liveness-model-output.txt": "eaea9598642a00c00578b67b3091fd7d49f5079c8b4a877be2931512867235a0",
+    "docs/fubix-v8-authorization-chain-liveness-model.py": "8a84f534868975a4149f68f57a2ef133029b5e7f7d2fc011c77073fa549505ca",
+    "docs/fubix-v8-checkpoint-fork-model-output.txt": "11d5b789fcf40397489b246cac25a697a4eb91cac9f00daf069ada0b3ae02016",
+    "docs/fubix-v8-checkpoint-fork-model.py": "eb87a882f8ed79a6f705d8770567d500e65c779b7355d405fe423f11beb9f384",
+    "docs/fubix-v8-executable-model-output.txt": "6fa9cff9ab347616c7e24bd03a05d975775c45698085a94eb644d7e68d47c832",
+    "docs/fubix-v8-policy-laundering-model-output.txt": "22d4073271475829384d530c13496729fe3e65d4e3b0f7b355d7a2cb8aa65fa1",
+    "docs/fubix-v8-policy-laundering-model.py": "15488f7d9b6985c73eca39315a210da452401d6f3faa28451e505b19d29a0f0a",
+    "docs/fubix-v8-proverif-output.txt": "7803a8cd3ae56a3c0fdca9316dd328b13512b4944c38200975f0b09d4bf95012",
+    "docs/fubix-v8-review-manifest.sha256": "173288edf4f98259a5d262d72620a52b7fcb34db5ccfc98dc3d2441f11ded3ed",
+    "docs/fubix-v8-security-review.md": "4cfc9ec0f4f7898ef8d490e7d5b27b2604e78d2d842a5504b5e7f91c4cbe212c",
+    "docs/fubix-v8-tla-model-output.txt": "8cd672b514e5932830fc401232975ae539dc0232ac8e450ea15fa935df8dbb24",
+    "docs/fubix-v8-verification-command-output.txt": "572fa1df47e519fa47bef0afd6ae31c805cb7fc5b3d4cdafa21886d0a081aadd",
+    "docs/fubix-v9-catalog-clock-purge-model-output.txt": "bc8f53308831455186e2c06750699dd20fa3b74ba67e2ff719d9c1a95518bbeb",
+    "docs/fubix-v9-catalog-clock-purge-model.py": "ec8a47aa4921ee01cabaf4b8253614ef918d911661add05d686d62b48c93ab6a",
+    "docs/fubix-v9-catalog-merge-model-output.txt": "34f17dee3bd7bc5b16888e55d89dc5ab29e8c7601a683ceff69cf756f0d7e4cc",
+    "docs/fubix-v9-catalog-merge-model.py": "00d490a5980ff145bad4bae7181fdf9d55077ecd768205cfbb5bc33a0d52f321",
+    "docs/fubix-v9-checkpoint-recovery-model-output.txt": "fea871a1449a42068a579fd5031a0101c7df6d7a63c4680da3a009debf2e436f",
+    "docs/fubix-v9-checkpoint-recovery-model.py": "8a9939bc6c78f0cedf991b07b0abdc16b075f10cedc7c18a918c9f7316c71714",
+    "docs/fubix-v9-clean-recovery-freshness-model-output.txt": "508c5b86627182fac9fd0676b41a16e238311c58e7d1881046f6348dd790f347",
+    "docs/fubix-v9-clean-recovery-freshness-model.py": "f5ae4b5ff4eec15d22d3caccc36e427cdbbe488080156b8f9e926c56c2b7a5e9",
+    "docs/fubix-v9-executable-model-output.txt": "d82e250090d870dcbe2304a65e19497bc9494cf951241bad2afd14d4fdad3cd0",
+    "docs/fubix-v9-proverif-output.txt": "82438e92797a5d50efeaf0cdb0b2ef21e627bfc80213ba08e2c9283de8d2028e",
+    "docs/fubix-v9-quota-grant-model-output.txt": "3122a78eb592f392ff1578a72b18742680343c393166608bcf4c849763f85c32",
+    "docs/fubix-v9-quota-grant-model.py": "0658de3edc6258067f7235abd49a87e8d6fa2b3594f1c4312c01708adcf5e96c",
+    "docs/fubix-v9-review-manifest.sha256": "2e22ba415fb6f9e9f3e20cb416b77707a5dae268ec5950ad319c7a1afef5f613",
+    "docs/fubix-v9-security-review.md": "df898b087ea4b16723eea7637fdafbdf1328462e8c7fa859c04b1566d8c980a5",
+    "docs/fubix-v9-verification-command-output.txt": "8fd79b3cfd765af01934eb9322f0dfb4d20c5363e242289277dad58e3f1a1d95",
+    "docs/local-agent-v10.log": "7ac44cc24926ce706b07eb365f2898cc9907b67c35905282700d97219b7f521c",
+    "docs/qwe1-v10-static-evidence.md": "3a72f140e96deb90c675eee7785dcd7a643a6a39a5074f68241377d9e848e5fc",
+    "docs/s2-v9-static-evidence.md": "8450d36dc6bc26bdd93b3a5c141100a6cfd36c5ee119866e270f5270c281bba9",
+    "docs/security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md": "538b01ef41e2fa015bdbf2c5c205284596ef3e98cc79770d3fb6eae33a24178f",
+    "docs/security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md": "165366ee4f73ca148d6296fb8032db61928ee60b9f47b29769260e3acc1644d8",
+    "docs/security-review/fubix-archive2-remediation-files.json": "fcdad199fd0de70b6704f3726ed3a23d0b03831acd480c3ed057162530ea825d",
+    "docs/security-review/fubix-archive2-remediation-verification.txt": "510c0aa083a9ac9d4d3eec48a0295ce68fcfe33b426c27055ca630a5d59e1ba5",
+    "docs/security-review/model-output/protocol_v10_browser_durability_model.txt": "344661594db2ee846b5fec153974733356ae5283b544a02d6e668e40415d0b90",
+    "docs/security-review/model-output/protocol_v10_delete_journal_model.txt": "208438c0db11f36603d1ada861d5ccee03c1d49c769f6b22b58b205aa7a84780",
+    "docs/security-review/model-output/protocol_v10_descendant_anchor.txt": "2d41af38466c4a138e6f62832ec56049fd607a8e06fd70324acbd7d2c8ab8439",
+    "docs/security-review/model-output/protocol_v10_local_writer_model.txt": "ff63abcf6ae3f8a271db898ae2652151f5a37cf9a3f9a575ff953b626a5d0ab6",
+    "docs/security-review/model-output/protocol_v10_purge_transaction_model.txt": "c23a06036dddd6789b870f291c59bf605a20d4540e39b007204398c81f49f099",
+    "docs/security-review/model-output/terminal_purge_cleanup_isolation_adversarial_model.txt": "115673cc7bf2f8c1667f4509c1d0a0eb29678e43016bfca7e5213ed234fcf06b",
+    "docs/security-review/model-output/v10_1_addressed2_collector_failure_model.txt": "b72da639731f2fbf2605cf0706d0a45fe41a68d1f21960870cb6fb8609ef6a91",
+    "docs/security-review/model-output/v10_1_addressed2_collector_no_spin_model.txt": "206dd4f0cef8a2b99b7f86a0862fc8f0892b7b5d6b62425eaffba86bd88b60db",
+    "docs/security-review/model-output/v10_1_addressed2_collector_prefix_model.txt": "3ff1675c370d49450ec3022d275130d508d44abf54dc21512d0dabc179df89cb",
+    "docs/security-review/model-output/v10_1_addressed2_pending_index_model.txt": "059b25e9124116be7952b507d30879129f77fc96b40b6319f3bbba8c4322a352",
+    "docs/security-review/model-output/v10_1_addressed2_schema_upgrade_model.txt": "af422a70b1ea153883b38b7085dd95e60091e3b464362af70cfbedb313597f35",
+    "docs/security-review/model-output/v10_1_addressed2_terminal_cleanup_coupling_model.txt": "6fa95af21c30278d875cd3900fe5262709a5f7d4d1b82deb79ffb97617c4bde6",
+    "docs/security-review/model-output/v10_1_collector_starvation_model.txt": "2d48d757dd008a7f3df6859749a2cba326f45cad69fdbdf093e14618726a7990",
+    "docs/security-review/model-output/v10_1_retained_purge_transaction_model.txt": "a7f9fdb56d7975dd308bb98564d19c0d4dfc68dd66551494704b0e7143c7a7e0",
+    "docs/v10-cargo-test.log": "a809ad42337e472c65505014e0deee3780fb406d8c6f873771380941f712cdd9",
+    "docs/v10-clippy.log": "1f96fd69719903c5550c1672c83694acb991b84400efe45fe1659f7119286d6f",
+    "docs/v10-fmt.log": "e9fa9c5b3f89a28c2e799bc881a08ac33f37a286fb9a04f49bff63961f3e0f53",
+    "docs/v10-rust-status.txt": "674903ec21f92e90197b6bab73e8f71a092122aa582cedf667cedd8844e3b33c",
+    "docs/weda-postreview-grep-evidence.txt": "1b0921a69e7a3742b7884d757dd29f5a11d432ccbedbb67c051b218a358a13b5",
+    "docs/weda-v10-postremediation-static-evidence.md": "131b78b31de651cc9739f2eed8837478017e903570b93c9f018b3af3cc5ab005",
+    "docs/xcy-v8-static-evidence.md": "00007f462681e6e0613ec0d8dc21b7ec91a2b5ec3d1a2114675ee78c8bfcace4",
+    "docs/xyy-v6-static-evidence.md": "21d73f1a691b2d58dca98969b0c1449c76dfcfd3033570990213eb1aff514a28",
+    "formal/FubixV10.cfg": "c44cb08a7a029bc37a4223d3e031e5c6101eb6726b87cc403d4e2071d77949cb",
+    "formal/FubixV10.tla": "3037755f6bbea5607b4c8c59cc221c6b894a38bb41683858378ced8513760b72",
+    "formal/FubixV4.cfg": "eef85609357645d3a8ca7484444c9ee39793e523f2c0e51b1c1b9dab3651f9bd",
+    "formal/FubixV4.tla": "556ac429c38961a4bd3da245f2f4d13223771c170e98aff784a25ba88faf216d",
+    "formal/FubixV5.cfg": "f2cca356537c716e1a937c3c13fa5936d16fe3092a9445d9413e7f4e2c2095ed",
+    "formal/FubixV5.tla": "493c0c8a0a7bb15c3402ba8e68ddaa0618d2fcfadb9d3f217181f37a8021244a",
+    "formal/FubixV6.cfg": "16f551788a8e828c76c9f7f7660bfafe87639da019bae7655c352acc10941720",
+    "formal/FubixV6.tla": "853c6420541ef7518846ec256a423feb486e53752ad8b6931bbfd11a517a9c92",
+    "formal/FubixV7.cfg": "9bf6553fc5d1b2c6153c3b28da486600aa0b63f32e759a7d1bf2beafb9b45007",
+    "formal/FubixV7.tla": "eb756c5d653d5e722f14700124d2c452e89dd34a6ec59bec2dd9a60016a49cbc",
+    "formal/FubixV8.cfg": "8ef0630a73955ae0e51c9bc9a43bcbbb2d03a0c25bfb65387a0f01c508525f7b",
+    "formal/FubixV8.tla": "f33f23292e53ce6d67d02834b9bbb16c6b49c92c02a619f3c0ce11b962933f7f",
+    "formal/FubixV9.cfg": "4e3635243d9b6c6218814ea03590b808ebe6e1ff884dcc5197e3537d8c899c5b",
+    "formal/FubixV9.tla": "8930d03a31c4df68b26c8a0491d873fa2a1fb4c5e74c127d8baab207b5ef80c9",
+    "formal/executable/protocol_v10_browser_durability_model.py": "45e72c07e01f651656f50d985f19076901fb61d9900c4684dc5149fa3403c39c",
+    "formal/executable/protocol_v10_delete_journal_model.py": "3b86603fa55e9e3e59deeb7cb268004668ff55b1ffe8dd6b02d98dd304481638",
+    "formal/executable/protocol_v10_descendant_anchor.py": "0bcaa362c8785c9510417774248761483b1c98927127ecd369bb00721327dfaa",
+    "formal/executable/protocol_v10_local_writer_model.py": "b141949c1d45942fdd94559accaee799657a870c86d2520f83291f917d044bd5",
+    "formal/executable/protocol_v10_purge_transaction_model.py": "ffbf04ef58a82265c17387969cc636c900604f53c66b6c9b0307159cfdc31ebd",
+    "formal/executable/v10_1_addressed2_collector_failure_model.py": "8566ed03096149bd7ac4ccfdb1aba646fab8eb96f1f57fe9931e477be79349f9",
+    "formal/executable/v10_1_addressed2_collector_no_spin_model.py": "aa5fd599e271624cbe4f803f72fce2f5eec4708f161a36bc71e301b00eec57da",
+    "formal/executable/v10_1_addressed2_collector_prefix_model.py": "34fcbb25a9527aaca1547803ac75cfc878a215fb31ddc184e9d34728727b4528",
+    "formal/executable/v10_1_addressed2_pending_index_model.py": "a24b967f10c741fcc788273d5fb83ed4c1cb89a9ad091abbf86de41aa530604a",
+    "formal/executable/v10_1_addressed2_schema_upgrade_model.py": "a678f97676c5e288fc62ff830fd452916274eca366ee2c144e9db7f52c45ce56",
+    "formal/executable/v10_1_addressed2_terminal_cleanup_coupling_model.py": "f7b8656d22f177649d34b61fe4ebed721b5795150de6ef810f46946dd7a95669",
+    "formal/executable/v10_1_collector_starvation_model.py": "c030dedcc8755df095ef796494d02cffbe88eaeac4ba6086bb5d6cc63dff7900",
+    "formal/executable/v10_1_retained_purge_transaction_model.py": "90cc2352fd4681885aab7283207f5d9dce45641fa0d486588e518ef4dbcf381d",
+    "formal/fubix-v10-auth.pv": "55773de8a9fc3b44c47f08472fabbcb5f16c69222e0b55fffa7faa4ab90c18e7",
+    "formal/fubix-v10-executable-model.py": "48666fd0f3a2403167a407561f977deb00f46a6a91c790704808f1481a7a81c2",
+    "formal/fubix-v4-auth.pv": "085e620806c1b27005eee35828081409226f8b16c3b5332dfd10fa891fe30a5d",
+    "formal/fubix-v5-auth.pv": "d5a1c043c8e767b8de8fd668095effed8435ba4a6268901706a5678f127c75a9",
+    "formal/fubix-v5-executable-model.py": "95db004a0857057c03ed0a8139908a6455caf6a78ca2788efce39b897ddf24e7",
+    "formal/fubix-v6-auth.pv": "2a80678926670257af2c407a2ff824acd1b7437da5bc7799dec1501ca97829e4",
+    "formal/fubix-v6-executable-model.py": "b4ae69946caa6441b0a17fc5f91b1ea57a7011c225d64894ec2812ec370c0128",
+    "formal/fubix-v7-auth.pv": "77168e05effa47e22e95c57e08d31589702ebcfbb118e370f16f0bd0cd4d62bb",
+    "formal/fubix-v7-executable-model.py": "b533611e9c2443eb62543dab20ec6fe3e1ce433fd4c5d158ed65d1a1723b7f6d",
+    "formal/fubix-v8-auth.pv": "88567b1c8da41e7c7d27613ca63ca8e457fa4e42479470783cc3a75e625ccd73",
+    "formal/fubix-v8-executable-model.py": "ffa113df6f6b12bc5621fd17fd0042e4c99d1dc56a33490a0624b9749562cf14",
+    "formal/fubix-v9-auth.pv": "7beb2e18c40e3026796c2a03e0f8bc05b347b9cca70d351e6d3f90d5a1950d2e",
+    "formal/fubix-v9-executable-model.py": "ee3ec952066b0a931f2eb9696dd410c373aa54fef82369db447b14c70af74584",
+    "formal/fubix_v10_false_rejection_journal_model.py": "1b990082697d84d12970eb13e8472862095bc74e3446706b4107537a275fff2f",
+    "mockup/PasteDrop.dc.html": "85db884d7ceddb1b53eae8135e500f8aee1d477473febeb7d38352e13bdb9102",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_adherence.oxlintrc.json": "b3023c1c3849f05d32b46e818e0fa757ddc94119b14e8230edac0b65495ab287",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_bundle.js": "b987c01fe96ff143afa6752340a288ef519203bdeb85cc329a7261384669cbf4",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/_ds_manifest.json": "278c5bae2b77aaae505ac83bf33cd921cfdf01b6ad99af4876c84d00c75f4f4b",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/components/ui.css": "360be3afdbf0b213d0b5e216c15c2e3a6a711688c3861525b898876901857d13",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/readme.md": "6d38edfc1ebde5f121a487ebd1ed2913f0d0d075c3cddd3bda300f7fba225a30",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/styles.css": "463e2f0d7472ff188e516299dd3a639c0f8c534d81c3920bc91a3c6583490f37",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/base.css": "63f7b546b9ca5c5ebb909593ce2637232b11767a252e9e7ba48acaadf1283198",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/borders.css": "fe316e2bb46f03332176904981b91bd43e0bdd296375b226b1d805a711dbb471",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/colors.css": "c3aaf417e20dc6d12f0e9b4c538190da00ac5d4de30157598efaadd12faeea5f",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/fonts.css": "92f33d0bf7d78bc7f0c93a3b1b855bd5973c057b644c32357a7934cbfe6de94e",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/motion.css": "ff174bf1a8415f51d49284e98622f1b9726edb451b9fe8f416d658b0770a07e9",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/spacing.css": "f526c4f5903e92ec6283c50ec30e3f2c535839efbd5c658db757cfeb47add5bf",
+    "mockup/_ds/phosphor-design-system-fb6aa4cd-3d01-4b74-821e-5d5151571665/tokens/typography.css": "4d1be3b56b7f19b144638e4b970345cb6f7ecf596f89729fda8facad7dc8a347",
+    "mockup/ds-base.js": "67353a8e184c82db1f38cca78ab2bd2fd6cfaa417febb9355871d72757443141",
+    "mockup/support.js": "8fe7df74405f3c55f49b7249c74ea1397e65d07dea2b1bd3b4a489bec2e28cbe",
+    "mockup/uploads/Screenshot From 2026-08-27 14-55-12.png": "aedda6335511efdd6941064655cd886d6b9ce5073768f5a4f17ac1620b4aabb0",
+    "mockup/uploads/claude.md": "cf0451b811844fe0111ffcf7833307560c516e8281bdcecf7b1d0fa6ac8472dd",
+    "release/security-headers.txt": "a16a1814028dcc23291fd02e8ab837b8b92e73814c1e6b6aee8806d90ea32ec9",
+    "rust-toolchain.toml": "ef994db2f5b4d597d6641f1c9d1a39224b2a3cd2476de2723680394e010bf2be",
+    "scripts/adversarial_tests/test_terminal_purge_decoupling.py": "309bfedcf9e715684bb81cde60a7d8b3dbe687d1275aca1e94659b01f00c6171",
+    "scripts/browser-test.mjs": "bc7112b9976240d777e61c19a475bd6423abed9e13777750c4d69e29e4fffba3",
+    "scripts/build-web.sh": "37df10a2891c96c4e65f6073e2af95a327a5a5090e744eb1cd59231332f422af",
+    "scripts/export-source.sh": "1292b99ae0d663b5c4a2b641dc56936a8b692ca20300b47a301f3709da74aeb8",
+    "scripts/normalize-macho.py": "83447acdf9fd5344a209a52cf7e658981d7386da6f9efcc64c5da5637dc8e646",
+    "scripts/reproducible-build.sh": "c943961770d6544dae38fc6a728f63be67ecc986de8d3129927f62b4a218e9ed",
+    "scripts/sign-release.sh": "b9441719b6522f2efe9b3413a803a5dcda6acc1a3af59106dbc68f0ed598e414",
+    "scripts/stage-release.sh": "95469314fc64b8e6c04b53a344c6e57eefb9828d3f6633fc9920927d8c1948b8",
+    "scripts/test-browser.py": "c630651d3e7f4bd67e05fc85ed9364f2dfb662ed1e463f468363e013c93fefe8",
+    "scripts/test-macho-normalization.py": "81f589c9fca8fd55b7a666f740c0cf1c6341b5149bf422dd236504d74c1e59a3",
+    "scripts/test-release-verification.py": "c70bf197e943addfc1b7278b217cf7a5602e9a7cdd3cc2291005e8f14f4d1b78",
+    "scripts/test-source-export.py": "7cbaf06fd80ee2215d7ea9dc4f51782e95d093737cc8b9b4ff2b3560ae7c6f62",
+    "scripts/verify-executable-model.sh": "99c016b792b0ad7b63338a7a73d02cf9de7e892cb3ec0d1e9bf5960fe39be412",
+    "scripts/verify-proverif-model.sh": "a70cd1fec2422568c3a05ffe98ef42f4a8dd52da09d14a9a7a600fb05fbb7e23",
+    "scripts/verify-release.py": "5a6160f5aa3f92aa93074a4688dc3fecca5a163b6fbe2cbbdcae378213457e97",
+    "scripts/verify-tla-model.sh": "01b6ef5942afd141c43d21d6e8b4cdb3144988402c53ddf560b1671d85714ed3",
+    "scripts/verify-trusted-release.py": "3bc34bf84d50d5e5eb905d17bd5aecd68c470b2cffcac22ce58eb2898a3abb27",
+    "scripts/verify-web-build.sh": "de4bb286044694487e410965125b0d5741cc643ed4aa369e99bd101d5e82a583",
+    "scripts/write-release-manifest.py": "db6e6028233ba3784879ba6702d51a60870b3166ca822713186d203eda7f6499",
+    "web/app.css": "7397e48c9efa0ed63c3f9363651b5a8b725b24a28410cafddb5f5537eb85c8e1",
+    "web/app.js": "f2b13f68aeec6727f7c51736110aa964ba9e3d39d1ef4174af411bf4e7a26813",
+    "web/favicon.svg": "08ebd4f2177b2a447f8d0e4a23bc6337fc8589ce40d33c100aef14987f373837",
+    "web/fubix_web.wasm": "88a22a908d8dbd9e5dba10855d123cd9460afe5539f30353daccee08e75d67c3",
+    "web/index.html": "ab93b470fba66734d76e52c4b3ed38d6880d1bf158bcaa5e9a2e82985ba83f85",
+    "web/storage.js": "ab554b16043dd58f46e8bfc0d77ed8aefae5eb238849a56c88922ca9bf76bb66"
+  }
+}

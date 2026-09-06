@@ -259,10 +259,17 @@ build-workflow SHA-256, package/protocol versions, and every shipped asset.
 Independent rebuilds must compare canonical manifests and asset bytes before
 offline threshold signing.
 
-`scripts/export-source.sh` exports an explicit set of source roots from
-`git archive HEAD`. It excludes unlisted top-level content and refuses committed
-cache or database paths, so `.git`, untracked work, and operational state do not
-enter the source release.
+`scripts/export-source.sh OUTPUT_DIRECTORY` exports an explicit set of source
+roots from a pinned `HEAD` commit. `scripts/export-source.sh --zip OUTPUT_ZIP`
+creates the same source as a Git-generated ZIP under `fubix/`, validates its CRCs,
+and publishes the completed file without overwriting an existing destination.
+Both forms retain the clean, committed source gate. They exclude unlisted
+top-level content and refuse committed cache, database, case/NFC-colliding, or
+desktop metadata paths. Untracked `__MACOSX/` directories and `._*` sidecars are
+reserved packaging metadata: Git ignores them and the export never consumes
+their bytes. Ordinary untracked source and tracked modifications still prevent
+export. Source ZIPs omit `.git` and cannot themselves be re-exported until made
+into a committed repository; use the included source directly for building.
 
 ## Formal scope and evidence boundary
 
