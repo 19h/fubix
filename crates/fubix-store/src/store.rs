@@ -14,9 +14,7 @@ use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{DestructiveReceipt, MAX_PURGE_TARGETS, StoredObject};
 
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
-use crate::engine::{
-    CollectReport, ConsistencyReport, InvitationClaim, PurgeExecution, PurgeTargetReport,
-};
+use crate::engine::{CollectReport, ConsistencyReport, InvitationClaim, PurgeExecution};
 use crate::error::{Result, StoreError};
 use crate::record::{Burial, ObjectRecord, Outcome};
 use crate::shard::{Counters, Shard, ShardConfig};
@@ -196,12 +194,30 @@ impl Store {
             shards.push(Shard::open(index, &path, shard_config, &counters)?);
         }
 
+        let peers: Arc<[fubix_proto::VerifyingKey]> =
+            shards.iter().map(|shard| shard.node.public_key()).collect();
+        for shard in &shards {
+            let database = shard.database();
+            let txn = database.begin_write()?;
+            shard.node.pin(&txn, Arc::clone(&peers))?;
+            txn.commit()?;
+        }
+
         let store = Self {
             shards: shards.into_boxed_slice(),
             mask: config.shards.saturating_sub(1),
             counters,
         };
         Ok(store)
+    }
+
+    /// Ordered, durable node identities. Callers may pin these out of band;
+    /// statements never introduce their own trusted verification key.
+    pub fn node_verifying_keys(&self) -> Vec<fubix_proto::VerifyingKey> {
+        self.shards
+            .iter()
+            .map(|shard| shard.node.public_key())
+            .collect()
     }
 
     /// Number of shards.
@@ -355,6 +371,40 @@ impl Store {
             .await
     }
 
+    /// Commits destructive authorization and its recovery record without
+    /// driving target removal. `Accepted` means the complete intent (and a
+    /// compaction's cutover) is durable; it is not a completion receipt.
+    /// `resume_pending_purges` or exact `purge` replay finishes the operation.
+    pub async fn begin_destructive(&self, command: PurgeCommand) -> Result<Outcome> {
+        Ok(self
+            .shard(command.shard_key())
+            .authorize_purge(command)
+            .await?
+            .outcome)
+    }
+
+    /// Retrieves a verifiable completion statement after terminal evidence has
+    /// been durably acknowledged by every participating shard. The caller pins
+    /// `node_verifying_keys` separately; no signature establishes physical erasure.
+    pub async fn signed_destructive_receipt(
+        &self,
+        anchor: Locator,
+        operation_id: fubix_proto::ids::RequestNonce,
+    ) -> Result<Option<fubix_proto::node::SignedDestructiveReceipt>> {
+        let primary = self.shard(anchor);
+        let Some(execution) = primary.purge_execution(anchor, operation_id).await? else {
+            return Ok(None);
+        };
+        if !execution.terminal || execution.terminal_sync_next as usize != execution.targets.len() {
+            return Ok(None);
+        }
+        let evidence = primary.terminal_proof(&execution).await?;
+        Ok(Some(fubix_proto::node::SignedDestructiveReceipt {
+            receipt: execution.receipt(),
+            evidence,
+        }))
+    }
+
     /// Purges or deletes objects.
     ///
     /// Authorization is first committed against the current, generation-bound
@@ -444,15 +494,24 @@ impl Store {
             for target in &execution.targets[start..end] {
                 target_shards.insert(self.shard_index(*target));
             }
+            let proof = primary.terminal_proof(&execution).await?;
+            let mut acknowledgments = Vec::new();
             for index in target_shards {
-                self.shards
-                    .get(index)
-                    .ok_or(StoreError::Config("target shard is unavailable"))?
-                    .mark_purge_terminal(execution.clone())
-                    .await?;
+                acknowledgments.push(
+                    self.shards
+                        .get(index)
+                        .ok_or(StoreError::Config("target shard is unavailable"))?
+                        .mark_purge_terminal(execution.clone(), proof.clone())
+                        .await?,
+                );
             }
             let _ = primary
-                .advance_terminal_sync(execution.clone(), end.saturating_sub(start))
+                .advance_terminal_sync(
+                    execution.clone(),
+                    end.saturating_sub(start),
+                    &proof,
+                    &acknowledgments,
+                )
                 .await?;
             let current = primary
                 .purge_execution(execution.anchor, execution.manifest.operation_id)
@@ -494,38 +553,20 @@ impl Store {
                 .or_default()
                 .push(*target);
         }
-        let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
-            Burial::Deleted
-        } else {
-            Burial::Purged
+        let Some(authorized) = primary.authorize_batch(&execution, batch).await? else {
+            // A concurrent driver advanced the same durable operation. Retry
+            // from the committed cursor without signing stale progress.
+            return Ok(None);
         };
-        let mut report = PurgeTargetReport::default();
-        for (index, targets) in grouped {
+        let mut proofs = Vec::with_capacity(grouped.len());
+        for index in grouped.keys() {
             let shard = self
                 .shards
-                .get(index)
+                .get(*index)
                 .ok_or(StoreError::Config("target shard is unavailable"))?;
-            report.merge(
-                shard
-                    .purge_operation_targets(
-                        execution.anchor,
-                        execution.manifest.operation_id,
-                        targets,
-                        execution.authorized_at,
-                        cause,
-                        execution.absolute_max_expiry,
-                    )
-                    .await?,
-            )?;
+            proofs.push(shard.purge_operation_targets(&authorized).await?);
         }
-        let _ = primary
-            .complete_purge_batch(
-                execution.clone(),
-                batch,
-                report.removed_count,
-                report.missing_count,
-            )
-            .await?;
+        let _ = primary.complete_purge_batch(authorized, &proofs).await?;
 
         // Always reload the committed source of truth. A racing driver may
         // have advanced more than this caller, but stable operation identity
@@ -837,6 +878,14 @@ mod tests {
             terminal_manifest: target_set_hash,
         };
         assert!(receipt.accounting_valid());
+        let proof = store.shards[0]
+            .node
+            .sign(
+                fubix_proto::node::EvidenceKind::Terminal,
+                crate::node::terminal_binding(&receipt),
+                crate::engine::PurgeTargetReport::default(),
+            )
+            .unwrap();
 
         let poison_key = purge_batch_key(poison_anchor, poison_id, 0);
         let terminal_key = purge_batch_key(terminal_anchor, terminal_id, 0);
@@ -859,6 +908,7 @@ mod tests {
             .unwrap()
             .insert(&terminal_key, receipt.to_canonical().as_slice())
             .unwrap();
+        crate::node::store_terminal(&txn, &terminal_key, &proof).unwrap();
         txn.open_table(PURGE_DISPOSITION)
             .unwrap()
             .insert(
@@ -879,6 +929,7 @@ mod tests {
             .unwrap()
             .insert(&terminal_key, receipt.to_canonical().as_slice())
             .unwrap();
+        crate::node::store_terminal(&txn, &terminal_key, &proof).unwrap();
         txn.open_table(PURGE_DISPOSITION)
             .unwrap()
             .insert(

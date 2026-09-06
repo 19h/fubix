@@ -307,6 +307,23 @@ impl MutationJournal for FileMutationJournal {
             )
         })
     }
+
+    fn terminal_compaction<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+        receipt: &'a fubix_proto::wire::DestructiveReceipt,
+        observation: &'a crate::AuthenticatedObservation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<()>> + 'a>> {
+        Box::pin(async move {
+            self.local_store()?.terminal_compaction(
+                operation,
+                receipt,
+                observation,
+                self.profile,
+                self.roots.clone(),
+            )
+        })
+    }
 }
 
 fn seal_mutation(key: &SymmetricKey, mutation: &PendingMutation) -> Result<Vec<u8>> {
@@ -719,15 +736,39 @@ impl LocalStore {
         profile: ShelfProfile,
         roots: Option<RootKeys>,
     ) -> Result<()> {
-        operation.prepared_requests()?;
-        if !receipt.matches_expected(&operation.expected_receipt) {
-            return Err(ClientError::Tampered);
-        }
+        self.terminal_operation(operation, receipt, None, profile, roots)
+    }
+
+    /// Anchors the authenticated compaction successor and receipt together in
+    /// the Shelf before retiring the exact request journal.
+    pub fn terminal_compaction(
+        &mut self,
+        operation: &PendingDestructiveOperation,
+        receipt: &fubix_proto::wire::DestructiveReceipt,
+        observation: &crate::AuthenticatedObservation,
+        profile: ShelfProfile,
+        roots: Option<RootKeys>,
+    ) -> Result<()> {
+        self.terminal_operation(operation, receipt, Some(observation), profile, roots)
+    }
+
+    fn terminal_operation(
+        &mut self,
+        operation: &PendingDestructiveOperation,
+        receipt: &fubix_proto::wire::DestructiveReceipt,
+        observation: Option<&crate::AuthenticatedObservation>,
+        profile: ShelfProfile,
+        roots: Option<RootKeys>,
+    ) -> Result<()> {
+        operation.verify_terminal(receipt, observation)?;
         let capability = fubix_proto::capability::Capability::parse(&operation.capability)?;
         let mut shelf = match self.load_shelf(profile, roots.clone())? {
             Some(shelf) => shelf,
             None => Shelf::with_roots(profile, roots)?,
         };
+        if let Some(observation) = observation {
+            shelf.record_authenticated(observation, observation.observed_at)?;
+        }
         shelf.anchor_destructive_receipt(operation.scope, &capability, *receipt)?;
         self.save_shelf(&shelf)?;
 

@@ -1,5 +1,10 @@
 # FUBIX v10.1 transaction-review disposition
 
+Historical disposition. The 2026-09-06 extension is specified in
+[atomic compaction and node receipts](../fubix-atomic-compaction-node-receipts.md).
+That extension supersedes statements below that full-history compaction or signed
+node evidence is unavailable; the original selective Purge guard remains active.
+
 This is the implementation disposition for the supplied 2DA review. It does
 not rewrite the review or turn its rejection of the submitted archive into an
 independent production approval. The reviewed evidence remains separate; this

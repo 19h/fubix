@@ -17,8 +17,7 @@ use fubix_proto::objects::{Checkpoint, ObjectKind, open_head};
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{
     DestructiveReceipt, MAX_PURGE_TARGETS, Operation, PurgeRequest, authority_set_hash, body_hash,
-    canonical_authority_set_hash, destructive_request_commitment, purge_body,
-    purge_target_set_hash,
+    canonical_authority_set_hash, destructive_request_commitment, purge_target_set_hash,
 };
 
 use crate::session::PreparedCas;
@@ -94,6 +93,14 @@ impl PendingMutation {
     /// Verifies that every security-relevant journal field is bound by the
     /// exact signed request, then reconstructs the replayable request.
     pub fn prepared_request(&self, capability: &Capability) -> Result<PreparedCas> {
+        self.prepared_request_inner(capability, false)
+    }
+
+    fn prepared_request_inner(
+        &self,
+        capability: &Capability,
+        compaction: bool,
+    ) -> Result<PreparedCas> {
         if capability.scope != self.scope {
             return Err(ClientError::Tampered);
         }
@@ -120,8 +127,9 @@ impl PendingMutation {
             .iter()
             .map(|receipt| receipt.tree_head)
             .collect();
-        let head_operation =
-            context.operation.is_compare_and_swap() && context.operation != Operation::CatalogCas;
+        let head_operation = (context.operation.is_compare_and_swap()
+            && context.operation != Operation::CatalogCas)
+            || (compaction && context.operation == Operation::CompactHistory);
         let successor_generation = predecessor.generation.checked_add(1);
         if !head_operation
             || context.object_kind != ObjectKind::Head
@@ -248,6 +256,8 @@ pub struct PendingDestructiveOperation {
     pub capability: String,
     /// Exact authenticated predecessor.
     pub predecessor: Checkpoint,
+    /// Exact successor for atomic history compaction; absent for Purge/Delete.
+    pub successor: Option<Checkpoint>,
     /// Exactly one canonical signed complete-plan command.
     pub canonical_requests: Vec<Vec<u8>>,
     /// Immutable terminal receipt identity expected during reconciliation.
@@ -257,6 +267,29 @@ pub struct PendingDestructiveOperation {
 }
 
 impl PendingDestructiveOperation {
+    /// Verifies terminal accounting and, for compaction, proves the exact
+    /// journaled successor in an authenticated observation of this same Drop.
+    pub fn verify_terminal(
+        &self,
+        receipt: &DestructiveReceipt,
+        observation: Option<&crate::AuthenticatedObservation>,
+    ) -> Result<()> {
+        self.prepared_requests()?;
+        if !receipt.matches_expected(&self.expected_receipt) {
+            return Err(ClientError::Tampered);
+        }
+        match (&self.successor, observation) {
+            (None, None) => Ok(()),
+            (Some(successor), Some(observation))
+                if observation.capability.scope == self.scope
+                    && observation.capability.head_locator()? == receipt.locator =>
+            {
+                observation.authenticates_checkpoint(successor)
+            }
+            _ => Err(ClientError::Tampered),
+        }
+    }
+
     /// Whether this Purge is the exact destructive successor of one already
     /// locally anchored parentless-snapshot mutation.
     ///
@@ -288,6 +321,7 @@ impl PendingDestructiveOperation {
         let capability = Capability::parse(&self.capability)?;
         capability.require(self.operation.required_rights())?;
         if capability.scope != self.scope
+            || (self.successor.is_some() != (self.operation == Operation::CompactHistory))
             || self.operation_id != self.expected_receipt.manifest.operation_id
             || self.operation != self.expected_receipt.operation
             || self.predecessor.generation != self.expected_receipt.expected_generation
@@ -321,7 +355,7 @@ impl PendingDestructiveOperation {
                     && request.targets.windows(2).all(|pair| pair[0] < pair[1])
                     && purge_target_set_hash(&request.targets) == manifest.target_set_hash
             }
-            Operation::Delete => {
+            Operation::Delete | Operation::CompactHistory => {
                 request.targets.is_empty()
                     && manifest.total_targets == 0
                     && manifest.batch_count == 0
@@ -338,13 +372,8 @@ impl PendingDestructiveOperation {
             || context.expected_generation != self.predecessor.generation
             || context.expected_manifest != Some(self.predecessor.manifest_digest)
             || context.object_kind != ObjectKind::Head
-            || context.body_hash
-                != body_hash(&purge_body(
-                    &manifest,
-                    request.batch_index,
-                    request.finalize,
-                    &request.targets,
-                ))
+            || context.body_hash != body_hash(&request.body())
+            || (request.compaction.is_some() != (self.operation == Operation::CompactHistory))
             || context.authority_set_hash != authority_set_hash(None)
             || context.control_anchor.is_some()
             || context.requested_expiry != Timestamp::EPOCH
@@ -369,13 +398,31 @@ impl PendingDestructiveOperation {
                 "destructive request commitment does not match its receipt".into(),
             ));
         }
+        if let Some(cutover) = &request.compaction {
+            let successor = self.successor.as_ref().ok_or(ClientError::Tampered)?;
+            if cutover.request.context.operation != Operation::CompactHistory
+                || cutover.authorities.is_some()
+            {
+                return Err(ClientError::Tampered);
+            }
+            let inner = PendingMutation::new(
+                cutover.request.context.request_nonce,
+                "compact history",
+                &capability,
+                Some(self.predecessor.clone()),
+                successor.clone(),
+                cutover.request.context.requested_expiry,
+                cutover.to_canonical(),
+            );
+            inner.prepared_request_inner(&capability, true)?;
+        }
         Ok(vec![request])
     }
 }
 
 impl Encode for PendingDestructiveOperation {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(8);
+        let mut map = writer.map(if self.successor.is_some() { 9 } else { 8 });
         self.operation_id.encode(map.key(1));
         map.key(2).text(self.operation.name());
         self.scope.encode(map.key(3));
@@ -388,6 +435,9 @@ impl Encode for PendingDestructiveOperation {
         requests.finish();
         self.expected_receipt.encode(map.key(7));
         map.key(8).uint(self.phase as u64);
+        if let Some(successor) = &self.successor {
+            successor.encode(map.key(9));
+        }
         map.finish();
     }
 }
@@ -399,6 +449,7 @@ impl Decode for PendingDestructiveOperation {
         let operation = match map.key(2)?.text_max(16)? {
             "purge" => Operation::Purge,
             "delete" => Operation::Delete,
+            "compact-history" => Operation::CompactHistory,
             _ => {
                 return Err(fubix_proto::codec::CodecError::Invalid(
                     "invalid destructive operation",
@@ -416,6 +467,11 @@ impl Decode for PendingDestructiveOperation {
         let phase = DestructivePhase::from_code(map.key(8)?.uint()?).ok_or(
             fubix_proto::codec::CodecError::Invalid("unknown destructive journal phase"),
         )?;
+        let successor = if map.remaining() == 0 {
+            None
+        } else {
+            Some(Checkpoint::decode(map.key(9)?)?)
+        };
         map.end()?;
         Ok(Self {
             operation_id,
@@ -423,6 +479,7 @@ impl Decode for PendingDestructiveOperation {
             scope,
             capability,
             predecessor,
+            successor,
             canonical_requests,
             expected_receipt,
             phase,
@@ -470,6 +527,21 @@ pub trait MutationJournal: core::fmt::Debug {
         Box::pin(async {
             Err(ClientError::LocalState(
                 "destructive operation has no durable terminal anchor".into(),
+            ))
+        })
+    }
+
+    /// Anchors both the independently authenticated successor and the matching
+    /// terminal receipt before retiring a compaction's exact recovery command.
+    fn terminal_compaction<'a>(
+        &'a self,
+        _operation: &'a PendingDestructiveOperation,
+        _receipt: &'a DestructiveReceipt,
+        _observation: &'a crate::AuthenticatedObservation,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        Box::pin(async {
+            Err(ClientError::LocalState(
+                "compaction has no durable successor and receipt anchor".into(),
             ))
         })
     }

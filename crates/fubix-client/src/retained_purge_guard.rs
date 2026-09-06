@@ -1,12 +1,11 @@
 //! Protocol-v10.1 retained-Drop purge safety gate.
 //!
-//! A retained-Drop purge currently selects a snapshot before its destructive
-//! intent and server freeze are one crash-atomic transaction. New operations
-//! therefore fail closed. Whole-Drop Delete and replay of an already durable
-//! destructive operation are distinct paths and remain available.
+//! Legacy selective revision removal has no agreed visible/physical semantics.
+//! It remains unavailable. Atomic full-history compaction, whole-Drop Delete,
+//! and replay of already durable commands use their distinct protocol types.
 
-/// Stable reason returned before a new retained-Drop purge has side effects.
-pub const RETAINED_DROP_PURGE_UNAVAILABLE: &str = "retained-Drop purge is unavailable until snapshot cutover and purge intent share one durable linearization point";
+/// Stable reason returned before legacy selective Purge has any side effects.
+pub const RETAINED_DROP_PURGE_UNAVAILABLE: &str = "selective retained-Drop purge is unavailable; use atomic history compaction for full-history removal";
 
 /// Whether this protocol revision may create a new retained-Drop purge.
 ///
@@ -25,6 +24,6 @@ mod tests {
     #[test]
     fn new_retained_drop_purge_fails_closed() {
         assert!(!new_retained_drop_purge_allowed());
-        assert!(RETAINED_DROP_PURGE_UNAVAILABLE.contains("linearization point"));
+        assert!(RETAINED_DROP_PURGE_UNAVAILABLE.contains("selective"));
     }
 }

@@ -81,6 +81,8 @@ pub enum AuthorizedOperation {
     Repair = 9,
     /// Explicitly re-encrypt historical material into the current lineage.
     HistoricalImport = 10,
+    /// Select a parentless snapshot as part of one atomic destructive command.
+    CompactHistory = 11,
 }
 
 impl AuthorizedOperation {
@@ -94,7 +96,9 @@ impl AuthorizedOperation {
             Self::Rotate => Rights::ROTATE,
             Self::Delegate => Rights::DELEGATE,
             Self::Revoke => Rights::REVOKE,
-            Self::Witness | Self::Repair | Self::HistoricalImport => Rights::CONTROLLER,
+            Self::Witness | Self::Repair | Self::HistoricalImport | Self::CompactHistory => {
+                Rights::CONTROLLER
+            }
         }
     }
 
@@ -108,7 +112,7 @@ impl AuthorizedOperation {
             Self::Delegate | Self::Revoke => HeadChange::Grants,
             Self::Witness => HeadChange::Witness,
             Self::Repair => HeadChange::Repair,
-            Self::HistoricalImport => HeadChange::HistoricalImport,
+            Self::HistoricalImport | Self::CompactHistory => HeadChange::HistoricalImport,
         }
     }
 
@@ -122,6 +126,7 @@ impl AuthorizedOperation {
                 | Self::Rotate
                 | Self::Repair
                 | Self::HistoricalImport
+                | Self::CompactHistory
         )
     }
 
@@ -137,6 +142,7 @@ impl AuthorizedOperation {
             8 => Some(Self::Witness),
             9 => Some(Self::Repair),
             10 => Some(Self::HistoricalImport),
+            11 => Some(Self::CompactHistory),
             _ => None,
         }
     }
@@ -661,7 +667,7 @@ fn manifest_delta_valid(
                 && policy_same
                 && revocation_same
         }
-        AuthorizedOperation::HistoricalImport => {
+        AuthorizedOperation::HistoricalImport | AuthorizedOperation::CompactHistory => {
             !selection_same
                 && !visibility_same
                 && !epoch_same
@@ -1209,7 +1215,7 @@ mod tests {
                 successor.epoch = digest(0x51);
                 successor.selection_lineage = 1;
             }
-            AuthorizedOperation::HistoricalImport => {
+            AuthorizedOperation::HistoricalImport | AuthorizedOperation::CompactHistory => {
                 successor.revision_selection = digest(0x52);
                 successor.visibility = digest(0x53);
                 successor.epoch = digest(0x54);

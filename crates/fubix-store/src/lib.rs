@@ -42,6 +42,7 @@
 pub mod command;
 mod engine;
 pub mod error;
+mod node;
 pub mod record;
 mod shard;
 mod store;

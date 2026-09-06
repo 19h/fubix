@@ -58,6 +58,7 @@ pub mod crypto;
 pub mod ids;
 pub mod keys;
 pub mod labels;
+pub mod node;
 pub mod objects;
 pub mod padding;
 pub mod recovery;

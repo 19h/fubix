@@ -1031,6 +1031,10 @@ function dropView() {
     ),
   );
   foot.appendChild(el("span", "spacer"));
+  if (["root", "control"].includes(drop.tier)) {
+    const compact = button(foot, "[ compact history ]", () => compactHistorySheet(drop), "action-danger");
+    compact.disabled = state.busy;
+  }
   if (drop.rights.includes("delete")) {
     const remove = button(
       foot,
@@ -1303,6 +1307,27 @@ function securitySheet(drop) {
     }
     body.appendChild(rows);
     note(body, drop.security.honesty, "warn security-honesty");
+  }, "warn");
+}
+
+function compactHistorySheet(drop) {
+  sheet("compact history", (body) => {
+    note(body,
+      "This retains the current document as one snapshot and removes prior revisions, visibility events, " +
+      "and attachment objects from this service. Authorization proofs remain available. Copies outside " +
+      "this service are unaffected.", "warn");
+    const buttons = el("div", "buttons");
+    button(buttons, "[ retain snapshot and compact ]", async () => {
+      closeSheet();
+      await guard(async () => {
+        const reply = await run(() => withText(drop.link, (p, l) => wasm.fubix_op_compact_history(state.engine, p, l)));
+        adopt(reply.drop);
+        await publish();
+        toast("History compacted to one snapshot.");
+      });
+    }, "action-danger");
+    button(buttons, "[ cancel ]", closeSheet);
+    body.appendChild(buttons);
   }, "warn");
 }
 

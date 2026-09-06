@@ -23,8 +23,8 @@ use fubix_proto::wire::{
     Admission, CasRequest, CreateRequest, DestructiveReceipt, FetchRequest, MAX_PURGE_BATCHES,
     MAX_PURGE_TARGETS, MAX_PURGE_TOTAL_TARGETS, Operation, PurgeManifest, PurgeRequest,
     QuotaRequest, QuotaResponse, RejectionCode, RequestContext, ResponseKind, ServerAuthority,
-    StoredObject, authority_set_hash, body_hash, destructive_request_commitment, endpoint,
-    purge_body, purge_target_set_hash,
+    StoredObject, authority_set_hash, body_hash, compaction_body, destructive_request_commitment,
+    endpoint, purge_body, purge_target_set_hash,
 };
 
 use crate::error::{ClientError, Result};
@@ -497,6 +497,74 @@ impl Session {
         Ok(PreparedDestructive { requests, receipt })
     }
 
+    /// Binds one exact signed snapshot cutover to a complete server-owned
+    /// compaction plan. The cutover is never independently submitted as a CAS.
+    pub fn prepare_compaction(
+        &self,
+        cutover: CasRequest,
+        absolute_max_expiry: Timestamp,
+        signer: &SigningKey,
+        grant: GrantId,
+    ) -> Result<PreparedDestructive> {
+        let inner = cutover.request.context;
+        if inner.operation != Operation::CompactHistory
+            || inner.grant_id != grant
+            || !cutover.request.verify(signer.verifying_key())
+            || cutover.authorities.is_some()
+        {
+            return Err(ClientError::Verification(
+                "invalid compaction cutover".into(),
+            ));
+        }
+        let expected_manifest = inner.expected_manifest.ok_or(ClientError::Tampered)?;
+        let manifest = PurgeManifest {
+            operation_id: RequestNonce::random()?,
+            target_set_hash: purge_target_set_hash(&[]),
+            total_targets: 0,
+            batch_count: 0,
+        };
+        let context = RequestContext {
+            protocol_version: PROTOCOL_VERSION,
+            operation: Operation::CompactHistory,
+            locator: inner.locator,
+            expected_generation: inner.expected_generation,
+            request_nonce: RequestNonce::random()?,
+            body_hash: body_hash(&compaction_body(&manifest, &cutover)),
+            authority_set_hash: authority_set_hash(None),
+            requested_expiry: Timestamp::EPOCH,
+            grant_id: grant,
+            key_epoch: 0,
+            control_anchor: None,
+            expected_manifest: Some(expected_manifest),
+            object_kind: ObjectKind::Head,
+        };
+        let request = PurgeRequest {
+            request: context.sign(signer),
+            targets: Vec::new(),
+            manifest,
+            batch_index: 0,
+            finalize: true,
+            compaction: Some(Box::new(cutover)),
+        };
+        let receipt = DestructiveReceipt {
+            operation: Operation::CompactHistory,
+            locator: inner.locator,
+            expected_generation: inner.expected_generation,
+            expected_manifest,
+            manifest,
+            request_commitment: destructive_request_commitment(&request),
+            absolute_max_expiry,
+            target_count: 0,
+            removed_count: 0,
+            missing_count: 0,
+            terminal_manifest: manifest.target_set_hash,
+        };
+        Ok(PreparedDestructive {
+            requests: vec![request],
+            receipt,
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "a destructive begin command binds its full manifest"
@@ -529,6 +597,7 @@ impl Session {
             object_kind: ObjectKind::Head,
         };
         Ok(PurgeRequest {
+            compaction: None,
             request: context.sign(signer),
             targets,
             manifest,

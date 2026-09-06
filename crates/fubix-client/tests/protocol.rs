@@ -304,6 +304,7 @@ impl Transport for CasFault {
 
 #[derive(Debug, Clone, Copy)]
 enum DestructiveFaultMode {
+    LoseBeforeDelivery,
     LoseCommittedReply,
     FalsifyCommittedReply,
 }
@@ -348,22 +349,27 @@ impl Transport for DestructiveFault {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(body.clone());
-            let response = self.inner.send(path, body).await?;
-            match self
+            let mode = self
                 .mode
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
+                .take();
+            if matches!(mode, Some(DestructiveFaultMode::LoseBeforeDelivery)) {
+                return Err(TransportError::Unreachable(
+                    "injected loss before destructive delivery".into(),
+                ));
+            }
+            let response = self.inner.send(path, body).await?;
+            match mode {
                 Some(DestructiveFaultMode::LoseCommittedReply) => Err(TransportError::Unreachable(
-                    "injected loss after Delete commit".into(),
+                    "injected loss after destructive commit".into(),
                 )),
                 Some(DestructiveFaultMode::FalsifyCommittedReply) => fubix_proto::wire::frame(
                     FRAME_PROFILE,
                     &ResponseKind::Rejected(RejectionCode::Conflict),
                 )
                 .map_err(|_| TransportError::TooLarge),
-                None => Ok(response),
+                Some(DestructiveFaultMode::LoseBeforeDelivery) | None => Ok(response),
             }
         })
     }
@@ -372,6 +378,68 @@ impl Transport for DestructiveFault {
         NetworkProfile::InProcess
     }
 
+    fn origin(&self) -> &'static str {
+        "in-process"
+    }
+}
+
+/// Abruptly terminates with all storage handles still alive at a selected
+/// compaction boundary. Only instantiated by the isolated subprocess fixture.
+#[derive(Debug)]
+struct CompactionCrash {
+    inner: Arc<Loopback>,
+    boundary: u8,
+}
+
+impl Transport for CompactionCrash {
+    fn send<'a>(
+        &'a self,
+        path: &'a str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        Box::pin(async move {
+            if path != fubix_proto::wire::endpoint::PURGE {
+                return self.inner.send(path, body).await;
+            }
+            let request =
+                PurgeRequest::from_canonical(fubix_proto::padding::unpad(&body).unwrap()).unwrap();
+            assert_eq!(request.request.context.operation, Operation::CompactHistory);
+            match self.boundary {
+                0 => {}
+                1 => {
+                    let outcome = self
+                        .inner
+                        .state
+                        .store()
+                        .begin_destructive(fubix_store::PurgeCommand {
+                            locator: request.request.context.locator,
+                            targets: request.targets,
+                            request: request.request,
+                            now: T0,
+                            manifest: request.manifest,
+                            batch_index: request.batch_index,
+                            finalize: request.finalize,
+                            compaction: request.compaction,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(outcome.is_accepted());
+                }
+                2 => {
+                    let bytes = self.inner.send(path, body).await.unwrap();
+                    let response =
+                        ResponseKind::from_canonical(fubix_proto::padding::unpad(&bytes).unwrap())
+                            .unwrap();
+                    assert!(matches!(response, ResponseKind::Terminal(_)));
+                }
+                _ => panic!("invalid crash boundary"),
+            }
+            std::process::abort();
+        })
+    }
+    fn profile(&self) -> NetworkProfile {
+        NetworkProfile::InProcess
+    }
     fn origin(&self) -> &'static str {
         "in-process"
     }
@@ -2419,7 +2487,623 @@ async fn native_delete_terminal_receipt_is_durable_before_journal_retirement() {
 }
 
 #[tokio::test]
-async fn native_purge_rejection_leaves_local_state_unchanged() {
+async fn atomic_history_compaction_retains_a_clean_openable_snapshot() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let scope = secrets.scope;
+    let mut drop = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("one"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    drop.edit(&document("two")).await.unwrap();
+    drop.edit(&document("three")).await.unwrap();
+    let capability = drop.capability().clone();
+    let original_head = drop.head().clone();
+    let mut content = Vec::new();
+    let mut proofs = Vec::new();
+    for locator in drop.reachable_locators().unwrap() {
+        let stored = harness.session.fetch(locator).await.unwrap().unwrap();
+        if matches!(
+            stored.kind,
+            ObjectKind::Revision | ObjectKind::Visibility | ObjectKind::Attachment
+        ) {
+            content.push(locator);
+        } else {
+            proofs.push(locator);
+        }
+    }
+    let local_directory = tempfile::tempdir().unwrap();
+    let journal = Arc::new(
+        FileMutationJournal::new(
+            local_directory.path().join("state.redb"),
+            SymmetricKey::new([0xDA; 32]),
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap(),
+    );
+    drop.set_mutation_journal(journal.clone());
+    let snapshot = drop.compact_history().await.unwrap();
+    assert_eq!(drop.document().unwrap(), document("three"));
+    assert_eq!(drop.head().generation, original_head.generation + 1);
+    assert_eq!(drop.head().heads, vec![snapshot]);
+    assert_eq!(drop.history().len(), 1);
+    for locator in &content {
+        assert!(harness.session.fetch(*locator).await.unwrap().is_none());
+    }
+    for locator in proofs {
+        assert!(harness.session.fetch(locator).await.unwrap().is_some());
+    }
+    let clean = Drop::open(
+        &harness.session,
+        capability,
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean.document().unwrap(), document("three"));
+    let mut local = journal.local_store().unwrap();
+    assert!(local.pending_destructive().unwrap().is_empty());
+    assert!(local.pending_mutations().unwrap().is_empty());
+    let shelf = local
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap();
+    let receipt = shelf.destructive_receipt(scope).unwrap();
+    assert_eq!(receipt.operation, Operation::CompactHistory);
+    assert_eq!(receipt.expected_generation, original_head.generation);
+    assert_eq!(receipt.target_count as usize, content.len());
+    assert!(receipt.accounting_valid());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Drop fixture compares selected and unselected inventories before and after atomic compaction"
+)]
+async fn compaction_covers_unselected_server_inventory_and_requires_a_journal() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let mut current = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("selected"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let capability = current.capability().clone();
+    let before = current.head().clone();
+    let counters = harness.loopback.state.store().stats();
+    assert!(matches!(
+        current.compact_history().await,
+        Err(ClientError::LocalState(_))
+    ));
+    assert_eq!(*current.head(), before);
+    assert_eq!(
+        harness.loopback.state.store().stats().mutations,
+        counters.mutations
+    );
+
+    let fault = Arc::new(CasFault::before(harness.loopback.clone()));
+    let session = Session::new(fault.clone()).with_clock(Clock::Fixed(T0));
+    let mut abandoned = Drop::open(
+        &session,
+        capability.clone(),
+        recovery.roots().persona(capability.scope),
+    )
+    .await
+    .unwrap();
+    let abandoned_result = abandoned.edit(&document("never selected")).await;
+    assert!(abandoned_result.is_err());
+    assert_eq!(
+        fault.canonical_requests().len(),
+        1,
+        "edit never reached CAS: {abandoned_result:?}"
+    );
+    let abandoned_request = CasRequest::from_canonical(&fault.canonical_requests()[0]).unwrap();
+    let reference = abandoned_request
+        .payload
+        .header
+        .head_manifest
+        .unwrap()
+        .transition
+        .unwrap();
+    let proof = harness
+        .session
+        .fetch(reference.locator)
+        .await
+        .unwrap()
+        .unwrap();
+    let transition = HeadTransition::from_canonical(&proof.payload.ciphertext).unwrap();
+    assert!(
+        harness
+            .session
+            .fetch(transition.child_locator)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !current
+            .reachable_locators()
+            .unwrap()
+            .contains(&transition.child_locator)
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let journal = Arc::new(
+        FileMutationJournal::new(
+            directory.path().join("state.redb"),
+            SymmetricKey::new([0xDE; 32]),
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap(),
+    );
+    current.set_mutation_journal(journal.clone());
+    current.compact_history().await.unwrap();
+    assert!(
+        harness
+            .session
+            .fetch(transition.child_locator)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(current.document().unwrap(), document("selected"));
+    let old_cas =
+        fubix_client::PreparedCas::from_canonical(&abandoned_request.to_canonical()).unwrap();
+    assert!(
+        session
+            .submit_prepared_compare_and_swap(&old_cas)
+            .await
+            .is_err()
+    );
+    let clean = Drop::open(
+        &harness.session,
+        capability,
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean.document().unwrap(), document("selected"));
+    assert_eq!(clean.history().len(), 1);
+    let shelf = journal
+        .local_store()
+        .unwrap()
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        shelf
+            .destructive_receipt(clean.capability().scope)
+            .unwrap()
+            .target_count,
+        2
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one recovery fixture compares all three delivery fault boundaries with the same durable journal checks"
+)]
+async fn compaction_replays_exactly_after_loss_before_or_after_delivery() {
+    for mode in [
+        DestructiveFaultMode::LoseBeforeDelivery,
+        DestructiveFaultMode::LoseCommittedReply,
+        DestructiveFaultMode::FalsifyCommittedReply,
+    ] {
+        let harness = harness();
+        let (recovery, secrets, persona) = owner_identity();
+        let scope = secrets.scope;
+        let mut original = Drop::create(
+            &harness.session,
+            secrets,
+            persona,
+            &document("before"),
+            DropOptions::default(),
+        )
+        .await
+        .unwrap();
+        original.edit(&document("retained")).await.unwrap();
+        let capability = original.capability().clone();
+        let old_generation = original.head().generation;
+        drop(original);
+
+        let fault = Arc::new(DestructiveFault::new(Arc::clone(&harness.loopback), mode));
+        let session =
+            Session::new(fault.clone() as Arc<dyn Transport>).with_clock(Clock::Fixed(T0));
+        let directory = tempfile::tempdir().unwrap();
+        let journal_path = directory.path().join("state.redb");
+        let journal = Arc::new(
+            FileMutationJournal::new(
+                journal_path.clone(),
+                SymmetricKey::new([0xDB; 32]),
+                ShelfProfile::LocalOnly,
+                Some(recovery.roots()),
+            )
+            .unwrap(),
+        );
+        let mut candidate = Drop::open(
+            &session,
+            capability.clone(),
+            recovery.roots().persona(scope),
+        )
+        .await
+        .unwrap();
+        candidate.set_mutation_journal(journal.clone());
+        assert!(candidate.compact_history().await.is_err());
+        let pending = journal
+            .local_store()
+            .unwrap()
+            .pending_destructive()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(fault.canonical_requests(), pending.canonical_requests);
+        assert_eq!(pending.predecessor.generation, old_generation);
+        assert_eq!(
+            pending.successor.as_ref().unwrap().generation,
+            old_generation + 1
+        );
+        let begin = PurgeRequest::from_canonical(&pending.canonical_requests[0]).unwrap();
+        let cutover = begin.compaction.as_ref().unwrap();
+        let extracted = fubix_client::PreparedCas::from_canonical(&cutover.to_canonical()).unwrap();
+        assert!(matches!(
+            session.submit_prepared_compare_and_swap(&extracted).await,
+            Err(ClientError::Unavailable)
+        ));
+        let visible = Drop::open(
+            &harness.session,
+            capability.clone(),
+            PersonaKeys::generate().unwrap(),
+        )
+        .await
+        .unwrap();
+        let committed = !matches!(mode, DestructiveFaultMode::LoseBeforeDelivery);
+        assert_eq!(
+            visible.head().generation,
+            old_generation + u64::from(committed)
+        );
+        assert_eq!(visible.document().unwrap(), document("retained"));
+        drop(visible);
+        drop(candidate);
+        drop(journal);
+
+        let reopened = Arc::new(
+            FileMutationJournal::new(
+                journal_path.clone(),
+                SymmetricKey::new([0xDB; 32]),
+                ShelfProfile::LocalOnly,
+                Some(recovery.roots()),
+            )
+            .unwrap(),
+        );
+        let recovered = reopened
+            .local_store()
+            .unwrap()
+            .pending_destructive()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(recovered, pending);
+        Drop::reconcile_destructive(&session, &recovered, reopened.clone())
+            .await
+            .unwrap();
+        assert!(
+            fault
+                .canonical_requests()
+                .iter()
+                .all(|request| request == &pending.canonical_requests[0])
+        );
+        assert!(
+            reopened
+                .local_store()
+                .unwrap()
+                .pending_destructive()
+                .unwrap()
+                .is_empty()
+        );
+        let clean = Drop::open(
+            &harness.session,
+            capability,
+            PersonaKeys::generate().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean.head().generation, old_generation + 1);
+        assert_eq!(clean.document().unwrap(), document("retained"));
+        let receipt = reopened
+            .local_store()
+            .unwrap()
+            .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+            .unwrap()
+            .unwrap()
+            .destructive_receipt(scope)
+            .copied()
+            .unwrap();
+        assert!(receipt.matches_expected(&pending.expected_receipt));
+        assert_eq!(receipt.operation, Operation::CompactHistory);
+    }
+}
+
+#[tokio::test]
+async fn compaction_can_repeat_after_an_authenticated_edit() {
+    let harness = harness();
+    let (recovery, secrets, persona) = owner_identity();
+    let mut current = Drop::create(
+        &harness.session,
+        secrets,
+        persona,
+        &document("first"),
+        DropOptions::default(),
+    )
+    .await
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let journal = Arc::new(
+        FileMutationJournal::new(
+            directory.path().join("state.redb"),
+            SymmetricKey::new([0xDF; 32]),
+            ShelfProfile::LocalOnly,
+            Some(recovery.roots()),
+        )
+        .unwrap(),
+    );
+    current.set_mutation_journal(journal.clone());
+    current.compact_history().await.unwrap();
+    let first = journal
+        .local_store()
+        .unwrap()
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap()
+        .destructive_receipt(current.capability().scope)
+        .copied()
+        .unwrap();
+    current.edit(&document("second")).await.unwrap();
+    // Finish the ordinary mutation's documented local-only publication phase
+    // before beginning another command, as the CLI does between invocations.
+    let local = journal.local_store().unwrap();
+    let pending = local.pending_mutations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].phase,
+        fubix_client::MutationPhase::LocallyAnchored
+    );
+    local.complete_mutation(pending[0].request_nonce).unwrap();
+    std::mem::drop(local);
+    current.compact_history().await.unwrap();
+    let clean = Drop::open(
+        &harness.session,
+        current.capability().clone(),
+        PersonaKeys::generate().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean.document().unwrap(), document("second"));
+    assert_eq!(clean.history().len(), 1);
+    let shelf = journal
+        .local_store()
+        .unwrap()
+        .load_shelf(ShelfProfile::LocalOnly, Some(recovery.roots()))
+        .unwrap()
+        .unwrap();
+    let second = shelf.destructive_receipt(clean.capability().scope).unwrap();
+    assert_ne!(second.manifest.operation_id, first.manifest.operation_id);
+    assert_eq!(second.expected_generation, first.expected_generation + 2);
+    assert!(second.accounting_valid());
+    assert!(
+        journal
+            .local_store()
+            .unwrap()
+            .pending_destructive()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn compaction_crash_config(directory: &std::path::Path) -> Config {
+    Config {
+        storage: StorageConfig {
+            path: directory.join("server"),
+            shards: 2,
+            ..StorageConfig::default()
+        },
+        admission: AdmissionConfig {
+            require_admission: true,
+            proof_of_work_difficulty: 2,
+            challenge_window_secs: 600,
+        },
+        ..Config::default()
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the subprocess fixture asserts each durable compaction boundary before and after abrupt termination"
+)]
+fn compaction_survives_process_abort_before_begin_after_begin_and_after_terminal() {
+    const DIRECTORY_ENV: &str = "FUBIX_COMPACTION_CRASH_DIRECTORY";
+    const BOUNDARY_ENV: &str = "FUBIX_COMPACTION_CRASH_BOUNDARY";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    if let Ok(path) = std::env::var(DIRECTORY_ENV) {
+        let directory = std::path::Path::new(&path);
+        let boundary: u8 = std::env::var(BOUNDARY_ENV).unwrap().parse().unwrap();
+        runtime.block_on(async {
+            let state = build_state(
+                compaction_crash_config(directory),
+                fubix_server::Clock::Fixed(T0),
+            )
+            .unwrap();
+            let pins: Vec<_> = state
+                .store()
+                .node_verifying_keys()
+                .iter()
+                .flat_map(|key| key.to_bytes())
+                .collect();
+            std::fs::write(directory.join("node-pins.bin"), pins).unwrap();
+            let inner = Arc::new(Loopback::new(state));
+            let session = Session::new(Arc::new(CompactionCrash { inner, boundary }))
+                .with_clock(Clock::Fixed(T0));
+            let secrets = DropSecrets::generate().unwrap();
+            let mut drop = Drop::create(
+                &session,
+                secrets,
+                PersonaKeys::generate().unwrap(),
+                &document("old"),
+                DropOptions::default(),
+            )
+            .await
+            .unwrap();
+            drop.edit(&document("retained after crash")).await.unwrap();
+            let journal = Arc::new(
+                FileMutationJournal::new(
+                    directory.join("state.redb"),
+                    SymmetricKey::new([0xDC; 32]),
+                    ShelfProfile::LocalOnly,
+                    Some(RecoveryKey::from_secret(SymmetricKey::new([0xDD; 32])).roots()),
+                )
+                .unwrap(),
+            );
+            drop.set_mutation_journal(journal);
+            drop.compact_history().await.unwrap();
+            panic!("destructive transport failed to terminate the subprocess");
+        });
+        return;
+    }
+    for boundary in 0..=2u8 {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "compaction_survives_process_abort_before_begin_after_begin_and_after_terminal",
+                "--test-threads=1",
+            ])
+            .env(DIRECTORY_ENV, directory.path())
+            .env(BOUNDARY_ENV, boundary.to_string())
+            .env("RUST_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(
+                output.status.signal(),
+                Some(6),
+                "child did not abort: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(not(unix))]
+        assert!(!output.status.success());
+        runtime.block_on(async {
+            let state = build_state(
+                compaction_crash_config(directory.path()),
+                fubix_server::Clock::Fixed(T0),
+            )
+            .unwrap();
+            let keys = state.store().node_verifying_keys();
+            let pins: Vec<_> = keys.iter().flat_map(|key| key.to_bytes()).collect();
+            assert_eq!(
+                pins,
+                std::fs::read(directory.path().join("node-pins.bin")).unwrap()
+            );
+            let journal = Arc::new(
+                FileMutationJournal::new(
+                    directory.path().join("state.redb"),
+                    SymmetricKey::new([0xDC; 32]),
+                    ShelfProfile::LocalOnly,
+                    Some(RecoveryKey::from_secret(SymmetricKey::new([0xDD; 32])).roots()),
+                )
+                .unwrap(),
+            );
+            let pending = journal
+                .local_store()
+                .unwrap()
+                .pending_destructive()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let begin = PurgeRequest::from_canonical(&pending.canonical_requests[0]).unwrap();
+            let anchor = begin.request.context.locator;
+            let head = state.store().fetch(anchor, T0).await.unwrap().unwrap();
+            assert_eq!(
+                head.record.generation,
+                pending.predecessor.generation + u64::from(boundary != 0)
+            );
+            assert_eq!(head.record.deleting, boundary == 1);
+            if boundary == 1 {
+                // Recovery uses only the server's committed signed command,
+                // inventory and per-node keys, before the client returns.
+                for _ in 0..32 {
+                    state.store().resume_pending_purges(1).await.unwrap();
+                }
+                assert!(
+                    !state
+                        .store()
+                        .fetch(anchor, T0)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .record
+                        .deleting
+                );
+            }
+            let inner = Arc::new(Loopback::new(state.clone()));
+            let session = Session::new(inner).with_clock(Clock::Fixed(T0));
+            Drop::reconcile_destructive(&session, &pending, journal.clone())
+                .await
+                .unwrap();
+            assert!(
+                journal
+                    .local_store()
+                    .unwrap()
+                    .pending_destructive()
+                    .unwrap()
+                    .is_empty()
+            );
+            let capability = Capability::parse(&pending.capability).unwrap();
+            let clean = Drop::open(&session, capability, PersonaKeys::generate().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(clean.head().generation, pending.predecessor.generation + 1);
+            assert_eq!(clean.history().len(), 1);
+            assert_eq!(clean.document().unwrap(), document("retained after crash"));
+            let signed = state
+                .store()
+                .signed_destructive_receipt(anchor, pending.operation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(signed.verify(&keys));
+            assert!(signed.receipt.matches_expected(&pending.expected_receipt));
+            assert_eq!(
+                fubix_proto::node::SignedDestructiveReceipt::from_canonical(&signed.to_canonical())
+                    .unwrap(),
+                signed
+            );
+            let mut altered = signed.clone();
+            altered.receipt.expected_generation += 1;
+            assert!(!altered.verify(&keys));
+            assert!(state.store().check(false).await.unwrap().is_consistent());
+        });
+    }
+}
+
+#[tokio::test]
+async fn native_selective_purge_rejection_leaves_local_state_unchanged() {
     let harness = harness();
     let (recovery, secrets, persona) = owner_identity();
     let scope = secrets.scope;
@@ -2465,7 +3149,7 @@ async fn native_purge_rejection_leaves_local_state_unchanged() {
         .map(|revision| revision.hash)
         .collect::<Vec<_>>();
     drop.set_mutation_journal(journal.clone());
-    let result = drop.purge_history().await;
+    let result = drop.purge(&[]).await;
     assert!(matches!(
         result,
         Err(ClientError::Verification(ref reason))
@@ -2558,6 +3242,7 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
         object_kind: ObjectKind::Head,
     };
     let request = PurgeRequest {
+        compaction: None,
         request: context.sign(&signer),
         targets,
         manifest,
@@ -2578,6 +3263,7 @@ fn destructive_journal_rejects_corrupt_reordered_and_resigned_target_sets() {
         terminal_manifest: manifest.target_set_hash,
     };
     let operation = PendingDestructiveOperation {
+        successor: None,
         operation_id: manifest.operation_id,
         operation: Operation::Purge,
         scope: capability.scope,
@@ -2880,7 +3566,7 @@ async fn unsupported_purge_preserves_history_while_delete_remains_available() {
 
     let journal = Arc::new(RecordingMutationJournal::default());
     drop.set_mutation_journal(journal.clone());
-    let result = drop.purge_history().await;
+    let result = drop.purge(&[]).await;
     assert!(matches!(
         result,
         Err(ClientError::Verification(ref reason))

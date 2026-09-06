@@ -941,6 +941,7 @@ async fn a_tombstone_blocks_locator_reuse_until_the_original_boundary() {
     // Delete it outright on day zero.
     let manifest = manifest(&[]);
     let command = PurgeCommand {
+        compaction: None,
         locator,
         targets: Vec::new(),
         request: request_for_current_head(
@@ -1150,6 +1151,7 @@ async fn every_denial_is_the_same_answer() {
     let manifest = manifest(&[]);
     store
         .purge(PurgeCommand {
+            compaction: None,
             locator: deleted,
             targets: Vec::new(),
             request: request_for_current_head(
@@ -1400,6 +1402,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
     let nonce = 77;
     let also_rejected = store
         .purge(PurgeCommand {
+            compaction: None,
             locator: alice_head,
             targets: vec![],
             request: request_for_current_head(
@@ -1428,6 +1431,7 @@ async fn accepted_purge_nonce_cannot_be_replayed_as_another_tenants_delete() {
     forged_manifest.operation_id = RequestNonce::from_bytes([0xD0; 16]);
     let forged = store
         .purge(PurgeCommand {
+            compaction: None,
             locator: bob_head,
             targets: vec![],
             request: request_for_current_head(
@@ -1591,6 +1595,7 @@ async fn genesis_rejects_preseeded_editor_and_reader_authorities() {
     let manifest = manifest(&[]);
     let deletion = store
         .purge(PurgeCommand {
+            compaction: None,
             locator,
             targets: Vec::new(),
             request: request_for_current_head(
@@ -2534,6 +2539,7 @@ async fn genesis_rejects_a_preseeded_purge_authority() {
     let old_manifest = manifest(&targets);
     let refused = store
         .purge(PurgeCommand {
+            compaction: None,
             locator: head,
             targets: targets.clone(),
             request: request_for_current_head(
@@ -2601,6 +2607,7 @@ async fn genesis_rejects_a_preseeded_purge_authority() {
     assert!(
         store
             .purge(PurgeCommand {
+                compaction: None,
                 locator: head,
                 targets: targets.clone(),
                 request: request_for_current_head(
@@ -2779,6 +2786,7 @@ async fn direct_retained_purge_is_fail_closed_without_blocking_delete() {
     let purge_manifest = manifest(&targets);
     let outcome = store
         .purge(PurgeCommand {
+            compaction: None,
             locator: head,
             targets: targets.clone(),
             request: request_for_current_head(
@@ -2818,6 +2826,7 @@ async fn direct_retained_purge_is_fail_closed_without_blocking_delete() {
     let delete_manifest = manifest(&[]);
     let deleted = store
         .purge(PurgeCommand {
+            compaction: None,
             locator: head,
             targets: Vec::new(),
             request: request_for_current_head(
@@ -3063,9 +3072,10 @@ fn a_killed_process_loses_nothing_it_reported_durable() {
                 assert!(outcome.is_accepted());
             }
             store.flush().await.unwrap();
+            // Keep the store and writer threads alive until abrupt termination.
+            // No shutdown, unwinding or destructors precede the crash.
+            std::process::abort();
         });
-        // No shutdown, no unwinding, no destructors: the process simply stops.
-        std::process::abort();
     }
 
     // --- parent role ---------------------------------------------------------

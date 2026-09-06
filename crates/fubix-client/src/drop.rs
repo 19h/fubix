@@ -1895,58 +1895,65 @@ impl<'a> Drop<'a> {
         Ok(locators)
     }
 
-    /// Requests retained-Drop removal of selected revision ciphertext.
-    ///
-    /// Protocol v10.1 rejects this before any side effect because selective
-    /// removal semantics and a crash-atomic snapshot/intent transaction are not
-    /// yet defined.
-    pub async fn purge(&mut self, revisions: &[Digest]) -> Result<()> {
-        if !crate::retained_purge_guard::new_retained_drop_purge_allowed() {
-            return Err(ClientError::Verification(
-                crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
-            ));
-        }
-        self.capability.require(Rights::CONTROLLER)?;
-        if revisions
-            .iter()
-            .any(|revision| !self.revisions.contains_key(revision))
-        {
-            return Err(ClientError::Verification(
-                "cannot purge a revision outside the authenticated history".into(),
-            ));
-        }
-        let locator_key = self.locator_key()?;
-        let targets: Vec<Locator> = revisions
-            .iter()
-            .map(|hash| locator_key.revision(*hash))
-            .collect();
-        if targets.is_empty() {
-            return Ok(());
-        }
-        // Unreachable while the v10.1 policy gate is closed. A future protocol
-        // must replace this two-transaction sequence before enabling the gate.
-        let document = self.document()?;
-        self.historical_import(&document).await?;
-        self.execute_destructive(Operation::Purge, targets).await
+    /// Rejects legacy selective revision removal before any side effect.
+    /// Full-history removal uses [`Self::compact_history`], whose visible and
+    /// physical effects are bound by one typed atomic command.
+    #[expect(
+        clippy::unused_async,
+        reason = "preserve the asynchronous public Purge API while rejecting legacy selective removal"
+    )]
+    pub async fn purge(&mut self, _revisions: &[Digest]) -> Result<()> {
+        Err(ClientError::Verification(
+            crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
+        ))
     }
 
-    /// Requests removal of all retained history while keeping the Drop.
-    ///
-    /// Protocol v10.1 rejects this before any side effect; see [`Self::purge`].
+    /// Compacts all prior content history while retaining the current document.
+    /// The snapshot selection and complete destructive intent share one server
+    /// transaction; the exact successor is journaled before that request is sent.
     pub async fn purge_history(&mut self) -> Result<()> {
-        if !crate::retained_purge_guard::new_retained_drop_purge_allowed() {
-            return Err(ClientError::Verification(
-                crate::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
+        self.compact_history().await.map(|_| ())
+    }
+
+    /// Replaces content history with one parentless snapshot and removes every
+    /// other revision, visibility event, and attachment in the server inventory.
+    /// Administrative authorization and transition proofs remain available for
+    /// a clean client to authenticate the retained snapshot.
+    pub async fn compact_history(&mut self) -> Result<Digest> {
+        self.capability.require(Rights::CONTROLLER)?;
+        if self.mutation_journal.is_none() {
+            return Err(ClientError::LocalState(
+                "history compaction requires a durable exact-request journal".into(),
             ));
         }
-        self.capability.require(Rights::CONTROLLER)?;
-        let targets = self.semantic_history_locators()?;
-        if targets.is_empty() {
-            return Ok(());
-        }
         let document = self.document()?;
-        self.historical_import(&document).await?;
-        self.execute_destructive(Operation::Purge, targets).await
+        let snapshot = self
+            .write_new_revision_once(
+                Vec::new(),
+                PayloadKind::Snapshot,
+                document.to_canonical(),
+                self.head.key_epoch,
+                self.head.selection_lineage,
+            )
+            .await?;
+        let cutover = EpochCutover {
+            snapshot,
+            history_floor: snapshot,
+            previous_heads: self.head.heads.clone(),
+            visibility_floor: None,
+            visibility_snapshot: Vec::new(),
+            parent_manifest: self.head_manifest()?,
+            parent_generation: self.head.generation,
+            new_epoch: self.head.key_epoch,
+            prior_history: PriorHistoryPolicy::Quarantined,
+        };
+        let next = self.head.advance(|state| {
+            state.heads = vec![snapshot];
+            state.visibility_tip = None;
+            state.cutover = Some(cutover);
+        });
+        self.commit(Operation::CompactHistory, next).await?;
+        Ok(snapshot)
     }
 
     /// Deletes the Drop and every server-inventoried child from active service.
@@ -1982,6 +1989,7 @@ impl<'a> Drop<'a> {
         )?;
         let expected_receipt = prepared.expected_receipt();
         let pending = PendingDestructiveOperation {
+            successor: None,
             operation_id: expected_receipt.manifest.operation_id,
             operation,
             scope: self.capability.scope,
@@ -2008,6 +2016,25 @@ impl<'a> Drop<'a> {
         let requests = pending.prepared_requests()?;
         let prepared = PreparedDestructive::from_verified(requests, pending.expected_receipt);
         let receipt = session.submit_prepared_destructive(&prepared).await?;
+        if pending.operation == Operation::CompactHistory {
+            let capability = Capability::parse(&pending.capability)?;
+            // Reconciliation reads and authenticates the successor; it does not
+            // author new content, so no original attribution persona is needed.
+            let opened = Box::pin(Drop::open_checked(
+                session,
+                capability,
+                PersonaKeys::generate()?,
+                Some(pending.predecessor.clone()),
+            ))
+            .await?;
+            let observation = opened.authenticated_observation()?;
+            observation.authenticates_checkpoint(
+                pending.successor.as_ref().ok_or(ClientError::Tampered)?,
+            )?;
+            return journal
+                .terminal_compaction(pending, &receipt, &observation)
+                .await;
+        }
         journal.terminal_destructive(pending, &receipt).await
     }
 
@@ -2030,6 +2057,7 @@ impl<'a> Drop<'a> {
                     | Operation::HeadRotate
                     | Operation::HeadRepair
                     | Operation::HeadHistoricalImport
+                    | Operation::CompactHistory
             ) {
                 let reference = self.write_transition(operation, &next).await?;
                 next.transition = Some(reference);
@@ -2043,7 +2071,9 @@ impl<'a> Drop<'a> {
                 Operation::HeadDelegate | Operation::HeadRevoke => HeadChange::Grants,
                 Operation::HeadWitness => HeadChange::Witness,
                 Operation::HeadRepair => HeadChange::Repair,
-                Operation::HeadHistoricalImport => HeadChange::HistoricalImport,
+                Operation::HeadHistoricalImport | Operation::CompactHistory => {
+                    HeadChange::HistoricalImport
+                }
                 _ => {
                     return Err(ClientError::Verification(
                         "operation is not a Head transition".into(),
@@ -2061,6 +2091,7 @@ impl<'a> Drop<'a> {
                 Operation::HeadWitness => AuthorizedOperation::Witness,
                 Operation::HeadRepair => AuthorizedOperation::Repair,
                 Operation::HeadHistoricalImport => AuthorizedOperation::HistoricalImport,
+                Operation::CompactHistory => AuthorizedOperation::CompactHistory,
                 _ => {
                     return Err(ClientError::Verification(
                         "operation has no Head authorization proof".into(),
@@ -2202,6 +2233,39 @@ impl<'a> Drop<'a> {
                 next.expiry,
                 prepared.canonical().to_vec(),
             );
+            if operation == Operation::CompactHistory {
+                let journal = self.mutation_journal.clone().ok_or_else(|| {
+                    ClientError::LocalState("history compaction requires a durable journal".into())
+                })?;
+                let prepared = self.session.prepare_compaction(
+                    prepared.request().clone(),
+                    next.absolute_max_expiry,
+                    &signer,
+                    self.grant_id(),
+                )?;
+                let expected_receipt = prepared.expected_receipt();
+                let pending = PendingDestructiveOperation {
+                    operation_id: expected_receipt.manifest.operation_id,
+                    operation,
+                    scope: self.capability.scope,
+                    capability: self.capability.to_fragment(),
+                    predecessor: mutation.predecessor.ok_or(ClientError::Tampered)?,
+                    successor: Some(mutation.successor.clone()),
+                    canonical_requests: prepared.canonical_requests(),
+                    expected_receipt,
+                    phase: DestructivePhase::Prepared,
+                };
+                pending.prepared_requests()?;
+                journal.prepare_destructive(&pending).await?;
+                let receipt = self.session.submit_prepared_destructive(&prepared).await?;
+                self.refresh().await?;
+                let observation = self.authenticated_observation()?;
+                observation.authenticates_checkpoint(&mutation.successor)?;
+                journal
+                    .terminal_compaction(&pending, &receipt, &observation)
+                    .await?;
+                return Ok(next.expiry);
+            }
             if let Some(journal) = &self.mutation_journal {
                 journal.prepare(&mutation).await?;
             }
@@ -2261,7 +2325,8 @@ impl<'a> Drop<'a> {
             Operation::HeadMerge
             | Operation::HeadRotate
             | Operation::HeadRepair
-            | Operation::HeadHistoricalImport => next.heads.first().copied(),
+            | Operation::HeadHistoricalImport
+            | Operation::CompactHistory => next.heads.first().copied(),
             _ => None,
         }
         .ok_or_else(|| ClientError::Verification("Head transition has no exact child".into()))?;
@@ -2281,6 +2346,7 @@ impl<'a> Drop<'a> {
             Operation::HeadVisibility => TransitionKind::Visibility,
             Operation::HeadRepair => TransitionKind::Repair,
             Operation::HeadHistoricalImport => TransitionKind::HistoricalImport,
+            Operation::CompactHistory => TransitionKind::CompactHistory,
             _ => {
                 return Err(ClientError::Verification(
                     "operation has no semantic transition certificate".into(),
@@ -2754,7 +2820,9 @@ impl<'a> Drop<'a> {
             }
             if matches!(
                 transition.kind,
-                TransitionKind::Repair | TransitionKind::HistoricalImport
+                TransitionKind::Repair
+                    | TransitionKind::HistoricalImport
+                    | TransitionKind::CompactHistory
             ) {
                 break;
             }
@@ -2970,6 +3038,7 @@ const fn operation_name(operation: Operation) -> &'static str {
         Operation::HeadWitness => "witness update",
         Operation::HeadRepair => "history repair",
         Operation::HeadHistoricalImport => "historical import",
+        Operation::CompactHistory => "compact history",
         _ => "head mutation",
     }
 }

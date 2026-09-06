@@ -766,7 +766,10 @@ impl Shelf {
     ) -> Result<()> {
         if capability.scope != scope
             || capability.head_locator()? != receipt.locator
-            || !matches!(receipt.operation, Operation::Purge | Operation::Delete)
+            || !matches!(
+                receipt.operation,
+                Operation::Purge | Operation::Delete | Operation::CompactHistory
+            )
             || !receipt.accounting_valid()
         {
             return Err(ClientError::Tampered);
@@ -790,6 +793,20 @@ impl Shelf {
             self.forget(scope);
         }
         Ok(())
+    }
+
+    /// Records an authenticated compaction successor together with its matching
+    /// terminal receipt. Persist the Shelf only after this method succeeds.
+    pub fn anchor_compaction(
+        &mut self,
+        operation: &crate::PendingDestructiveOperation,
+        receipt: DestructiveReceipt,
+        observation: &crate::AuthenticatedObservation,
+    ) -> Result<()> {
+        operation.verify_terminal(&receipt, Some(observation))?;
+        self.record_authenticated(observation, observation.observed_at)?;
+        let capability = Capability::parse(&operation.capability)?;
+        self.anchor_destructive_receipt(operation.scope, &capability, receipt)
     }
 
     /// Exact retained destructive receipt for a Drop, if any.

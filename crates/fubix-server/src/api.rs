@@ -264,12 +264,13 @@ async fn purge(State(state): State<AppState>, body: Bytes) -> Response {
 
     if !matches!(
         request.request.context.operation,
-        Operation::Purge | Operation::Delete
+        Operation::Purge | Operation::Delete | Operation::CompactHistory
     ) {
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
     let command = PurgeCommand {
+        compaction: request.compaction,
         locator: request.request.context.locator,
         targets: request.targets,
         request: request.request,

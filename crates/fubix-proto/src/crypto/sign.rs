@@ -1,6 +1,6 @@
 //! Ed25519 (RFC 8032) signatures with mandatory domain separation.
 //!
-//! Signatures appear in exactly two places, with deliberately different meanings
+//! Signatures have distinct, domain-separated meanings
 //! (§5.1.2, §14):
 //!
 //! * **Server request authorization** — a per-Grant key signs an opaque state
@@ -9,10 +9,12 @@
 //! * **Audit attribution** — a per-Drop Persona key signs a revision *inside* the
 //!   ciphertext. It is transferable pseudonymous evidence, which is why audit mode
 //!   and deniable mode are mutually exclusive rather than layered.
+//! * **Storage-node evidence** — a separately provisioned node identity signs
+//!   destructive batch authorization, committed results, and terminal evidence.
 //!
-//! Both go through the same primitive, but never with the same domain label and
+//! These go through the same primitive, but never with the same domain label and
 //! never with the same key: `sign` refuses to produce a signature without a label,
-//! and every label is a `v10`-suffixed constant in [`crate::labels`].
+//! and labels are defined in [`crate::labels`] or the versioned node protocol.
 //!
 //! Verification uses `verify_strict`, which rejects small-order and non-canonical
 //! public keys and enforces the stricter of the two RFC 8032 cofactor equations.
@@ -40,8 +42,8 @@ pub struct SignatureError;
 
 /// An Ed25519 signing key.
 ///
-/// Always derived from the key hierarchy, never generated ad hoc, so that every
-/// signing key is reproducible from the Recovery Key and scoped by construction.
+/// Client keys derive from the Recovery Key hierarchy. Storage-node identities
+/// use separately provisioned durable seeds and an independently pinned membership.
 pub struct SigningKey(ed25519_dalek::SigningKey);
 
 impl SigningKey {

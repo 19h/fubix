@@ -521,6 +521,7 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
     let retained_manifest = manifest(&targets);
     let retained_body = fubix_proto::wire::purge_body(&retained_manifest, 0, true, &targets);
     let retained_purge = PurgeRequest {
+        compaction: None,
         request: RequestContext {
             protocol_version: fubix_proto::suite::PROTOCOL_VERSION,
             operation: Operation::Purge,
@@ -551,6 +552,7 @@ async fn a_drop_can_be_created_read_updated_and_deleted() {
     let delete_manifest = manifest(&[]);
     let delete_body = fubix_proto::wire::purge_body(&delete_manifest, 0, true, &[]);
     let purge = PurgeRequest {
+        compaction: None,
         request: RequestContext {
             protocol_version: fubix_proto::suite::PROTOCOL_VERSION,
             operation: Operation::Delete,
@@ -696,6 +698,7 @@ async fn denials_are_indistinguishable_in_status_content_and_length() {
             "delete-unauthorized",
             endpoint::PURGE,
             fubix_server::api::frame_request(&PurgeRequest {
+                compaction: None,
                 request: context(
                     Operation::Delete,
                     live,

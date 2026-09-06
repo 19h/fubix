@@ -198,6 +198,8 @@ pub enum TransitionKind {
     Repair = 7,
     /// Explicit controller-only import, re-encrypted into the current lineage.
     HistoricalImport = 8,
+    /// Parentless snapshot selected atomically with the complete destructive intent.
+    CompactHistory = 9,
 }
 
 impl TransitionKind {
@@ -216,6 +218,7 @@ impl TransitionKind {
             6 => Some(Self::Visibility),
             7 => Some(Self::Repair),
             8 => Some(Self::HistoricalImport),
+            9 => Some(Self::CompactHistory),
             _ => None,
         }
     }
@@ -361,7 +364,9 @@ impl HeadTransition {
                     && self.child_parent_manifest == self.predecessor_manifest
                     && self.child_parent_generation == self.predecessor_generation
             }
-            TransitionKind::Repair | TransitionKind::HistoricalImport => {
+            TransitionKind::Repair
+            | TransitionKind::HistoricalImport
+            | TransitionKind::CompactHistory => {
                 self.child_kind == ObjectKind::Revision
                     && self.visibility_parent.is_none()
                     && self.visibility_target.is_none()

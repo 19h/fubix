@@ -114,6 +114,8 @@ pub struct PurgeCommand {
     pub batch_index: u32,
     /// Required complete-plan marker; protocol v10.1 accepts only true.
     pub finalize: bool,
+    /// Exact signed snapshot cutover, present only for `CompactHistory`.
+    pub compaction: Option<Box<fubix_proto::wire::CasRequest>>,
 }
 
 impl CreateCommand {
@@ -186,6 +188,18 @@ impl CasCommand {
 }
 
 impl PurgeCommand {
+    /// Exact wire request retained for replay and authorization validation.
+    pub(crate) fn wire_request(&self) -> PurgeRequest {
+        PurgeRequest {
+            request: self.request,
+            targets: self.targets.clone(),
+            manifest: self.manifest,
+            batch_index: self.batch_index,
+            finalize: self.finalize,
+            compaction: self.compaction.clone(),
+        }
+    }
+
     /// The locator whose shard this command belongs to.
     pub const fn shard_key(&self) -> Locator {
         self.locator
@@ -202,6 +216,7 @@ impl PurgeCommand {
                 manifest: self.manifest,
                 batch_index: self.batch_index,
                 finalize: self.finalize,
+                compaction: self.compaction.clone(),
             }
             .encode(map.key(2));
             map.finish();
@@ -222,6 +237,7 @@ impl PurgeCommand {
             manifest: self.manifest,
             batch_index: self.batch_index,
             finalize: self.finalize,
+            compaction: self.compaction.clone(),
         })
     }
 }
@@ -382,6 +398,7 @@ mod tests {
         );
 
         let purge = PurgeCommand {
+            compaction: None,
             locator,
             targets: vec![Locator::from_bytes([4; 32])],
             request: request(locator),

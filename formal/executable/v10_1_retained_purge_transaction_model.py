@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Finite model of the v10.1 retained-purge fail-closed boundary."""
+"""Historical v10.1 model; new code keeps only selective Purge fail-closed.
+
+The v10.2 full-compaction composition is modeled separately. The historical CLI
+entry below denotes the removed selective command, not current `purge_history`.
+"""
 
 from dataclasses import dataclass, replace
 

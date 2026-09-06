@@ -1,5 +1,10 @@
 # FUBIX v10.1 addressed purge-review disposition
 
+Historical disposition. The 2026-09-06 extension is specified in
+[atomic compaction and node receipts](../fubix-atomic-compaction-node-receipts.md).
+That extension supersedes statements below that full-history compaction or signed
+node evidence is unavailable; the original selective Purge guard remains active.
+
 Date: 2026-09-02
 
 Scope: `docs/fubix-v10-1-addressed-review-bundle`. The submitted archive and

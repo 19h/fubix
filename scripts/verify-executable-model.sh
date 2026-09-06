@@ -28,6 +28,7 @@ for name in \
     protocol_v10_purge_transaction_model \
     v10_1_collector_starvation_model \
     v10_1_retained_purge_transaction_model \
+    v10_2_atomic_compaction_node_receipts_model \
     v10_1_addressed2_collector_prefix_model \
     v10_1_addressed2_collector_failure_model \
     v10_1_addressed2_collector_no_spin_model \

@@ -183,48 +183,73 @@ Every catalog write prunes expired descriptors. Slot expiry is the greatest
 live immutable Drop boundary plus one scan epoch; an empty removal slot is a
 one-epoch authenticated tombstone. Delete and forget publish removal.
 
-Creation of a retained-Drop Purge is disabled in v10.1. The former workflow
-selected a controller-authorized parentless snapshot before the exact Purge
-intent and server freeze shared a durable linearization point. A crash could
-therefore retain the history-floor cutover with no recoverable operation.
-Targeted Purge also changed visibility as full-history compaction while naming
-only a subset for physical removal. Neither behavior is a supported operation.
+Full-history compaction uses the distinct `CompactHistory` operation (code 15).
+`Drop::compact_history`, `Drop::purge_history`, the confirmed CLI `purge` command,
+and the browser's confirmed compact-history action retain the current document
+as one parentless snapshot. The server derives the complete inventory of old
+Revision, Visibility and Attachment objects, including persisted but unselected
+children. It retains the snapshot and all administrative HeadAuthorization,
+HeadTransition and GrantEnvelope objects, so a clean client can authenticate the
+retained state. This operation does not claim removal of those proof objects.
 
-`NEW_RETAINED_DROP_PURGE_ALLOWED` is false. `Drop::purge`,
-`Drop::purge_history`, `Session::prepare_destructive`, the CLI, the generic
-Purge RPC, and direct Store authorization reject a new Purge before snapshot
-construction, Head mutation, local journaling, randomness, network I/O, server
-freeze, or deletion. Browser/WASM exports provide restoration of encrypted
-pre-existing destructive journals but no retained-purge creation operation.
-Whole-Drop Delete is separately typed and remains supported.
+The exact signed command contains the signed, sealed successor Head. Its inner
+operation is also `CompactHistory`, which ordinary CAS entry points reject,
+including replay. The Head-shard transaction validates the predecessor and
+policy, selects the snapshot, records the complete inventory and canonical
+command, installs the freeze and cursor, and commits them together. Target
+removal starts only after that commit. A client must have a durability journal
+before snapshot creation and persist the exact command and expected successor
+before sending the destructive request. Snapshot/proof uploads before this
+linearization point are unselected objects; a failed begin cannot select them.
 
-An already-durable `PendingDestructiveOperation` or server operation is not
-stranded by the creation gate. The client may replay its exact canonical begin
-command, and the Store consults terminal and idempotency state before applying
-the new-operation policy. Autonomous server continuation also remains enabled.
+The legacy selective `Purge` operation (code 3) remains disabled by
+`NEW_RETAINED_DROP_PURGE_ALLOWED = false`. `Drop::purge(targets)` and generic
+Session preparation reject new selective commands before side effects; RPC and
+direct Store authorization enforce the same rule. Existing exact legacy replay
+is preserved. Whole-Drop `Delete` (code 4) has a separate inventory and tombstone
+contract. These three operation types are not interchangeable.
 
-For such an existing operation, the Head-shard record contains the canonical
-signed begin command, exact predecessor/policy commitments, authorizing
-authority summary and Grant commitment, complete target inventory,
-cursor/counts, terminal phase, and a mutation freeze established before the
-first target deletion. From that point, the store derives bounded batches and
-cursors exclusively from the durable plan.
-Restart revalidates the signed command against the exact frozen evidence; it
-never reinterprets the operation against a later mutable policy. Each target
-shard commits a removed/missing
-disposition in the same transaction as deletion, so a crash between target
-deletion and anchor progress replays the same accounting. The background
-collector autonomously resumes nonterminal operations after process restart
-without the initiating client or Grant.
+The durable Head-shard operation binds the predecessor/policy commitments,
+authorizing Grant/key, complete inventory, exact command, cursor/counts, phase
+and lifetime. Restart revalidates that evidence. Bounded continuation uses this
+record without the initiating client and never derives authority from a later
+mutable policy. `Store::begin_destructive` exposes the durable begin boundary;
+its `Accepted` outcome is an intent acknowledgment, not terminal completion.
+`purge` or autonomous `resume_pending_purges` drives the operation to completion.
 
-Terminalization leaves the operation in a durable work queue until its exact
-terminal receipt has been idempotently replicated to every participating target
-shard. The anchor records a bounded synchronization cursor and removes the work
-entry only after all target slices acknowledge the evidence. A target shard may
-reclaim dispositions after the immutable boundary only when that local receipt
-matches the operation identity, lifetime, and complete accounting. Thus a stuck
-operation cannot globally retain unrelated terminal state, while absence of an
-anchor record is never treated as proof of completion.
+The destructive-storage marker is 3. Version-2 stores upgrade without resetting
+work or scan boundaries; prior schema-2 binaries reject marker 3. Each local
+storage shard has a distinct durable Ed25519 identity. An ordered
+membership is pinned in every shard; public-key replacement, reordering or shard
+count changes fail rather than silently rotate trust. On Unix the database mode
+is set to `0600` before storing its signing seed. Key confidentiality and ACLs
+remain deployment assumptions; these local shards share one service process and
+administrative boundary.
+
+Before removal, a target independently verifies the anchor's signature over the
+exact operation, predecessor, request commitment, complete inventory commitment,
+current progress and bounded target batch. It signs its exact removed/missing
+result only after its disposition transaction commits. The anchor verifies the
+pinned target identity, counts, batch binding and complete nonduplicated set of
+participating shards before advancing its durable cursor. A racing driver reloads
+the committed operation instead of interpreting stale progress as a new plan.
+
+Terminalization remains queued until participating target shards verify and
+commit the anchor's signed terminal receipt and return signed acknowledgments.
+The anchor verifies those acknowledgments before advancing its synchronization
+cursor. Cleanup verifies the stored signature again. Missing or altered evidence
+fails closed while unrelated valid terminal cleanup can commit. The one-time
+upgrade preserves exact existing unsigned terminal bytes by a separate digest
+pin; that provenance remains explicitly legacy same-service state. Newly inserted
+or modified unsigned receipts do not acquire that exception.
+
+`DestructiveReceipt` remains the request-bound semantic core used by the existing
+client RPC. `SignedDestructiveReceipt` adds independently verifiable node
+provenance and a canonical codec. `Store::signed_destructive_receipt` supplies the
+wrapper after all target acknowledgments; verifiers obtain and pin the ordered
+public keys separately. Signatures attest protocol results, not physical erasure
+of undisclosed replicas, backups, logs or recipient copies. Remote federation and
+independent operators are not part of the current local-shard topology.
 
 Collector discovery and expiry scans are independently bounded and persist
 round-robin cursors. The configured per-shard budget is restricted to
@@ -238,17 +263,16 @@ expiry/disposition/evidence relations, and persistent cursors.
 Existing operation state and its dispositions survive through the Drop's immutable
 `absolute_max_expiry`, rather than the shorter generic nonce window. After the
 frozen inventory is fully accounted, Delete atomically commits the Head
-tombstone's terminal commitment; an existing Purge atomically releases the Head freeze. The
+tombstone's terminal commitment; Purge or CompactHistory atomically releases the Head freeze. The
 terminal receipt binds the operation, locator, predecessor, signed plan,
 complete authoritative inventory commitment, target count, removed count,
 missing count, request commitment, and immutable lifetime. The client replays
 the same begin command and requires the identical authoritative terminal receipt
-a second time, then persists that receipt before retiring its journal.
+a second time, then persists that receipt before retiring its journal. Compaction additionally
+authenticates the expected successor in the observed authorization lineage and
+persists that checkpoint and receipt in the same Shelf update. Journal retirement
+is a later durable step; a failed retirement leaves exact replay available.
 
-This terminal receipt is request-bound evidence about the honest active store,
-not a server-signed external attestation. A Byzantine service can lie about its
-own storage, and neither the protocol nor absence on fetch proves erasure from
-replicas, backups, logs, recipients, or other copies.
 
 ## Release provenance and source exports
 

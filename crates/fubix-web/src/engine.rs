@@ -332,6 +332,16 @@ impl Engine {
 
     /// Opens a Drop from a link.
     pub fn open(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        self.open_action(link, false)
+    }
+
+    /// Atomically retains the current document and removes prior content history.
+    pub fn compact_history(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        Capability::parse(link)?.require(fubix_proto::rights::Rights::CONTROLLER)?;
+        self.open_action(link, true)
+    }
+
+    fn open_action(&self, link: &str, compact: bool) -> Result<EngineOperation, ClientError> {
         let capability = Capability::parse(link)?;
         let persona = self.persona(capability.scope)?;
         let checkpoints: Vec<_> = self
@@ -371,7 +381,7 @@ impl Engine {
                 "Head and destructive journals coexist for one Drop".into(),
             ));
         }
-        let journal = (!pending.is_empty() || !destructive.is_empty())
+        let journal = (compact || !pending.is_empty() || !destructive.is_empty())
             .then(|| self.browser_mutation_journal())
             .transpose()?;
         let session = self.session();
@@ -395,7 +405,7 @@ impl Engine {
             let mutation_journal = journal
                 .as_ref()
                 .map(|journal| Arc::clone(journal) as Arc<dyn MutationJournal>);
-            let drop = Drop::open_reconciling_mutation(
+            let mut drop = Drop::open_reconciling_mutation(
                 &session,
                 capability,
                 persona,
@@ -404,6 +414,16 @@ impl Engine {
                 mutation_journal,
             )
             .await?;
+            let already_compacted = destructive.first().is_some_and(|operation| {
+                operation.operation == fubix_proto::wire::Operation::CompactHistory
+            });
+            if compact && !already_compacted {
+                let durable = journal.as_ref().ok_or_else(|| {
+                    ClientError::LocalState("compaction has no durability journal".into())
+                })?;
+                drop.set_mutation_journal(durable.clone());
+                drop.compact_history().await?;
+            }
             let mut snapshot = snapshot(&drop)?;
             if let Some(journal) = journal {
                 snapshot.durable_shelf = Some(
@@ -970,17 +990,38 @@ impl MutationJournal for BrowserMutationJournal {
         operation: &'a PendingDestructiveOperation,
         receipt: &'a fubix_proto::wire::DestructiveReceipt,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        self.terminal_operation(operation, receipt, None)
+    }
+
+    fn terminal_compaction<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+        receipt: &'a fubix_proto::wire::DestructiveReceipt,
+        observation: &'a fubix_client::AuthenticatedObservation,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
+        self.terminal_operation(operation, receipt, Some(observation))
+    }
+}
+
+impl BrowserMutationJournal {
+    fn terminal_operation<'a>(
+        &'a self,
+        operation: &'a PendingDestructiveOperation,
+        receipt: &'a fubix_proto::wire::DestructiveReceipt,
+        observation: Option<&'a fubix_client::AuthenticatedObservation>,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = fubix_client::Result<()>> + 'a>> {
         Box::pin(async move {
             let _lease = PersistenceLease::acquire(&self.persistence_busy)?;
-            operation.prepared_requests()?;
-            if !receipt.matches_expected(&operation.expected_receipt) {
-                return Err(ClientError::Tampered);
-            }
+            operation.verify_terminal(receipt, observation)?;
             let capability = Capability::parse(&operation.capability)?;
             let (next_shelf, sealed_shelf) = {
                 let shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut next = shelf.clone();
-                next.anchor_destructive_receipt(operation.scope, &capability, *receipt)?;
+                if let Some(observation) = observation {
+                    next.anchor_compaction(operation, *receipt, observation)?;
+                } else {
+                    next.anchor_destructive_receipt(operation.scope, &capability, *receipt)?;
+                }
                 let sealed = fubix_client::shelf::export(&next, &self.key)?;
                 (next, sealed)
             };
@@ -1031,9 +1072,7 @@ impl MutationJournal for BrowserMutationJournal {
             Ok(())
         })
     }
-}
 
-impl BrowserMutationJournal {
     fn accept_with<'a, F>(
         &'a self,
         mutation: &'a PendingMutation,
@@ -1687,6 +1726,7 @@ mod tests {
             )
             .unwrap();
         let operation = PendingDestructiveOperation {
+            successor: None,
             operation_id: prepared.expected_receipt().manifest.operation_id,
             operation: fubix_proto::wire::Operation::Delete,
             scope: capability.scope,

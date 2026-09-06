@@ -624,6 +624,22 @@ pub unsafe extern "C" fn fubix_op_grant_install(
     start(engine, |engine| engine.install_grant(link, token))
 }
 
+/// Starts atomic full-history compaction, retaining the current document.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialised bytes,
+/// which must remain valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_op_compact_history(engine: u32, link: *const u8, len: usize) -> u32 {
+    // SAFETY: delegated to this function's own safety contract.
+    let Some(link) = (unsafe { input_str(link, len) }) else {
+        set_error("the link is not valid UTF-8");
+        return 0;
+    };
+    start(engine, |engine| engine.compact_history(link))
+}
+
 /// Starts removing a Drop from the service.
 ///
 /// # Safety

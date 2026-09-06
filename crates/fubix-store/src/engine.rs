@@ -476,7 +476,9 @@ pub(crate) const PURGE_DISPOSITION: TableDefinition<'static, &[u8; 80], u8> =
 /// marker prevents them from being discovered only after the service is live.
 pub(crate) const PURGE_STATE_SCHEMA: TableDefinition<'static, u64, u64> =
     TableDefinition::new("purge_state_schema_v10_1");
-const PURGE_STATE_SCHEMA_VERSION: u64 = 2;
+// Version 3 installs mandatory signed node boundaries. Version-2 binaries
+// reject this marker instead of silently reopening a store without verification.
+const PURGE_STATE_SCHEMA_VERSION: u64 = 3;
 /// Persistent bounded-scan cursor for the object-expiry index.
 ///
 /// A frozen Head at the beginning of the expiry index must not permanently
@@ -543,6 +545,7 @@ impl Encode for PurgeOperationRecord {
         map.key(1).uint(match self.operation {
             Operation::Purge => 1,
             Operation::Delete => 2,
+            Operation::CompactHistory => 3,
             _ => 0,
         });
         map.key(2).uint(self.expected_generation);
@@ -581,6 +584,7 @@ impl Decode for PurgeOperationRecord {
         let operation = match map.key(1)?.uint()? {
             1 => Operation::Purge,
             2 => Operation::Delete,
+            3 => Operation::CompactHistory,
             _ => return Err(codec::CodecError::Invalid("invalid purge operation")),
         };
         let expected_generation = map.key(2)?.uint()?;
@@ -876,7 +880,7 @@ fn purge_record_is_executable(anchor: Locator, record: &PurgeOperationRecord) ->
     });
     let signed_targets_match = match record.operation {
         Operation::Purge => begin.targets == record.targets,
-        Operation::Delete => begin.targets.is_empty(),
+        Operation::Delete | Operation::CompactHistory => begin.targets.is_empty(),
         _ => false,
     };
     context.protocol_version == PROTOCOL_VERSION
@@ -885,13 +889,12 @@ fn purge_record_is_executable(anchor: Locator, record: &PurgeOperationRecord) ->
         && context.expected_generation == record.expected_generation
         && context.expected_manifest == Some(record.expected_manifest)
         && context.object_kind == ObjectKind::Head
-        && context.body_hash
-            == body_hash(&fubix_proto::wire::purge_body(
-                &begin.manifest,
-                begin.batch_index,
-                begin.finalize,
-                &begin.targets,
-            ))
+        && context.body_hash == body_hash(&begin.body())
+        && (begin.compaction.is_some() == (record.operation == Operation::CompactHistory))
+        && begin.compaction.as_ref().is_none_or(|cutover| {
+            compaction_context_matches(&begin.request, cutover)
+                && cutover.request.verify(authorizer.public_key)
+        })
         && context.authority_set_hash == authority_set_hash(None)
         && context.control_anchor.is_none()
         && context.requested_expiry == Timestamp::EPOCH
@@ -926,7 +929,7 @@ fn purge_record_is_executable(anchor: Locator, record: &PurgeOperationRecord) ->
                         && Some(record.manifest.batch_count) == expected_batches
                 }) && record.manifest.target_set_hash == purge_target_set_hash(&record.targets)
             }
-            Operation::Delete => {
+            Operation::Delete | Operation::CompactHistory => {
                 record.manifest.total_targets == 0
                     && record.manifest.batch_count == 0
                     && record.manifest.target_set_hash == purge_target_set_hash(&[])
@@ -997,21 +1000,31 @@ fn purge_anchor_state_valid(
     let Some(authorizer) = record.authorizing_authority else {
         return Ok(false);
     };
+    let begin = PurgeRequest::from_canonical(&record.canonical_begin_request).map_err(|_| {
+        StoreError::Corrupt {
+            context: "purge begin command is malformed",
+        }
+    })?;
+    let expected = match &begin.compaction {
+        Some(cutover) => {
+            let Some(manifest) = cutover.payload.header.head_manifest else {
+                return Ok(false);
+            };
+            (manifest.generation, manifest.commitment())
+        }
+        None => (record.expected_generation, record.expected_manifest),
+    };
     Ok(head.kind == ObjectKind::Head
-        && head.generation == record.expected_generation
+        && head.generation == expected.0
         && head.absolute_max_expiry == record.absolute_max_expiry
         && head.deleting != record.terminal
-        && manifest.generation == record.expected_generation
+        && manifest.generation == expected.0
         && manifest.absolute_max_expiry == record.absolute_max_expiry
-        && manifest.commitment() == record.expected_manifest
+        && manifest.commitment() == expected.1
         && manifest.authority_commitment == record.predecessor_authority_commitment
         && authorize(
             &head.authorities,
-            &PurgeRequest::from_canonical(&record.canonical_begin_request)
-                .map_err(|_| StoreError::Corrupt {
-                    context: "purge begin command is malformed",
-                })?
-                .request,
+            &begin.request,
             record.operation.required_rights(),
             record.authorized_at,
         ) == Some(&authorizer))
@@ -2162,7 +2175,9 @@ fn transition_allowed(
         Operation::HeadDelegate | Operation::HeadRevoke => fubix_proto::objects::HeadChange::Grants,
         Operation::HeadWitness => fubix_proto::objects::HeadChange::Witness,
         Operation::HeadRepair => fubix_proto::objects::HeadChange::Repair,
-        Operation::HeadHistoricalImport => fubix_proto::objects::HeadChange::HistoricalImport,
+        Operation::HeadHistoricalImport | Operation::CompactHistory => {
+            fubix_proto::objects::HeadChange::HistoricalImport
+        }
         _ => return false,
     };
     let witness_anchor_valid = if expected_change == fubix_proto::objects::HeadChange::Witness {
@@ -2178,6 +2193,7 @@ fn transition_allowed(
             | Operation::HeadRotate
             | Operation::HeadRepair
             | Operation::HeadHistoricalImport
+            | Operation::CompactHistory
     );
     let certificate_valid = if semantic_operation {
         certificate.is_some_and(|certificate| {
@@ -2195,6 +2211,7 @@ fn transition_allowed(
                 Operation::HeadHistoricalImport => {
                     certificate.kind == TransitionKind::HistoricalImport
                 }
+                Operation::CompactHistory => certificate.kind == TransitionKind::CompactHistory,
                 _ => false,
             };
             kind_matches
@@ -2367,7 +2384,7 @@ fn transition_allowed(
                 && expiry_same
                 && authorities.is_none()
         }
-        Operation::HeadHistoricalImport => {
+        Operation::HeadHistoricalImport | Operation::CompactHistory => {
             !selection_same
                 && after.selected_heads.len() == 1
                 && !visibility_same
@@ -2703,6 +2720,7 @@ const fn authorized_operation(operation: Operation) -> Option<AuthorizedOperatio
         Operation::HeadWitness => Some(AuthorizedOperation::Witness),
         Operation::HeadRepair => Some(AuthorizedOperation::Repair),
         Operation::HeadHistoricalImport => Some(AuthorizedOperation::HistoricalImport),
+        Operation::CompactHistory => Some(AuthorizedOperation::CompactHistory),
         _ => None,
     }
 }
@@ -2765,7 +2783,9 @@ fn semantic_matches_observation(
         ChildSemantic::Revision { parents, .. } => {
             if matches!(
                 transition_kind,
-                TransitionKind::Repair | TransitionKind::HistoricalImport
+                TransitionKind::Repair
+                    | TransitionKind::HistoricalImport
+                    | TransitionKind::CompactHistory
             ) {
                 // Repair is the one explicit controller-only operation that
                 // snapshots over, rather than descends from, the observed tips.
@@ -2991,9 +3011,9 @@ pub(crate) fn authorize_child(
                             TransitionKind::Merge => Rights::MERGE,
                             TransitionKind::Rotate => Rights::ROTATE,
                             TransitionKind::Visibility => Rights::HIDE,
-                            TransitionKind::Repair | TransitionKind::HistoricalImport => {
-                                Rights::CONTROLLER
-                            }
+                            TransitionKind::Repair
+                            | TransitionKind::HistoricalImport
+                            | TransitionKind::CompactHistory => Rights::CONTROLLER,
                         }
                         .normalize(),
                     )
@@ -3397,11 +3417,22 @@ pub(crate) fn create_authorized_child(
 }
 
 /// Applies a compare-and-swap update to a mutable object.
+pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> Result<Outcome> {
+    if command.request.context.operation == Operation::CompactHistory {
+        return Ok(Outcome::Unavailable);
+    }
+    compare_and_swap_inner(txn, command, false)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "CAS validates the complete signed transition and commits it atomically"
 )]
-pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> Result<Outcome> {
+fn compare_and_swap_inner(
+    txn: &WriteTransaction,
+    command: &CasCommand,
+    compaction: bool,
+) -> Result<Outcome> {
     let now = command.now;
     let context = &command.request.context;
     let idempotency = command.idempotency();
@@ -3425,7 +3456,8 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     };
     if context.locator != command.locator
         || context.object_kind != record.kind
-        || !context.operation.is_compare_and_swap()
+        || !(context.operation.is_compare_and_swap()
+            || (compaction && context.operation == Operation::CompactHistory))
     {
         return remember(txn, &idempotency, now, Outcome::Unavailable);
     }
@@ -3534,6 +3566,7 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
                 | Operation::HeadRotate
                 | Operation::HeadRepair
                 | Operation::HeadHistoricalImport
+                | Operation::CompactHistory
         );
     let mut transition_permit = if semantic {
         let Some(reference) = next_sealed
@@ -3688,7 +3721,10 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
     if let Some((nonce, permit)) = &mut semantic_child_permit {
         if permit.history_reserved {
             record.pending_history_objects = record.pending_history_objects.saturating_sub(1);
-            record.history_objects = if context.operation == Operation::HeadRepair {
+            record.history_objects = if matches!(
+                context.operation,
+                Operation::HeadRepair | Operation::CompactHistory
+            ) {
                 1
             } else {
                 record.history_objects.saturating_add(1)
@@ -3756,6 +3792,70 @@ pub(crate) fn compare_and_swap(txn: &WriteTransaction, command: &CasCommand) -> 
             absolute_max_expiry: record.absolute_max_expiry,
         },
     )
+}
+
+fn compaction_context_matches(
+    outer: &fubix_proto::wire::SignedRequest,
+    cutover: &fubix_proto::wire::CasRequest,
+) -> bool {
+    let inner = &cutover.request.context;
+    inner.operation == Operation::CompactHistory
+        && inner.protocol_version == outer.context.protocol_version
+        && inner.locator == outer.context.locator
+        && inner.expected_generation == outer.context.expected_generation
+        && inner.expected_manifest == outer.context.expected_manifest
+        && inner.grant_id == outer.context.grant_id
+        && inner.object_kind == ObjectKind::Head
+        && inner.control_anchor.is_none()
+        && inner.body_hash == body_hash(&cutover.payload.to_canonical())
+        && inner.authority_set_hash == authority_set_hash(None)
+        && cutover.authorities.is_none()
+}
+
+/// Resolve the retained child through the exact persisted transition proof.
+fn compaction_snapshot(
+    txn: &WriteTransaction,
+    command: &PurgeCommand,
+    inventory: &[(Locator, ChildIndexRecord)],
+) -> Result<Option<Locator>> {
+    let Some(cutover) = &command.compaction else {
+        return Ok(None);
+    };
+    if !compaction_context_matches(&command.request, cutover) {
+        return Ok(None);
+    }
+    let Some(reference) = cutover
+        .payload
+        .header
+        .head_manifest
+        .and_then(|manifest| manifest.transition)
+    else {
+        return Ok(None);
+    };
+    let Some((_, permit)) = load_child_permit_by_locator(txn, command.locator, reference.locator)?
+    else {
+        return Ok(None);
+    };
+    let Some(transition) = permit.transition else {
+        return Ok(None);
+    };
+    if transition.kind != TransitionKind::CompactHistory
+        || transition.commitment() != reference.commitment
+        || transition.child_kind != ObjectKind::Revision
+        || !transition.child_parents.is_empty()
+        || transition.next_heads.as_slice() != [transition.child_digest]
+        || transition.next_visibility.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(inventory
+        .binary_search_by_key(&transition.child_locator, |(child, _)| *child)
+        .ok()
+        .and_then(|index| inventory.get(index))
+        .filter(|(_, indexed)| {
+            indexed.kind == ObjectKind::Revision && indexed.state == ChildPersistence::Persisted
+        })
+        .map(|(child, _)| *child))
 }
 
 /// Atomically freezes a Head and records one complete signed destructive plan.
@@ -3867,12 +3967,7 @@ pub(crate) fn authorize_purge(
     }
 
     let required = context.operation.required_rights();
-    let expected_body = body_hash(&fubix_proto::wire::purge_body(
-        &command.manifest,
-        command.batch_index,
-        command.finalize,
-        &command.targets,
-    ));
+    let expected_body = body_hash(&command.wire_request().body());
     let expected_batches = command
         .manifest
         .total_targets
@@ -3882,13 +3977,17 @@ pub(crate) fn authorize_purge(
         || (!command.targets.is_empty()
             && u32::try_from(command.targets.len()) == Ok(command.manifest.total_targets)
             && command.manifest.target_set_hash == purge_target_set_hash(&command.targets));
-    let delete_shape = context.operation != Operation::Delete
+    let delete_shape = !context.operation.has_server_owned_inventory()
         || (command.targets.is_empty()
             && command.manifest.total_targets == 0
             && command.manifest.batch_count == 0
             && command.manifest.target_set_hash == purge_target_set_hash(&[]));
     if context.protocol_version != PROTOCOL_VERSION
-        || !matches!(context.operation, Operation::Purge | Operation::Delete)
+        || !matches!(
+            context.operation,
+            Operation::Purge | Operation::Delete | Operation::CompactHistory
+        )
+        || (command.compaction.is_some() != (context.operation == Operation::CompactHistory))
         || context.locator != command.locator
         || context.body_hash != expected_body
         || context.authority_set_hash != authority_set_hash(None)
@@ -3931,8 +4030,30 @@ pub(crate) fn authorize_purge(
     {
         let inventory = indexed_children(txn, command.locator)?;
         let inventory_targets: Vec<Locator> = inventory.iter().map(|(child, _)| *child).collect();
+        let snapshot = if context.operation == Operation::CompactHistory {
+            let Some(snapshot) = compaction_snapshot(txn, command, &inventory)? else {
+                return Ok(AuthorizedPurge {
+                    outcome: remember(txn, &idempotency, now, Outcome::Unavailable)?,
+                    execution: None,
+                });
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         let targets = if context.operation == Operation::Delete {
             inventory_targets
+        } else if let Some(snapshot) = snapshot {
+            inventory
+                .iter()
+                .filter_map(|(child, indexed)| {
+                    (matches!(
+                        indexed.kind,
+                        ObjectKind::Revision | ObjectKind::Visibility | ObjectKind::Attachment
+                    ) && *child != snapshot)
+                        .then_some(*child)
+                })
+                .collect()
         } else if command.targets.iter().all(|target| {
             inventory
                 .binary_search_by_key(target, |(child, _)| *child)
@@ -3945,13 +4066,14 @@ pub(crate) fn authorize_purge(
         let purge_ready = context.operation == Operation::Delete
             || (record.pending_child_objects == 0
                 && record.pending_child_bytes == 0
-                && !has_inflight_head_mutation(
-                    txn,
-                    command.locator,
-                    &inventory,
-                    &command.targets,
-                )?);
-        if (context.operation == Operation::Delete || !targets.is_empty()) && purge_ready {
+                && (context.operation == Operation::CompactHistory
+                    || !has_inflight_head_mutation(
+                        txn,
+                        command.locator,
+                        &inventory,
+                        &command.targets,
+                    )?));
+        if (context.operation.has_server_owned_inventory() || !targets.is_empty()) && purge_ready {
             // Pending child authorizations are part of Delete's frozen
             // inventory. Retire their anchor-side reservations now; the
             // target-side operation will durably fence their locators.
@@ -3977,14 +4099,7 @@ pub(crate) fn authorize_purge(
                     .ok_or(StoreError::Corrupt {
                         context: "authorized destructive request lost its signing authority",
                     })?;
-            let canonical_begin_request = PurgeRequest {
-                request: command.request,
-                targets: command.targets.clone(),
-                manifest: command.manifest,
-                batch_index: command.batch_index,
-                finalize: command.finalize,
-            }
-            .to_canonical();
+            let canonical_begin_request = command.wire_request().to_canonical();
             let authorized = PurgeOperationRecord {
                 operation: context.operation,
                 expected_generation: context.expected_generation,
@@ -4013,6 +4128,28 @@ pub(crate) fn authorize_purge(
                     outcome: Outcome::Unavailable,
                     execution: None,
                 });
+            }
+            if let Some(cutover) = &command.compaction {
+                let outcome = compare_and_swap_inner(
+                    txn,
+                    &CasCommand {
+                        locator: command.locator,
+                        payload: cutover.payload.to_canonical(),
+                        authorities: cutover.authorities.clone(),
+                        request: cutover.request,
+                        now,
+                    },
+                    true,
+                )?;
+                if !outcome.is_accepted() {
+                    return Ok(AuthorizedPurge {
+                        outcome: remember(txn, &idempotency, now, outcome)?,
+                        execution: None,
+                    });
+                }
+                // From this point every failure is transaction-fatal. The
+                // successor, complete inventory, freeze and recovery cursor
+                // become visible in one commit, or none of them does.
             }
             txn.open_table(PURGE_BATCH)?
                 .insert(&key, authorized.to_canonical().as_slice())?;
@@ -4146,6 +4283,13 @@ pub(crate) fn complete_purge_batch(
     {
         return Ok(false);
     }
+    if !purge_record_is_executable(execution.anchor, &record)
+        || !purge_anchor_state_valid(txn, execution.anchor, &record)?
+    {
+        return Err(StoreError::Corrupt {
+            context: "purge anchor or authorization changed before batch accounting",
+        });
+    }
     account_purged_children(txn, execution.anchor, targets)?;
     record.next_index = u32::try_from(end).map_err(|_| StoreError::Corrupt {
         context: "purge progress exceeds u32",
@@ -4171,10 +4315,19 @@ pub(crate) fn complete_purge_batch(
             terminalize_delete(txn, execution.anchor, &record)?;
         } else {
             let Some(mut anchor) = load(txn, execution.anchor)? else {
-                return Ok(false);
+                return Err(StoreError::Corrupt {
+                    context: "retained purge anchor disappeared during terminalization",
+                });
             };
-            if !anchor.deleting || anchor.generation != record.expected_generation {
-                return Ok(false);
+            let expected_generation = if record.operation == Operation::CompactHistory {
+                record.expected_generation.checked_add(1)
+            } else {
+                Some(record.expected_generation)
+            };
+            if !anchor.deleting || Some(anchor.generation) != expected_generation {
+                return Err(StoreError::Corrupt {
+                    context: "retained purge anchor changed during terminalization",
+                });
             }
             anchor.deleting = false;
             txn.open_table(META)?.insert(
@@ -4232,6 +4385,19 @@ pub(crate) fn mark_purge_terminal(
         (),
     )?;
     Ok(true)
+}
+
+/// Verifies and commits the signed terminal envelope with its semantic receipt.
+pub(crate) fn mark_purge_terminal_signed(
+    txn: &WriteTransaction,
+    execution: &PurgeExecution,
+    proof: &fubix_proto::node::NodeEvidence,
+) -> Result<bool> {
+    let marked = mark_purge_terminal(txn, execution)?;
+    let key = purge_batch_key(execution.anchor, execution.manifest.operation_id, 0);
+    crate::node::store_terminal(txn, &key, proof)?;
+    crate::node::verify_terminal(txn, &key, &execution.receipt())?;
+    Ok(marked)
 }
 
 /// Advances the anchor's durable terminal-evidence cursor after the named
@@ -4875,6 +5041,7 @@ fn purge_cleanup_ready(txn: &WriteTransaction, key: &[u8; 60]) -> Result<bool> {
             context: "terminal purge evidence does not match its expiry index",
         });
     }
+    crate::node::verify_terminal(txn, &batch_key, &receipt)?;
     Ok(true)
 }
 
@@ -5305,6 +5472,7 @@ pub(crate) fn collect(
         .map_err(|_| StoreError::Corrupt {
             context: "purge expiry index key",
         })?;
+        crate::node::remove_terminal(txn, &batch_key)?;
         clear_purge_dispositions(txn, &batch_key)?;
         remove_pending_purge(txn, &batch_key)?;
         txn.open_table(PURGE_SYNCED)?.remove(&batch_key)?;
@@ -5570,7 +5738,13 @@ fn check_purge_state(
                 }
                 Err(error) => return Err(error),
             };
-            if !terminal_evidence_matches(&key, &receipt, receipt.absolute_max_expiry) {
+            if !terminal_evidence_matches(&key, &receipt, receipt.absolute_max_expiry)
+                || match crate::node::verify_terminal(txn, &key, &receipt) {
+                    Ok(()) => false,
+                    Err(StoreError::Corrupt { .. }) => true,
+                    Err(error) => return Err(error),
+                }
+            {
                 report.malformed_terminal_evidence =
                     report.malformed_terminal_evidence.saturating_add(1);
                 continue;
@@ -5786,6 +5960,14 @@ fn initialize_purge_state_schema(txn: &WriteTransaction) -> Result<()> {
             // start would make restart work proportional to six months of
             // historical operations. Full consistency checking remains an
             // explicit offline/administrative operation.
+            return Ok(());
+        }
+        Some(2) => {
+            // Existing v10.1 operation/work/evidence layouts remain valid.
+            // Node identity bootstrap pins legacy provenance separately before
+            // Store::open returns. Preserve pending work and cleanup cursors.
+            txn.open_table(PURGE_STATE_SCHEMA)?
+                .insert(&0, &PURGE_STATE_SCHEMA_VERSION)?;
             return Ok(());
         }
         Some(1) | None => {
@@ -6110,6 +6292,7 @@ mod tests {
             object_kind: ObjectKind::Head,
         };
         let begin = PurgeRequest {
+            compaction: None,
             request: context.sign(&signer),
             targets: targets.clone(),
             manifest,
@@ -6785,6 +6968,7 @@ mod tests {
         );
         let begin = PurgeRequest::from_canonical(&operation.canonical_begin_request).unwrap();
         let command = PurgeCommand {
+            compaction: None,
             locator: anchor,
             targets: begin.targets,
             request: begin.request,
@@ -7634,6 +7818,51 @@ mod tests {
         let repaired = check(&txn, true).unwrap();
         assert!(!repaired.is_consistent());
         assert!(check(&txn, false).unwrap().is_consistent());
+    }
+
+    #[test]
+    fn version_two_upgrades_node_policy_without_resetting_work_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::create(directory.path().join("purge-schema-v2.redb")).unwrap();
+        let boundary = [0xA1; 52];
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        txn.open_table(PURGE_STATE_SCHEMA)
+            .unwrap()
+            .insert(0, 2)
+            .unwrap();
+        txn.open_table(PURGE_PENDING_CURSOR)
+            .unwrap()
+            .insert(&COLLECT_CURSOR_KEY, &boundary)
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = database.begin_write().unwrap();
+        initialize(&txn).unwrap();
+        assert_eq!(
+            txn.open_table(PURGE_STATE_SCHEMA)
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .unwrap()
+                .value(),
+            3
+        );
+        assert_eq!(
+            txn.open_table(PURGE_PENDING_CURSOR)
+                .unwrap()
+                .get(&COLLECT_CURSOR_KEY)
+                .unwrap()
+                .unwrap()
+                .value(),
+            &boundary
+        );
+        txn.commit().unwrap();
+        let txn = database.begin_write().unwrap();
+        txn.open_table(PURGE_STATE_SCHEMA)
+            .unwrap()
+            .insert(0, 4)
+            .unwrap();
+        assert!(matches!(initialize(&txn), Err(StoreError::Config(_))));
     }
 
     #[test]

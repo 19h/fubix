@@ -11,8 +11,8 @@
 //! * the Recovery Key appears behind an unskippable loss-is-permanent gate;
 //! * `share` distinguishes a link that carries the key from one that does not,
 //!   and states the residual risk at the moment of copying;
-//! * `hide` states that it is cosmetic, while retained-Drop `purge` fails closed
-//!   until cutover and destructive intent are one durable transaction;
+//! * `hide` states that it is cosmetic, while `purge` compacts retained history
+//!   with cutover and destructive intent in one durable transaction;
 //! * removal is `remove`, described as removal *from the service*, never as an
 //!   unqualified delete;
 //! * `status` is always available and never reduces to one word.
@@ -151,7 +151,7 @@ enum Command {
         /// The new lifetime from now, such as `7d`.
         ttl: String,
     },
-    /// Retained-Drop purge (currently unavailable for protocol safety).
+    /// Compact all history into the current document and remove prior content.
     Purge {
         /// A fubix controller link.
         link: String,
@@ -754,8 +754,8 @@ async fn visibility(
             "{}",
             context.style.warn(
                 "Hidden from ordinary listings. The ciphertext is still on the service and \
-                 anyone with the key can still read it. Retained-Drop purge is currently \
-                 unavailable; `fubix remove` removes the whole Drop from this service."
+                 anyone with the key can still read it. `fubix purge` compacts all prior \
+                 content history; `fubix remove` removes the whole Drop from this service."
             )
         );
     } else {
@@ -820,26 +820,36 @@ async fn expiry(context: &Context, link: &str, ttl: &str) -> Result<()> {
 }
 
 async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
-    if !fubix_client::retained_purge_guard::new_retained_drop_purge_allowed() {
-        return Err(fubix_client::ClientError::Verification(
-            fubix_client::retained_purge_guard::RETAINED_DROP_PURGE_UNAVAILABLE.into(),
-        )
-        .into());
-    }
     if !yes {
         return Err(CliError::NotConfirmed(
-            "this removes every revision's ciphertext from the service and cannot be undone; \
+            "this retains the current document and removes prior content history from the service; \
              pass --yes",
         ));
     }
+    context.mutation_journal()?;
+    let scope = app::capability(link)?.scope;
+    let recovering = context
+        .local()?
+        .pending_destructive()?
+        .iter()
+        .any(|operation| {
+            operation.scope == scope
+                && operation.operation == fubix_proto::wire::Operation::CompactHistory
+        });
     let mut drop = open_mutating_drop(context, link).await?;
-    drop.purge_history().await?;
-    context.finish_mutations().await?;
+    if !recovering {
+        drop.purge_history().await?;
+    }
+    // Compaction anchors and retires its destructive journal itself. Publish
+    // the resulting Shelf; there is no ordinary CAS journal to finish here.
+    let mut local = context.local()?;
+    let mut shelf = context.load_shelf(&mut local)?;
+    context.save_shelf(&mut local, &mut shelf).await?;
     println!("Prior revision history removed from this service.");
     println!(
         "{}",
         context.style.warn(
-            "The current document was re-snapshotted first, so clean opens still work. Removed revisions cannot be reconstructed from this service."
+            "The current document snapshot and the history-removal intent were committed atomically. Removed revisions cannot be reconstructed from this service."
         )
     );
     println!("{}", context.style.dim(residual_removal_statement()));
@@ -1567,26 +1577,19 @@ mod tests {
         assert!(statement.contains("backups"));
     }
 
-    /// The CLI gate must run before confirmation, link parsing, local mutation,
-    /// or transport construction can produce a side effect.
     #[test]
-    fn purge_guard_precedes_every_cli_side_effect() {
-        let source = include_str!("main.rs");
-        let body = source
-            .split_once("async fn purge(")
-            .and_then(|(_, rest)| rest.split_once("async fn remove(").map(|(body, _)| body))
-            .expect("purge and remove functions must remain auditable");
-        let guard = body
-            .find("new_retained_drop_purge_allowed")
-            .expect("retained-purge guard");
-        assert!(guard < body.find("if !yes").expect("confirmation boundary"));
-        assert!(
-            guard
-                < body
-                    .find("open_mutating_drop")
-                    .expect("state/network boundary")
-        );
-        assert!(guard < body.find("finish_mutations").expect("journal boundary"));
+    fn history_compaction_confirmation_is_explicit() {
+        let unconfirmed = Cli::try_parse_from(["fubix", "purge", "controller-link"]).unwrap();
+        assert!(matches!(
+            unconfirmed.command,
+            Command::Purge { yes: false, .. }
+        ));
+        let confirmed =
+            Cli::try_parse_from(["fubix", "purge", "controller-link", "--yes"]).unwrap();
+        assert!(matches!(
+            confirmed.command,
+            Command::Purge { yes: true, .. }
+        ));
     }
 
     #[test]

@@ -80,9 +80,9 @@ pub const MAX_PURGE_TOTAL_TARGETS: u32 = 4_096;
 
 /// Protocol-v10.1 policy for creating a new retained-Drop Purge operation.
 ///
-/// The snapshot cutover and destructive intent do not yet share one durable
-/// client/server linearization point. Existing server-owned operations remain
-/// replayable, but every new retained Purge must fail before side effects.
+/// The legacy selective Purge command has no atomic snapshot contract. Existing
+/// server-owned operations remain replayable. Full-history compaction uses the
+/// distinct [`Operation::CompactHistory`] command and never enables this path.
 pub const NEW_RETAINED_DROP_PURGE_ALLOWED: bool = false;
 
 /// The endpoint paths of §16.1.
@@ -130,6 +130,10 @@ pub enum Operation {
     HeadRepair = 13,
     /// Re-encrypt historical plaintext into the current epoch and lineage.
     HeadHistoricalImport = 14,
+    /// Atomically select a parentless snapshot and remove prior content history.
+    /// This is accepted only inside the complete destructive command, never by
+    /// the ordinary compare-and-swap endpoint.
+    CompactHistory = 15,
 }
 
 impl Operation {
@@ -166,9 +170,11 @@ impl Operation {
             // A retained Drop must commit a parentless snapshot/floor before
             // Purge. That is controller-only, so PURGE alone cannot safely
             // authorize destructive history removal.
-            Self::Purge | Self::HeadWitness | Self::HeadRepair | Self::HeadHistoricalImport => {
-                Rights::CONTROLLER
-            }
+            Self::Purge
+            | Self::HeadWitness
+            | Self::HeadRepair
+            | Self::HeadHistoricalImport
+            | Self::CompactHistory => Rights::CONTROLLER,
             Self::CatalogCas => Rights::APPEND,
         }
     }
@@ -193,6 +199,7 @@ impl Operation {
             12 => Some(Self::CatalogCas),
             13 => Some(Self::HeadRepair),
             14 => Some(Self::HeadHistoricalImport),
+            15 => Some(Self::CompactHistory),
             _ => None,
         }
     }
@@ -214,7 +221,14 @@ impl Operation {
             Self::CatalogCas => "catalog-cas",
             Self::HeadRepair => "head-repair",
             Self::HeadHistoricalImport => "head-historical-import",
+            Self::CompactHistory => "compact-history",
         }
+    }
+
+    /// Whether the operation resolves its complete inventory inside storage's
+    /// authorization transaction instead of trusting a client traversal.
+    pub const fn has_server_owned_inventory(self) -> bool {
+        matches!(self, Self::Delete | Self::CompactHistory)
     }
 }
 
@@ -936,11 +950,43 @@ pub struct PurgeRequest {
     /// Marks the one complete begin/finalize command. Protocol v10.1 requires
     /// this to be true; there are no client-defined continuation chunks.
     pub finalize: bool,
+    /// Exact signed successor, present only for full-history compaction.
+    /// Both signatures use `CompactHistory`; this inner command cannot be
+    /// submitted to the ordinary CAS endpoint independently of the outer plan.
+    pub compaction: Option<Box<CasRequest>>,
+}
+
+impl PurgeRequest {
+    /// Canonical body committed by the outer request signature.
+    pub fn body(&self) -> Vec<u8> {
+        match &self.compaction {
+            Some(cutover) => compaction_body(&self.manifest, cutover),
+            None => purge_body(
+                &self.manifest,
+                self.batch_index,
+                self.finalize,
+                &self.targets,
+            ),
+        }
+    }
+}
+
+/// Complete compaction intent: server-owned content inventory and exact cutover.
+/// The operation's fixed shape requires no client targets, start zero, finalize
+/// true, and an empty signed inventory manifest. The concrete target inventory
+/// is resolved and persisted atomically with the cutover by the Head shard.
+pub fn compaction_body(manifest: &PurgeManifest, cutover: &CasRequest) -> Vec<u8> {
+    let mut writer = Writer::new();
+    let mut map = writer.map(2);
+    map.key(1).bytes(&purge_body(manifest, 0, true, &[]));
+    cutover.encode(map.key(2));
+    map.finish();
+    writer.into_vec()
 }
 
 impl Encode for PurgeRequest {
     fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(5);
+        let mut map = writer.map(if self.compaction.is_some() { 6 } else { 5 });
         self.request.encode(map.key(1));
         let mut list = map.key(2).array(self.targets.len());
         for target in &self.targets {
@@ -950,6 +996,9 @@ impl Encode for PurgeRequest {
         self.manifest.encode(map.key(3));
         map.key(4).uint(u64::from(self.batch_index));
         map.key(5).bool(self.finalize);
+        if let Some(cutover) = &self.compaction {
+            cutover.encode(map.key(6));
+        }
         map.finish();
     }
 }
@@ -965,6 +1014,11 @@ impl Decode for PurgeRequest {
         let manifest = PurgeManifest::decode(map.key(3)?)?;
         let batch_index = map.key(4)?.u32()?;
         let finalize = map.key(5)?.bool()?;
+        let compaction = if map.remaining() == 0 {
+            None
+        } else {
+            Some(Box::new(CasRequest::decode(map.key(6)?)?))
+        };
         map.end()?;
         Ok(Self {
             request,
@@ -972,6 +1026,7 @@ impl Decode for PurgeRequest {
             manifest,
             batch_index,
             finalize,
+            compaction,
         })
     }
 }
@@ -987,7 +1042,9 @@ pub fn destructive_request_commitment(request: &PurgeRequest) -> Digest {
 /// a client accepts it only when every field and request commitment equals its
 /// crash-surviving journal. For Delete, its commitment is also stored in the
 /// active store's locator tombstone through the original lifetime boundary. It
-/// is not a server-signed third-party erasure attestation.
+/// is the unsigned semantic core. Storage-node provenance is carried by
+/// [`crate::node::SignedDestructiveReceipt`]; node signatures attest committed
+/// protocol results, not physical erasure of undisclosed copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DestructiveReceipt {
     /// Destructive operation that reached its terminal state.
@@ -1029,7 +1086,7 @@ impl DestructiveReceipt {
         self.removed_count
             .checked_add(self.missing_count)
             .is_some_and(|processed| processed == self.target_count)
-            && (self.operation == Operation::Delete
+            && (self.operation.has_server_owned_inventory()
                 || self.terminal_manifest == self.manifest.target_set_hash)
     }
 
@@ -1045,7 +1102,7 @@ impl DestructiveReceipt {
             && self.manifest == expected.manifest
             && self.request_commitment == expected.request_commitment
             && self.absolute_max_expiry == expected.absolute_max_expiry
-            && (self.operation == Operation::Delete
+            && (self.operation.has_server_owned_inventory()
                 || (self.target_count == expected.target_count
                     && self.terminal_manifest == expected.terminal_manifest))
     }
@@ -1073,7 +1130,12 @@ impl Decode for DestructiveReceipt {
     fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
         let mut map = reader.map()?;
         let operation = Operation::from_code(map.key(1)?.uint()?)
-            .filter(|operation| matches!(operation, Operation::Purge | Operation::Delete))
+            .filter(|operation| {
+                matches!(
+                    operation,
+                    Operation::Purge | Operation::Delete | Operation::CompactHistory
+                )
+            })
             .ok_or(codec::CodecError::Invalid(
                 "invalid destructive receipt operation",
             ))?;
@@ -1565,6 +1627,7 @@ mod tests {
 
         let purge_targets = vec![Locator::from_bytes([7; 32])];
         let purge = PurgeRequest {
+            compaction: None,
             request: context(Operation::Purge, 3).sign(&key),
             targets: purge_targets.clone(),
             manifest: PurgeManifest {

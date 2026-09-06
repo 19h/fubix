@@ -35,6 +35,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::node::{self, AuthorizedBatch, NodeSigner};
+use fubix_proto::node::{EvidenceKind, NodeEvidence};
 use fubix_proto::time::Timestamp;
 use redb::{Database, Durability};
 use tokio::sync::{mpsc, oneshot};
@@ -153,6 +155,7 @@ enum Job {
     },
     MarkPurgeTerminal {
         execution: PurgeExecution,
+        proof: NodeEvidence,
         reply: oneshot::Sender<Result<bool>>,
     },
     AdvanceTerminalSync {
@@ -258,6 +261,7 @@ impl Pending {
 /// One shard of the store.
 #[derive(Debug)]
 pub(crate) struct Shard {
+    pub(crate) node: NodeSigner,
     database: Arc<Database>,
     writer: mpsc::Sender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -284,10 +288,23 @@ impl Shard {
         let mut builder = Database::builder();
         builder.set_cache_size(config.cache_bytes);
         let database = Arc::new(builder.create(path)?);
-
+        // The database now contains this shard's signing seed. Restrict access
+        // before the first seed is written, including during an in-place upgrade.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |source| StoreError::Open {
+                    path: path.to_path_buf(),
+                    source,
+                },
+            )?;
+        }
+
+        let node = {
             let txn = database.begin_write()?;
             engine::initialize(&txn)?;
+            let node = NodeSigner::open(&txn, index)?;
             if config.repair_on_open {
                 let _ = engine::check(&txn, true)?;
                 if !engine::check(&txn, false)?.is_consistent() {
@@ -297,7 +314,8 @@ impl Shard {
                 }
             }
             txn.commit()?;
-        }
+            node
+        };
 
         let (writer, receiver) = mpsc::channel(config.queue_depth.max(1));
         let thread_database = Arc::clone(&database);
@@ -311,6 +329,7 @@ impl Shard {
             })?;
 
         Ok(Self {
+            node,
             database,
             writer,
             thread: Some(thread),
@@ -420,25 +439,71 @@ impl Shard {
         .await
     }
 
+    pub(crate) async fn authorize_batch(
+        &self,
+        expected: &PurgeExecution,
+        targets: Vec<fubix_proto::ids::Locator>,
+    ) -> Result<Option<AuthorizedBatch>> {
+        let execution = self
+            .purge_execution(expected.anchor, expected.manifest.operation_id)
+            .await?
+            .ok_or(StoreError::Corrupt {
+                context: "batch source disappeared before signing",
+            })?;
+        if !execution.same_operation(expected) {
+            return Err(StoreError::Corrupt {
+                context: "batch identity changed before signing",
+            });
+        }
+        if execution != *expected {
+            return Ok(None);
+        }
+        if self.node.owner(execution.anchor)? != self.node.index {
+            return Err(StoreError::Config("wrong signing anchor"));
+        }
+        let proof = self.node.sign(
+            EvidenceKind::Authorization,
+            node::authorization_binding(&execution, &targets),
+            PurgeTargetReport::default(),
+        )?;
+        let authorized = AuthorizedBatch {
+            execution,
+            targets,
+            proof,
+        };
+        authorized.verify(&self.node)?;
+        Ok(Some(authorized))
+    }
+
     pub(crate) async fn purge_operation_targets(
         &self,
-        anchor: fubix_proto::ids::Locator,
-        operation_id: fubix_proto::ids::RequestNonce,
-        targets: Vec<fubix_proto::ids::Locator>,
-        now: Timestamp,
-        cause: Burial,
-        absolute_max_expiry: Timestamp,
-    ) -> Result<PurgeTargetReport> {
-        self.submit(|reply| Job::PurgeOperationTargets {
-            anchor,
-            operation_id,
-            targets,
-            now,
-            cause,
-            absolute_max_expiry,
-            reply,
-        })
-        .await
+        authorized: &AuthorizedBatch,
+    ) -> Result<NodeEvidence> {
+        authorized.verify(&self.node)?;
+        let targets = authorized.partition(self.node.index, self.node.peers()?.len());
+        if targets.is_empty() {
+            return Err(StoreError::Config("empty node target partition"));
+        }
+        let binding = authorized.result_binding(&targets);
+        let execution = &authorized.execution;
+        let cause = if execution.operation == fubix_proto::wire::Operation::Delete {
+            Burial::Deleted
+        } else {
+            Burial::Purged
+        };
+        let report = self
+            .submit(|reply| Job::PurgeOperationTargets {
+                anchor: execution.anchor,
+                operation_id: execution.manifest.operation_id,
+                targets,
+                now: execution.authorized_at,
+                cause,
+                absolute_max_expiry: execution.absolute_max_expiry,
+                reply,
+            })
+            .await?;
+        // submit resolves only after the target's transaction commits.
+        self.node.sign(EvidenceKind::Disposition, binding, report)
     }
 
     pub(crate) async fn account_purged_children(
@@ -456,31 +521,122 @@ impl Shard {
 
     pub(crate) async fn complete_purge_batch(
         &self,
-        execution: PurgeExecution,
-        targets: Vec<fubix_proto::ids::Locator>,
-        removed_count: u32,
-        missing_count: u32,
+        authorized: AuthorizedBatch,
+        proofs: &[NodeEvidence],
     ) -> Result<bool> {
+        let report = authorized.verify_results(&self.node, proofs)?;
         self.submit(|reply| Job::CompletePurgeBatch {
-            execution,
-            targets,
-            removed_count,
-            missing_count,
+            execution: authorized.execution,
+            targets: authorized.targets,
+            removed_count: report.removed_count,
+            missing_count: report.missing_count,
             reply,
         })
         .await
     }
 
-    pub(crate) async fn mark_purge_terminal(&self, execution: PurgeExecution) -> Result<bool> {
-        self.submit(|reply| Job::MarkPurgeTerminal { execution, reply })
-            .await
+    pub(crate) async fn terminal_proof(&self, expected: &PurgeExecution) -> Result<NodeEvidence> {
+        let current = self
+            .purge_execution(expected.anchor, expected.manifest.operation_id)
+            .await?
+            .ok_or(StoreError::Corrupt {
+                context: "terminal source disappeared before signing",
+            })?;
+        if !current.same_operation(expected)
+            || !current.terminal
+            || current.receipt() != expected.receipt()
+            || !current.receipt().accounting_valid()
+            || self.node.owner(current.anchor)? != self.node.index
+        {
+            return Err(StoreError::Corrupt {
+                context: "terminal source changed before signing",
+            });
+        }
+        self.node.sign(
+            EvidenceKind::Terminal,
+            node::terminal_binding(&current.receipt()),
+            PurgeTargetReport::default(),
+        )
+    }
+
+    pub(crate) async fn mark_purge_terminal(
+        &self,
+        execution: PurgeExecution,
+        proof: NodeEvidence,
+    ) -> Result<NodeEvidence> {
+        self.node.verify(
+            &proof,
+            self.node.owner(execution.anchor)?,
+            EvidenceKind::Terminal,
+            node::terminal_binding(&execution.receipt()),
+        )?;
+        let binding = node::ack_binding(&proof);
+        if !self
+            .submit(|reply| Job::MarkPurgeTerminal {
+                execution,
+                proof,
+                reply,
+            })
+            .await?
+        {
+            return Err(StoreError::Corrupt {
+                context: "terminal evidence was not committed",
+            });
+        }
+        self.node.sign(
+            EvidenceKind::TerminalAck,
+            binding,
+            PurgeTargetReport::default(),
+        )
     }
 
     pub(crate) async fn advance_terminal_sync(
         &self,
         execution: PurgeExecution,
         synchronized_count: usize,
+        proof: &NodeEvidence,
+        acknowledgments: &[NodeEvidence],
     ) -> Result<bool> {
+        self.node.verify(
+            proof,
+            self.node.index,
+            EvidenceKind::Terminal,
+            node::terminal_binding(&execution.receipt()),
+        )?;
+        if self.node.owner(execution.anchor)? != self.node.index {
+            return Err(StoreError::Config("wrong terminal anchor"));
+        }
+        let start = execution.terminal_sync_next as usize;
+        let targets = execution
+            .targets
+            .get(start..start.saturating_add(synchronized_count))
+            .ok_or(StoreError::Corrupt {
+                context: "terminal acknowledgment range",
+            })?;
+        let expected: std::collections::BTreeSet<_> = targets
+            .iter()
+            .map(|target| self.node.owner(*target))
+            .collect::<Result<_>>()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for acknowledgment in acknowledgments {
+            let index = usize::from(acknowledgment.signer);
+            if !seen.insert(index) {
+                return Err(StoreError::Corrupt {
+                    context: "duplicate node acknowledgment",
+                });
+            }
+            self.node.verify(
+                acknowledgment,
+                index,
+                EvidenceKind::TerminalAck,
+                node::ack_binding(proof),
+            )?;
+        }
+        if expected != seen {
+            return Err(StoreError::Corrupt {
+                context: "incomplete node acknowledgments",
+            });
+        }
         self.submit(|reply| Job::AdvanceTerminalSync {
             execution,
             synchronized_count,
@@ -718,10 +874,12 @@ fn apply_batch(
                 missing_count,
             )
             .map(|completed| Pending::Bool(reply, completed)),
-            Job::MarkPurgeTerminal { execution, reply } => {
-                engine::mark_purge_terminal(&txn, &execution)
-                    .map(|marked| Pending::Bool(reply, marked))
-            }
+            Job::MarkPurgeTerminal {
+                execution,
+                proof,
+                reply,
+            } => engine::mark_purge_terminal_signed(&txn, &execution, &proof)
+                .map(|marked| Pending::Bool(reply, marked)),
             Job::AdvanceTerminalSync {
                 execution,
                 synchronized_count,

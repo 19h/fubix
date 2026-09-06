@@ -365,6 +365,42 @@ report.openedTier = await evaluate(
 report.afterOpenBody = await evaluate("document.body.innerText.slice(0, 200)");
 report.afterOpenErrors = await evaluate("JSON.stringify(window.__errors ?? [])");
 
+/* Full-history compaction uses the exact destructive journal and preserves
+ * the current document while reducing the authenticated history to one row. */
+report.generationBeforeCompaction = await evaluate("Number(document.querySelector('.drop-summary > span').textContent.match(/^generation ([0-9]+)$/)[1])");
+report.contentBeforeCompaction = await evaluate("document.querySelector('.read').textContent.trim()");
+await evaluate(`
+  [...document.querySelectorAll('.frame-foot .action')]
+    .find((button) => button.textContent.includes('compact history')).click()
+`);
+report.compactionConfirmation = await evaluate("document.getElementById('sheet-body').innerText.includes('retains the current document')");
+await evaluate(`
+  [...document.querySelectorAll('#sheet-body .action')]
+    .find((button) => button.textContent.includes('retain snapshot and compact')).click()
+`);
+for (let attempt = 0; attempt < 240; attempt += 1) {
+  const complete = await evaluate(`Number(document.querySelector('.drop-summary > span').textContent.match(/^generation ([0-9]+)$/)[1]) === ${report.generationBeforeCompaction + 1} && document.querySelectorAll('.revision').length === 1 && !document.querySelector('.frame-foot .action-danger')?.disabled`).catch(() => false);
+  if (complete) break;
+  await sleep(250);
+}
+report.generationAfterCompaction = await evaluate("Number(document.querySelector('.drop-summary > span').textContent.match(/^generation ([0-9]+)$/)[1])");
+report.compactedHistoryCount = await evaluate("document.querySelectorAll('.revision').length");
+report.compactedContent = await evaluate("document.querySelector('.read').textContent.trim()");
+report.afterCompactionPersistence = await evaluate(`
+  new Promise((resolve, reject) => {
+    const open = indexedDB.open('fubix-state-v10', 1);
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const transaction = open.result.transaction('sealed-state', 'readonly');
+      const store = transaction.objectStore('sealed-state');
+      const shelf = store.get('fubix.shelf.v10');
+      const destructive = store.get('fubix.destructive.v10');
+      transaction.oncomplete = () => resolve({ shelf: typeof shelf.result === 'string' && shelf.result.length > 0, destructive: destructive.result ?? null });
+      transaction.onabort = () => reject(transaction.error);
+    };
+  })
+`);
+
 /* F10.1-03: a same-document capability open retains the session key, and a
  * real Delete persists and retires its typed exact-request journal. */
 report.sessionKeyRetained = await evaluate(
@@ -424,6 +460,13 @@ socket.close();
 chrome.kill();
 
 const failures = [];
+if (!report.compactionConfirmation || report.generationAfterCompaction !== report.generationBeforeCompaction + 1 || report.compactedHistoryCount !== 1 || report.compactedContent !== report.contentBeforeCompaction) {
+  failures.push("atomic history compaction did not retain the current document as one snapshot");
+}
+if (!report.afterCompactionPersistence?.shelf || report.afterCompactionPersistence?.destructive !== null) {
+  failures.push("compaction did not persist its Shelf result and retire its exact journal");
+}
+
 if (!report.painted) failures.push("the interface did not paint");
 if (!report.honestyVisible || !report.statusBar.includes("protocol v10")) {
   failures.push("the persistent trust/status strip did not paint");

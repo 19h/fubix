@@ -1,0 +1,8 @@
+atomic compaction and pinned-node receipt composition model
+reachable states: 24; explored transitions: 52
+all crash/abort prefixes preserve atomic cutover and complete inventory: True
+terminal recovery retains one openable snapshot and all authorization proofs: True
+journal retirement requires one durable authenticated checkpoint/receipt update: True
+phase/identity/batch/count substitutions rejected: 8
+split-cutover negative control rejected: True
+prior schema-2 model refuses node-policy schema 3: True

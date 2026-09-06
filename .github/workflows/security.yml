@@ -50,6 +50,9 @@ jobs:
           node --check web/storage.js
           ./scripts/test-browser.py
 
+      - name: Exercise CLI compaction and both Shelf publication profiles
+        run: python3 scripts/test-cli-compaction.py
+
       - name: Execute and compare the v10 security models
         run: |
           ./scripts/verify-executable-model.sh
