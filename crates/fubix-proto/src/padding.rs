@@ -165,6 +165,10 @@ pub fn pad_with_floor(
     if payload.len() > MAX_PAYLOAD {
         return Err(PaddingError::TooLarge { len: payload.len() });
     }
+    let max_class = MAX_PAYLOAD.saturating_add(LENGTH_PREFIX);
+    if floor > max_class {
+        return Err(PaddingError::TooLarge { len: floor });
+    }
     let framed = payload.len().saturating_add(LENGTH_PREFIX);
     let target = profile
         .class_for(framed)
@@ -199,7 +203,7 @@ pub fn unpad(padded: &[u8]) -> Result<&[u8], PaddingError> {
         .get(LENGTH_PREFIX..end)
         .ok_or(PaddingError::Inconsistent)?;
     let tail = padded.get(end..).ok_or(PaddingError::Inconsistent)?;
-    if tail.iter().any(|byte| *byte != 0) {
+    if tail.iter().fold(0u8, |acc, byte| acc | *byte) != 0 {
         return Err(PaddingError::NonZeroPadding);
     }
     Ok(payload)

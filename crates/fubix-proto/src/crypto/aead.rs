@@ -63,13 +63,13 @@ pub struct AeadError;
 fn subkeys(key: &SymmetricKey, aad: &[u8]) -> (SymmetricKey, [u8; COMMITMENT_LEN]) {
     let okm = kdf::derive::<64>(key, &[labels::AEAD, aad]);
     let bytes = okm.expose();
-    let mut enc = [0u8; 32];
+    let mut enc = zeroize::Zeroizing::new([0u8; 32]);
     let mut com = [0u8; COMMITMENT_LEN];
     // Fixed-size copies from a fixed-size array; no fallible indexing.
     let (enc_half, com_half) = bytes.split_at(32);
     enc.copy_from_slice(enc_half);
     com.copy_from_slice(com_half);
-    (Secret::new(enc), com)
+    (Secret::new(*enc), com)
 }
 
 /// Encrypts `plaintext` under `key`, binding `aad`.

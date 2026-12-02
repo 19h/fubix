@@ -734,7 +734,9 @@ impl<'a> ArrayReader<'a, '_> {
         mut self,
         mut read: impl FnMut(&mut Reader<'a>) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let mut out = Vec::with_capacity(self.remaining);
+        let available = self.reader.buf.len().saturating_sub(self.reader.pos);
+        let initial_cap = self.remaining.min(available).min(64);
+        let mut out = Vec::with_capacity(initial_cap);
         while let Some(reader) = self.next_item() {
             out.push(read(reader)?);
         }

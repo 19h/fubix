@@ -505,6 +505,7 @@ impl GrantOffer {
         if version != invitation.version
             || invitation.expiry > issued_at.saturating_add(MAX_LIFETIME)
             || target != TargetScope::Drop(capabilities.scope)
+            || valid_until <= valid_from
             || issued_at.is_at_or_after(valid_until)
             || (rights.contains(Rights::READ)
                 && !capabilities.epochs.contains_key(&content_key_epoch))
@@ -517,11 +518,12 @@ impl GrantOffer {
             return Err(GrantError::PolicyMismatch);
         }
         let aad = offer_associated_data(grant_id, target, rights, invitation.hash());
+        let encoded_capabilities = zeroize::Zeroizing::new(capabilities.to_canonical());
         let wrapped = hpke::seal(
             &invitation.hpke_public_key,
             labels::GRANT_HPKE_INFO,
             &aad,
-            &capabilities.to_canonical(),
+            &encoded_capabilities,
         )
         .map_err(|_| GrantError::Sealing)?;
         Ok(Self {
@@ -554,13 +556,15 @@ impl GrantOffer {
             self.rights,
             self.invitation.hash(),
         );
-        let plaintext = hpke::open(
-            invitation_key,
-            &self.wrapped_capabilities,
-            labels::GRANT_HPKE_INFO,
-            &aad,
-        )
-        .map_err(|_| GrantError::Sealing)?;
+        let plaintext = zeroize::Zeroizing::new(
+            hpke::open(
+                invitation_key,
+                &self.wrapped_capabilities,
+                labels::GRANT_HPKE_INFO,
+                &aad,
+            )
+            .map_err(|_| GrantError::Sealing)?,
+        );
         let capabilities =
             WrappedCapabilities::from_canonical(&plaintext).map_err(|_| GrantError::Malformed)?;
         if self.target != TargetScope::Drop(capabilities.scope)

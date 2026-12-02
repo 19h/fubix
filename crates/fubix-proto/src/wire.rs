@@ -774,6 +774,11 @@ impl Decode for QuotaResponse {
                 let mut inner = value.map()?;
                 let difficulty = inner.key(1)?.u8()?;
                 inner.end()?;
+                if difficulty > crate::crypto::pow::MAX_DIFFICULTY {
+                    return Err(codec::CodecError::Invalid(
+                        "quota difficulty exceeds protocol maximum",
+                    ));
+                }
                 Self::ProofOfWork { difficulty }
             }
             3 => Self::Rejected(

@@ -397,7 +397,7 @@ impl Decode for AuthorizationIntent {
             || value.predecessor_policy == Digest::default()
             || value.successor_policy == Digest::default()
             || value.predecessor_generation == 0
-            || value.successor_generation != value.predecessor_generation.saturating_add(1)
+            || value.predecessor_generation.checked_add(1) != Some(value.successor_generation)
             || value.required_right != value.operation.required_right().normalize()
             || value.operation.is_semantic() != value.semantic_transition.is_some()
         {
@@ -631,7 +631,7 @@ fn manifest_delta_valid(
                 && !grants_same
                 && witness_same
                 && lineage_same
-                && after.policy_epoch == before.policy_epoch.saturating_add(1)
+                && before.policy_epoch.checked_add(1) == Some(after.policy_epoch)
                 && revocation_same
         }
         AuthorizedOperation::Revoke => {
@@ -642,8 +642,8 @@ fn manifest_delta_valid(
                 && !grants_same
                 && witness_same
                 && lineage_same
-                && after.policy_epoch == before.policy_epoch.saturating_add(1)
-                && after.revocation_epoch == before.revocation_epoch.saturating_add(1)
+                && before.policy_epoch.checked_add(1) == Some(after.policy_epoch)
+                && before.revocation_epoch.checked_add(1) == Some(after.revocation_epoch)
         }
         AuthorizedOperation::Witness => {
             selection_same
@@ -944,31 +944,31 @@ fn monotonic_epochs_valid(intent: &AuthorizationIntent) -> bool {
     let revocation_same = intent.successor_revocation_epoch == intent.predecessor_revocation_epoch;
     match intent.operation {
         AuthorizedOperation::Rotate => {
-            intent.successor_key_epoch == intent.predecessor_key_epoch.saturating_add(1)
-                && intent.successor_lineage == intent.predecessor_lineage.saturating_add(1)
+            intent.predecessor_key_epoch.checked_add(1) == Some(intent.successor_key_epoch)
+                && intent.predecessor_lineage.checked_add(1) == Some(intent.successor_lineage)
                 && policy_same
                 && revocation_same
         }
         AuthorizedOperation::Repair => {
             intent.successor_key_epoch == intent.predecessor_key_epoch
-                && intent.successor_lineage == intent.predecessor_lineage.saturating_add(1)
+                && intent.predecessor_lineage.checked_add(1) == Some(intent.successor_lineage)
                 && policy_same
                 && revocation_same
         }
         AuthorizedOperation::Delegate => {
             intent.successor_key_epoch == intent.predecessor_key_epoch
                 && intent.successor_lineage == intent.predecessor_lineage
-                && intent.successor_policy_epoch
-                    == intent.predecessor_policy_epoch.saturating_add(1)
+                && intent.predecessor_policy_epoch.checked_add(1)
+                    == Some(intent.successor_policy_epoch)
                 && revocation_same
         }
         AuthorizedOperation::Revoke => {
             intent.successor_key_epoch == intent.predecessor_key_epoch
                 && intent.successor_lineage == intent.predecessor_lineage
-                && intent.successor_policy_epoch
-                    == intent.predecessor_policy_epoch.saturating_add(1)
-                && intent.successor_revocation_epoch
-                    == intent.predecessor_revocation_epoch.saturating_add(1)
+                && intent.predecessor_policy_epoch.checked_add(1)
+                    == Some(intent.successor_policy_epoch)
+                && intent.predecessor_revocation_epoch.checked_add(1)
+                    == Some(intent.successor_revocation_epoch)
         }
         _ => {
             intent.successor_key_epoch == intent.predecessor_key_epoch

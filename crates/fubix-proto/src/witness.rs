@@ -452,13 +452,13 @@ impl WitnessPolicy {
             .pinned
             .iter()
             .filter(|pin| {
-                let receipt = receipts
-                    .iter()
-                    .find(|receipt| receipt.tree_head.witness == **pin);
                 let prior = prior_roots.iter().find(|root| root.witness == **pin);
-                receipt.is_some_and(|receipt| {
-                    receipt.verify_for(manifest_generation, manifest_digest, **pin, prior)
-                })
+                receipts
+                    .iter()
+                    .filter(|receipt| receipt.tree_head.witness == **pin)
+                    .any(|receipt| {
+                        receipt.verify_for(manifest_generation, manifest_digest, **pin, prior)
+                    })
             })
             .count();
         WitnessQuorum {
@@ -492,6 +492,14 @@ impl Decode for WitnessPolicy {
             .collect(VerifyingKey::decode)?;
         let quorum = map.key(2)?.u8()?;
         map.end()?;
+        if pinned
+            .windows(2)
+            .any(|pair| pair[0].to_bytes() >= pair[1].to_bytes())
+        {
+            return Err(codec::CodecError::Invalid(
+                "witness policy pins must be strictly sorted and unique",
+            ));
+        }
         Self::new(pinned, quorum)
     }
 }

@@ -17,7 +17,8 @@
 //! decompresses before it can authenticate anything about the content.
 
 use miniz_oxide::deflate::compress_to_vec;
-use miniz_oxide::inflate::decompress_to_vec_with_limit;
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress as raw_decompress, inflate_flags};
 
 /// Marker byte for a stored-uncompressed frame.
 const RAW: u8 = 0;
@@ -61,18 +62,54 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
 pub fn decompress(frame: &[u8]) -> Result<Vec<u8>, CompressError> {
     let (marker, body) = frame.split_first().ok_or(CompressError::Malformed)?;
     match *marker {
-        RAW => Ok(body.to_vec()),
-        DEFLATE => decompress_to_vec_with_limit(body, MAX_DECOMPRESSED).map_err(|error| {
-            if matches!(
-                error.status,
-                miniz_oxide::inflate::TINFLStatus::HasMoreOutput
-            ) {
-                CompressError::TooLarge
-            } else {
-                CompressError::Malformed
+        RAW => {
+            if body.len() > MAX_DECOMPRESSED {
+                return Err(CompressError::TooLarge);
             }
-        }),
+            Ok(body.to_vec())
+        }
+        DEFLATE => inflate_exact_with_limit(body, MAX_DECOMPRESSED),
         _ => Err(CompressError::Malformed),
+    }
+}
+
+fn inflate_exact_with_limit(
+    mut input: &[u8],
+    max_output_size: usize,
+) -> Result<Vec<u8>, CompressError> {
+    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let initial = input.len().saturating_mul(2).clamp(64, max_output_size);
+    let mut out = vec![0u8; initial];
+    let mut decomp = Box::<DecompressorOxide>::default();
+    let mut out_pos = 0usize;
+
+    loop {
+        let (status, in_consumed, out_consumed) =
+            raw_decompress(&mut decomp, input, &mut out, out_pos, flags);
+        out_pos = out_pos.saturating_add(out_consumed);
+        match status {
+            TINFLStatus::Done => {
+                // Canonical frames must not carry unconsumed trailing garbage
+                // after the DEFLATE end-of-block marker.
+                if in_consumed != input.len() {
+                    return Err(CompressError::Malformed);
+                }
+                out.truncate(out_pos);
+                return Ok(out);
+            }
+            TINFLStatus::HasMoreOutput => {
+                let Some(rest) = input.get(in_consumed..) else {
+                    return Err(CompressError::Malformed);
+                };
+                input = rest;
+                if out.len() >= max_output_size {
+                    return Err(CompressError::TooLarge);
+                }
+                let next_len = out.len().saturating_mul(2).min(max_output_size);
+                out.resize(next_len, 0);
+            }
+            _ => return Err(CompressError::Malformed),
+        }
     }
 }
 

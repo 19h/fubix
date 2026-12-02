@@ -1044,9 +1044,8 @@ pub fn object_key(
 }
 
 fn head_cell_key(locator_key: &LocatorKey, locator: Locator, cell: u8) -> SymmetricKey {
-    let root = SymmetricKey::new(*locator_key.expose());
     kdf::derive::<32>(
-        &root,
+        locator_key.as_secret(),
         &[crate::labels::HEAD_CELL_KEY, locator.as_bytes(), &[cell]],
     )
 }
@@ -1062,9 +1061,8 @@ fn head_cell_aad(locator: Locator, cell: u8) -> Vec<u8> {
 }
 
 fn head_binding_key(locator_key: &LocatorKey, locator: Locator, cell: u8) -> SymmetricKey {
-    let root = SymmetricKey::new(*locator_key.expose());
     kdf::derive::<32>(
-        &root,
+        locator_key.as_secret(),
         &[
             crate::labels::HEAD_CELL_BINDING_KEY,
             locator.as_bytes(),
@@ -1363,7 +1361,7 @@ pub fn reseal_head(
     next.validate()
         .map_err(|_| codec::CodecError::Invalid("invalid Head state"))?;
     if change == HeadChange::Genesis
-        || next.generation != previous.generation.saturating_add(1)
+        || previous.generation.checked_add(1) != Some(next.generation)
         || next.authorization.is_none()
         || !unchanged_except(previous, next, change)
     {
@@ -1395,9 +1393,9 @@ pub fn reseal_head(
                 || cutover.parent_generation != previous.generation
                 || cutover.previous_heads != previous.heads
                 || cutover.visibility_floor != previous.visibility_tip
-                || cutover.new_epoch != previous.key_epoch.saturating_add(1)
+                || previous.key_epoch.checked_add(1) != Some(cutover.new_epoch)
                 || cutover.new_epoch != next.key_epoch
-                || next.selection_lineage != previous.selection_lineage.saturating_add(1)
+                || previous.selection_lineage.checked_add(1) != Some(next.selection_lineage)
                 || next.heads != [cutover.snapshot]
         })
     {
@@ -1405,15 +1403,15 @@ pub fn reseal_head(
     }
     if change == HeadChange::Repair
         && next.cutover.as_ref().is_none_or(|cutover| {
-            cutover.snapshot != next.heads[0]
-                || cutover.history_floor != next.heads[0]
+            next.heads != [cutover.snapshot]
+                || cutover.history_floor != cutover.snapshot
                 || cutover.previous_heads != previous.heads
                 || cutover.visibility_floor.is_some()
                 || !cutover.visibility_snapshot.is_empty()
                 || cutover.parent_manifest != previous_manifest.commitment()
                 || cutover.parent_generation != previous.generation
                 || cutover.new_epoch != previous.key_epoch
-                || next.selection_lineage != previous.selection_lineage.saturating_add(1)
+                || previous.selection_lineage.checked_add(1) != Some(next.selection_lineage)
                 || cutover.prior_history != PriorHistoryPolicy::Quarantined
                 || next.visibility_tip.is_some()
         })
@@ -1422,8 +1420,8 @@ pub fn reseal_head(
     }
     if change == HeadChange::HistoricalImport
         && next.cutover.as_ref().is_none_or(|cutover| {
-            cutover.snapshot != next.heads[0]
-                || cutover.history_floor != next.heads[0]
+            next.heads != [cutover.snapshot]
+                || cutover.history_floor != cutover.snapshot
                 || cutover.previous_heads != previous.heads
                 || cutover.visibility_floor.is_some()
                 || !cutover.visibility_snapshot.is_empty()
@@ -1719,13 +1717,13 @@ pub fn open_head(
         || cells.visibility_tip != head.visibility_tip
         || head.cutover.as_ref().is_some_and(|cutover| {
             cutover.parent_generation >= head.generation
-                || (cutover.parent_generation.saturating_add(1) == head.generation
+                || (cutover.parent_generation.checked_add(1) == Some(head.generation)
                     && manifest.previous != Some(cutover.parent_manifest))
         })
         || (manifest.change == HeadChange::Witness
             && (manifest.witness_anchor != manifest.previous
                 || head.witnesses.iter().any(|receipt| {
-                    receipt.manifest_generation.saturating_add(1) != manifest.generation
+                    receipt.manifest_generation.checked_add(1) != Some(manifest.generation)
                 })))
     {
         return Err(

@@ -338,7 +338,7 @@ impl Capability {
 
     /// Encodes the capability as a link fragment.
     pub fn to_fragment(&self) -> String {
-        let mut body = self.to_canonical();
+        let mut body = zeroize::Zeroizing::new(self.to_canonical());
         let checksum = hash::tagged(labels::CAPABILITY, &[&body]);
         body.extend_from_slice(&checksum.as_bytes()[..CHECKSUM_LEN]);
         format!("{FRAGMENT_PREFIX}{}", BASE64URL_NOPAD.encode(&body))
@@ -359,20 +359,31 @@ impl Capability {
     /// checked before any field is interpreted, and the version and suite are
     /// checked before any key material is used.
     pub fn parse(text: &str) -> Result<Self, CapabilityError> {
+        use subtle::ConstantTimeEq as _;
+
+        // Maximum canonical capability (64 epoch keys + authority + metadata)
+        // base64url-encoded is well under 8 KiB.
+        const MAX_ENCODED_FRAGMENT_LEN: usize = 8192;
         let fragment = text.rsplit_once('#').map_or(text, |(_, tail)| tail);
         let encoded = fragment
             .strip_prefix(FRAGMENT_PREFIX)
-            .ok_or(CapabilityError::NotACapability)?;
-        let raw = BASE64URL_NOPAD
-            .decode(encoded.trim().as_bytes())
-            .map_err(|_| CapabilityError::Encoding)?;
+            .ok_or(CapabilityError::NotACapability)?
+            .trim();
+        if encoded.len() > MAX_ENCODED_FRAGMENT_LEN {
+            return Err(CapabilityError::Encoding);
+        }
+        let raw = zeroize::Zeroizing::new(
+            BASE64URL_NOPAD
+                .decode(encoded.as_bytes())
+                .map_err(|_| CapabilityError::Encoding)?,
+        );
         let split = raw
             .len()
             .checked_sub(CHECKSUM_LEN)
             .ok_or(CapabilityError::Checksum)?;
         let (body, checksum) = raw.split_at(split);
         let expected = hash::tagged(labels::CAPABILITY, &[body]);
-        if checksum != &expected.as_bytes()[..CHECKSUM_LEN] {
+        if !bool::from(checksum.ct_eq(&expected.as_bytes()[..CHECKSUM_LEN])) {
             return Err(CapabilityError::Checksum);
         }
         Self::from_canonical(body).map_err(CapabilityError::Malformed)

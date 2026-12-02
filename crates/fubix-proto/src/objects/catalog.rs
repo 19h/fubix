@@ -148,7 +148,7 @@ impl SlotAddress {
 /// save a Drop to the Shelf meant a recipient holding a valid read capability
 /// could not record it at all. A descriptor stores whatever authority the user
 /// actually has, and read-only entries are first-class.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CatalogAuthority {
     /// The rights this Shelf holds.
     pub rights: Rights,
@@ -156,6 +156,16 @@ pub struct CatalogAuthority {
     pub grant_id: GrantId,
     /// The capability fragment, encrypted with everything else in the slot.
     pub capability: String,
+}
+
+impl core::fmt::Debug for CatalogAuthority {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CatalogAuthority")
+            .field("rights", &self.rights)
+            .field("grant_id", &self.grant_id)
+            .field("capability", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Encode for CatalogAuthority {
@@ -457,10 +467,9 @@ impl Decode for CatalogDescriptor {
                             && grant == authority.grant_id
                     })
             });
-        let checkpoints_consistent = recovery_checkpoints.windows(2).all(|pair| {
-            pair[0].generation < pair[1].generation
-                || (pair[0].generation == pair[1].generation && pair[0] == pair[1])
-        });
+        let checkpoints_consistent = recovery_checkpoints
+            .windows(2)
+            .all(|pair| pair[0].generation < pair[1].generation);
         if !authorities_canonical || !checkpoints_consistent || expiry > absolute_max_expiry {
             return Err(codec::CodecError::Invalid(
                 "catalog descriptor is not canonical or self-consistent",

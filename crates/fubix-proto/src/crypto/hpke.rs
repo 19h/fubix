@@ -276,12 +276,15 @@ impl Decode for Sealed {
 pub fn derive_keypair(kem: KemId, ikm: &[u8]) -> (PrivateKey, PublicKey) {
     let (private_bytes, public_bytes) = dispatch!(kem, |K| {
         let (sk, pk) = K::derive_keypair(ikm);
-        (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
+        let mut sk_bytes = sk.to_bytes();
+        let out_sk = Zeroizing::new(sk_bytes.to_vec());
+        zeroize::Zeroize::zeroize(sk_bytes.as_mut_slice());
+        (out_sk, pk.to_bytes().to_vec())
     });
     (
         PrivateKey {
             kem,
-            bytes: Zeroizing::new(private_bytes),
+            bytes: private_bytes,
         },
         PublicKey {
             kem,

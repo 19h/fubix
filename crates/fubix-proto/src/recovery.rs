@@ -31,6 +31,8 @@ use core::fmt;
 
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{Secret, SymmetricKey, hash, random};
 use crate::keys::RecoveryKey;
@@ -77,13 +79,13 @@ pub enum RecoveryError {
 
 /// Renders a Recovery Key in its canonical Bech32m form.
 pub fn encode(key: &RecoveryKey) -> String {
-    let mut payload = [0u8; 33];
+    let mut payload = Zeroizing::new([0u8; 33]);
     payload[0] = ENCODING_VERSION;
     if let Some(tail) = payload.get_mut(1..) {
         tail.copy_from_slice(key.expose());
     }
     let hrp = Hrp::parse_unchecked(HRP);
-    bech32::encode::<Bech32m>(hrp, &payload)
+    bech32::encode::<Bech32m>(hrp, &*payload)
         .unwrap_or_else(|_| unreachable!("a 33-byte payload always fits in a Bech32m string"))
 }
 
@@ -92,16 +94,21 @@ pub fn encode(key: &RecoveryKey) -> String {
 /// Whitespace and case are normalised first: users transcribe by hand, read
 /// aloud, and paste from wrapped text, and none of those should be a failure.
 pub fn decode(text: &str) -> Result<RecoveryKey, RecoveryError> {
-    let normalized: String = text
-        .chars()
-        .filter(|character| !character.is_whitespace() && *character != '-')
-        .collect();
+    let mut normalized = Zeroizing::new(String::with_capacity(ENCODED_LEN));
+    for character in text.chars() {
+        if !character.is_whitespace() && character != '-' {
+            if normalized.len() >= ENCODED_LEN + 32 {
+                return Err(RecoveryError::Length);
+            }
+            normalized.push(character);
+        }
+    }
     let checked =
         CheckedHrpstring::new::<Bech32m>(&normalized).map_err(|_| RecoveryError::Checksum)?;
     if !checked.hrp().as_str().eq_ignore_ascii_case(HRP) {
         return Err(RecoveryError::WrongPrefix);
     }
-    let payload: Vec<u8> = checked.byte_iter().collect();
+    let payload = Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
     let (version, key) = payload.split_first().ok_or(RecoveryError::Length)?;
     if *version != ENCODING_VERSION {
         return Err(RecoveryError::UnsupportedVersion(*version));
@@ -165,25 +172,31 @@ impl Share {
         commitment[..16].copy_from_slice(&self.split_id);
         commitment[16..].copy_from_slice(&self.commitment);
 
-        let mut values = [0u8; 48];
+        let mut values = Zeroizing::new([0u8; 48]);
         values[..16].copy_from_slice(&self.split_id);
         values[16..].copy_from_slice(&self.values);
 
         [
             encode_share_line(SHARE_META_HRP, &metadata),
             encode_share_line(SHARE_COMMITMENT_HRP, &commitment),
-            encode_share_line(SHARE_VALUES_HRP, &values),
+            encode_share_line(SHARE_VALUES_HRP, &*values),
         ]
         .join("\n")
     }
 
     /// Parses a share from its rendering.
     pub fn decode(text: &str) -> Result<Self, RecoveryError> {
-        let normalized: String = text
-            .chars()
-            .filter(|character| !character.is_whitespace() && *character != '-')
-            .collect();
-        if normalized.len() != SHARE_LINE_LEN.saturating_mul(3) || !normalized.is_ascii() {
+        let expected_len = SHARE_LINE_LEN.saturating_mul(3);
+        let mut normalized = Zeroizing::new(String::with_capacity(expected_len));
+        for character in text.chars() {
+            if !character.is_whitespace() && character != '-' {
+                if normalized.len() >= expected_len {
+                    return Err(RecoveryError::Length);
+                }
+                normalized.push(character);
+            }
+        }
+        if normalized.len() != expected_len || !normalized.is_ascii() {
             return Err(RecoveryError::Length);
         }
         let metadata = decode_share_line(
@@ -250,10 +263,18 @@ impl Share {
             commitment,
             values,
         };
-        if share_envelope_checksum(&share) != envelope_checksum {
+        if !bool::from(share_envelope_checksum(&share).ct_eq(&envelope_checksum)) {
             return Err(RecoveryError::Checksum);
         }
         Ok(share)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.values.zeroize();
+        self.commitment.zeroize();
+        self.split_id.zeroize();
     }
 }
 
@@ -311,7 +332,7 @@ pub fn split(key: &RecoveryKey, threshold: u8, total: u8) -> Result<Vec<Share>, 
     let commitment = share_commitment(key);
     // One independent random polynomial per secret byte, with the secret as the
     // constant term.
-    let mut coefficients = vec![[0u8; 32]; usize::from(threshold)];
+    let mut coefficients = Zeroizing::new(vec![[0u8; 32]; usize::from(threshold)]);
     coefficients[0] = *secret;
     for row in coefficients.iter_mut().skip(1) {
         *row = random::random_array::<32>()?;
@@ -368,7 +389,7 @@ pub fn combine(shares: &[Share]) -> Result<RecoveryKey, RecoveryError> {
         return Err(RecoveryError::Shares);
     }
 
-    let mut secret = [0u8; 32];
+    let mut secret = Zeroizing::new([0u8; 32]);
     for (byte, out) in secret.iter_mut().enumerate() {
         // Lagrange interpolation at x = 0.
         let mut accumulator = 0u8;
@@ -389,8 +410,8 @@ pub fn combine(shares: &[Share]) -> Result<RecoveryKey, RecoveryError> {
         }
         *out = accumulator;
     }
-    let recovered = RecoveryKey::from_secret(Secret::new(secret));
-    if share_commitment(&recovered) != first.commitment {
+    let recovered = RecoveryKey::from_secret(Secret::new(*secret));
+    if !bool::from(share_commitment(&recovered).ct_eq(&first.commitment)) {
         return Err(RecoveryError::Shares);
     }
     Ok(recovered)

@@ -21,6 +21,24 @@ use crate::crypto::{RandomError, random_array};
 
 macro_rules! opaque_id {
     ($(#[$meta:meta])* $name:ident, $len:literal) => {
+        opaque_id!(@body $(#[$meta])* $name, $len);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({})"), self.to_base32())
+            }
+        }
+    };
+    ($(#[$meta:meta])* redacted $name:ident, $len:literal) => {
+        opaque_id!(@body $(#[$meta])* $name, $len);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({}..)"), self.short())
+            }
+        }
+    };
+    (@body $(#[$meta:meta])* $name:ident, $len:literal) => {
         $(#[$meta])*
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
         pub struct $name([u8; $len]);
@@ -78,12 +96,6 @@ macro_rules! opaque_id {
             }
         }
 
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!(stringify!($name), "({})"), self.to_base32())
-            }
-        }
-
         impl ConstantTimeEq for $name {
             fn ct_eq(&self, other: &Self) -> subtle::Choice {
                 self.0.ct_eq(&other.0)
@@ -117,7 +129,7 @@ opaque_id! {
     /// handle, which is why §6.2.21 keeps it out of request paths, query strings,
     /// metric labels, and trace attributes. It travels only inside padded request
     /// bodies.
-    Locator, 32
+    redacted Locator, 32
 }
 
 opaque_id! {

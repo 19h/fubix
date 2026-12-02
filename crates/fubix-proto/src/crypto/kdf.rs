@@ -24,10 +24,11 @@ impl Prk {
 
 /// `HKDF-Extract(salt, ikm)` with SHA-256.
 pub fn extract(salt: &[u8], ikm: &[u8]) -> Prk {
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
-    let mut bytes = [0u8; 32];
+    let (mut prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
     bytes.copy_from_slice(&prk);
-    Prk(Secret::new(bytes))
+    zeroize::Zeroize::zeroize(&mut prk);
+    Prk(Secret::new(*bytes))
 }
 
 /// `HKDF-Expand(prk, info, N)` with SHA-256.
@@ -35,19 +36,17 @@ pub fn extract(salt: &[u8], ikm: &[u8]) -> Prk {
 /// `info` is supplied as a sequence of parts that are concatenated without
 /// framing, matching the way the specification writes labels such as
 /// `"catalog-slot-key-v10" || u64be(e) || u16be(i)`.
-///
-/// # Panics
-///
-/// Panics only if `N` exceeds `255 * 32` bytes, which no protocol call site does.
 pub fn expand<const N: usize>(prk: &Prk, info: &[&[u8]]) -> Secret<N> {
     const MAX_OKM: usize = 255 * 32;
-    assert!(N <= MAX_OKM, "HKDF output length exceeds 255 * HashLen");
+    const {
+        assert!(N <= MAX_OKM, "HKDF output length exceeds 255 * HashLen");
+    }
     let hkdf = Hkdf::<Sha256>::from_prk(prk.expose())
         .unwrap_or_else(|_| unreachable!("a 32-byte PRK always satisfies the HashLen minimum"));
-    let mut okm = [0u8; N];
-    hkdf.expand_multi_info(info, &mut okm)
+    let mut okm = zeroize::Zeroizing::new([0u8; N]);
+    hkdf.expand_multi_info(info, &mut *okm)
         .unwrap_or_else(|_| unreachable!("output length is checked against 255 * HashLen above"));
-    Secret::new(okm)
+    Secret::new(*okm)
 }
 
 /// Derives a subkey directly from an existing uniformly random key.

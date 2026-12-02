@@ -1,8 +1,7 @@
 //! # fubix protocol core
 //!
 //! A sans-I/O implementation of the fubix capability-addressed encrypted Drop
-//! protocol, version 2, as specified in
-//! `docs/colleague-review-integrated-architecture-v2.md`.
+//! protocol, version 10, as specified in `docs/PROTOCOL-v10.md`.
 //!
 //! ## Scope
 //!

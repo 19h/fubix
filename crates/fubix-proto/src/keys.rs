@@ -219,13 +219,11 @@ impl DropRoot {
     /// and it is no protection at all against an endpoint or a recipient that
     /// observes both channels.
     pub fn from_split(first: &SymmetricKey, second: &SymmetricKey) -> Self {
-        let prk = kdf::extract(labels::SPLIT_SECRET, &{
-            let mut ikm = [0u8; 64];
-            let (head, tail) = ikm.split_at_mut(32);
-            head.copy_from_slice(first.expose());
-            tail.copy_from_slice(second.expose());
-            ikm
-        });
+        let mut ikm = Zeroizing::new([0u8; 64]);
+        let (head, tail) = ikm.split_at_mut(32);
+        head.copy_from_slice(first.expose());
+        tail.copy_from_slice(second.expose());
+        let prk = kdf::extract(labels::SPLIT_SECRET, &*ikm);
         Self(kdf::expand::<32>(&prk, &[labels::SPLIT_SECRET]))
     }
 
@@ -306,6 +304,11 @@ impl LocatorKey {
     /// Borrows the raw material.
     pub fn expose(&self) -> &[u8; 32] {
         self.0.expose()
+    }
+
+    /// Borrows the underlying symmetric key without copying it onto the stack.
+    pub(crate) const fn as_secret(&self) -> &SymmetricKey {
+        &self.0
     }
 
     fn locate(&self, kind: &[u8], discriminator: &[u8]) -> Locator {
@@ -496,18 +499,16 @@ pub fn passphrase_wrapping_key(
     use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(memory_kib, passes, 1, Some(32)).ok()?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     // NFKD normalisation of the passphrase, so that canonically equivalent input
     // typed on different platforms unwraps the same value. §6.2.16 records the
     // interoperability failure that omitting this causes.
     let normalized = normalize_nfkd(passphrase);
     argon2
-        .hash_password_into(normalized.as_bytes(), salt, &mut out)
+        .hash_password_into(normalized.as_bytes(), salt, &mut *out)
         .ok()?;
-    Some(kdf::derive::<32>(
-        &Secret::new(out),
-        &[labels::PASSPHRASE_WRAP],
-    ))
+    let prk = Secret::new(*out);
+    Some(kdf::derive::<32>(&prk, &[labels::PASSPHRASE_WRAP]))
 }
 
 /// Unicode NFKD normalisation, applied to every user-typed secret.

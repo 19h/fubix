@@ -1,0 +1,35 @@
+[package]
+name = "fubix-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fubix-proto = { path = "../crates/fubix-proto" }
+
+[[bin]]
+name = "wire_decode"
+path = "fuzz_targets/wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_decode"
+path = "fuzz_targets/object_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_envelopes"
+path = "fuzz_targets/crypto_envelopes.rs"
+test = false
+doc = false
+bench = false
