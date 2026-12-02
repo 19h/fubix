@@ -82,24 +82,108 @@ impl LocalWriterLease {
         lock_name.push(".writer.lock");
         let path = PathBuf::from(lock_name);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            ensure_private_dir(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| ClientError::LocalState(error.to_string()))?;
-        file.try_lock().map_err(|error| {
-            ClientError::LocalState(format!(
+        refuse_symlink(state_path)?;
+        refuse_symlink(&path)?;
+        let file = open_private_lockfile(&path)?;
+        let mut last_error = None;
+        for attempt in 0..5 {
+            match file.try_lock() {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 4 {
+                        std::thread::sleep(core::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(ClientError::LocalState(format!(
                 "local state is already held by another writer ({}): {error}",
                 path.display()
-            ))
-        })?;
+            )));
+        }
         Ok(Arc::new(Self { _file: file, path }))
     }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if !dir.as_os_str().is_empty() && !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ClientError::LocalState(format!(
+            "refusing to follow symbolic link at {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ClientError::LocalState(error.to_string())),
+    }
+}
+
+fn tighten_file_mode(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(ClientError::LocalState(format!(
+                "refusing to modify symbolic link at {}",
+                path.display()
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn open_private_lockfile(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let nofollow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0);
+        options.mode(0o600).custom_flags(nofollow);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| ClientError::LocalState(error.to_string()))?;
+    tighten_file_mode(path)?;
+    Ok(file)
 }
 /// How far a multi-object operation has progressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -221,9 +305,136 @@ pub struct LocalStore {
     database: Database,
     key: SymmetricKey,
     poisoned: bool,
+    poison_reason: Option<String>,
     loaded_shelf_revision: Option<u64>,
     loaded_shelf: Option<Shelf>,
     _writer_lease: Arc<LocalWriterLease>,
+}
+
+/// Read-only view over an existing local state file that does not take the
+/// exclusive writer lease.
+pub struct ReadOnlyLocalStore {
+    database: redb::ReadOnlyDatabase,
+    key: SymmetricKey,
+}
+
+impl core::fmt::Debug for ReadOnlyLocalStore {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ReadOnlyLocalStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadOnlyLocalStore {
+    /// Opens an existing local store read-only, or returns `Ok(None)` if the
+    /// database file does not exist yet.
+    pub fn open_existing(path: &Path, key: SymmetricKey) -> Result<Option<Self>> {
+        refuse_symlink(path)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let database = redb::ReadOnlyDatabase::open(path)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(Some(Self { database, key }))
+    }
+
+    /// Loads the encrypted Shelf without modifying disk state.
+    pub fn load_shelf(
+        &self,
+        profile: ShelfProfile,
+        roots: Option<RootKeys>,
+    ) -> Result<Option<Shelf>> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let Ok(table) = txn.open_table(STATE) else {
+            return Ok(None);
+        };
+        let stored = table
+            .get(SHELF_KEY)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        match stored {
+            Some(bytes) => crate::shelf::import(bytes.value(), &self.key, profile, roots)
+                .map(Some)
+                .map_err(|_| ClientError::ShelfCorrupt),
+            None => Ok(None),
+        }
+    }
+
+    /// Pending creation journal entries, oldest first.
+    pub fn pending(&self) -> Result<Vec<JournalEntry>> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let Ok(table) = txn.open_table(JOURNAL) else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+        {
+            let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+            let plaintext = aead::open(
+                &self.key,
+                fubix_proto::labels::LOCAL_JOURNAL_AAD,
+                value.value(),
+            )
+            .map_err(|_| ClientError::LocalState("journal entry did not decrypt".into()))?;
+            let entry = JournalEntry::from_canonical(&plaintext)
+                .map_err(|_| ClientError::LocalState("journal entry is malformed".into()))?;
+            entries.push(entry);
+        }
+        entries.sort_by_key(|entry| entry.started_at);
+        Ok(entries)
+    }
+
+    /// Pending Head mutation journal entries.
+    pub fn pending_mutations(&self) -> Result<Vec<PendingMutation>> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let Ok(table) = txn.open_table(MUTATIONS) else {
+            return Ok(Vec::new());
+        };
+        let mut pending = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+        {
+            let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+            pending.push(open_mutation(&self.key, value.value())?);
+        }
+        pending.sort_by_key(|mutation| mutation.successor.generation);
+        Ok(pending)
+    }
+
+    /// Pending destructive journal entries.
+    pub fn pending_destructive(&self) -> Result<Vec<PendingDestructiveOperation>> {
+        let txn = self
+            .database
+            .begin_read()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let Ok(table) = txn.open_table(DESTRUCTIVE) else {
+            return Ok(Vec::new());
+        };
+        let mut pending = Vec::new();
+        for row in table
+            .iter()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+        {
+            let (_, value) = row.map_err(|error| ClientError::LocalState(error.to_string()))?;
+            let operation = open_destructive(&self.key, value.value())?;
+            operation.prepared_requests()?;
+            pending.push(operation);
+        }
+        pending.sort_by_key(|operation| operation.operation_id);
+        Ok(pending)
+    }
 }
 
 /// Re-openable native mutation journal used by a [`crate::Drop`].
@@ -426,9 +637,20 @@ impl LocalStore {
         key: SymmetricKey,
         writer_lease: Arc<LocalWriterLease>,
     ) -> Result<Self> {
+        refuse_symlink(path)?;
         let database =
             Database::create(path).map_err(|error| ClientError::LocalState(error.to_string()))?;
-        {
+        tighten_file_mode(path)?;
+        let needs_init = {
+            let txn = database
+                .begin_read()
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            txn.open_table(STATE).is_err()
+                || txn.open_table(JOURNAL).is_err()
+                || txn.open_table(MUTATIONS).is_err()
+                || txn.open_table(DESTRUCTIVE).is_err()
+        };
+        if needs_init {
             let txn = database
                 .begin_write()
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
@@ -447,6 +669,7 @@ impl LocalStore {
             database,
             key,
             poisoned: false,
+            poison_reason: None,
             loaded_shelf_revision: None,
             loaded_shelf: None,
             _writer_lease: writer_lease,
@@ -456,6 +679,18 @@ impl LocalStore {
     /// Whether the store refuses writes because its Shelf did not decrypt.
     pub const fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Underlying failure reason when [`Self::is_poisoned`] is true.
+    pub fn poison_reason(&self) -> Option<&str> {
+        self.poison_reason.as_deref()
+    }
+
+    /// Reclaims unused B-tree pages inside the local state database.
+    pub fn compact(&mut self) -> Result<bool> {
+        self.database
+            .compact()
+            .map_err(|error| ClientError::LocalState(error.to_string()))
     }
 
     /// Loads the Shelf.
@@ -474,13 +709,18 @@ impl LocalStore {
         self.loaded_shelf = None;
         let stored = self.read(STATE, SHELF_KEY)?;
         let shelf = match stored {
-            Some(bytes) => {
-                let Ok(shelf) = crate::shelf::import(&bytes, &self.key, profile, roots) else {
+            Some(bytes) => match crate::shelf::import(&bytes, &self.key, profile, roots) {
+                Ok(shelf) => {
+                    self.poison_reason = None;
+                    Some(shelf)
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "local Shelf failed to open; store is poisoned");
                     self.poisoned = true;
+                    self.poison_reason = Some(error.to_string());
                     return Err(ClientError::ShelfCorrupt);
-                };
-                Some(shelf)
-            }
+                }
+            },
             None => None,
         };
         self.loaded_shelf.clone_from(&shelf);
@@ -493,11 +733,14 @@ impl LocalStore {
             return Err(ClientError::ShelfCorrupt);
         }
         let sealed = crate::shelf::export(shelf, &self.key)?;
-        self.commit_shelf_revision(shelf, &sealed, None)
+        self.commit_shelf_revision(shelf, &sealed, None, None)
     }
 
     /// Persists an exact expected successor before its CAS is sent.
     pub fn prepare_mutation(&self, mutation: &PendingMutation) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         let sealed = seal_mutation(&self.key, mutation)?;
         let txn = self
             .database
@@ -609,6 +852,7 @@ impl LocalStore {
             &shelf,
             &shelf_sealed,
             Some((&anchored, mutation_sealed.as_slice())),
+            None,
         )
     }
 
@@ -617,6 +861,7 @@ impl LocalStore {
         shelf: &Shelf,
         shelf_sealed: &[u8],
         mutation: Option<(&PendingMutation, &[u8])>,
+        retire_destructive: Option<RequestNonce>,
     ) -> Result<()> {
         let loaded_revision = self.loaded_shelf_revision.ok_or_else(|| {
             ClientError::LocalState("Shelf must be loaded before it can be saved".into())
@@ -658,6 +903,12 @@ impl LocalStore {
                 .insert(anchored.request_nonce.as_bytes(), sealed)
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
         }
+        if let Some(operation_id) = retire_destructive {
+            txn.open_table(DESTRUCTIVE)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?
+                .remove(operation_id.as_bytes())
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        }
         txn.commit()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
         self.loaded_shelf_revision = Some(next_revision);
@@ -667,6 +918,9 @@ impl LocalStore {
 
     /// Persists the exact signed destructive begin command before transmission.
     pub fn prepare_destructive(&self, operation: &PendingDestructiveOperation) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         operation.prepared_requests()?;
         let sealed = seal_destructive(&self.key, operation)?;
         let txn = self
@@ -727,8 +981,8 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Anchors the exact terminal receipt, then retires the request journal.
-    /// A crash between these commits leaves the journal for an idempotent replay.
+    /// Anchors the exact terminal receipt and retires the request journal in
+    /// one atomic database transaction.
     pub fn terminal_destructive(
         &mut self,
         operation: &PendingDestructiveOperation,
@@ -760,6 +1014,9 @@ impl LocalStore {
         profile: ShelfProfile,
         roots: Option<RootKeys>,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         operation.verify_terminal(receipt, observation)?;
         let capability = fubix_proto::capability::Capability::parse(&operation.capability)?;
         let mut shelf = match self.load_shelf(profile, roots.clone())? {
@@ -770,19 +1027,8 @@ impl LocalStore {
             shelf.record_authenticated(observation, observation.observed_at)?;
         }
         shelf.anchor_destructive_receipt(operation.scope, &capability, *receipt)?;
-        self.save_shelf(&shelf)?;
-
-        let txn = self
-            .database
-            .begin_write()
-            .map_err(|error| ClientError::LocalState(error.to_string()))?;
-        txn.open_table(DESTRUCTIVE)
-            .map_err(|error| ClientError::LocalState(error.to_string()))?
-            .remove(operation.operation_id.as_bytes())
-            .map_err(|error| ClientError::LocalState(error.to_string()))?;
-        txn.commit()
-            .map_err(|error| ClientError::LocalState(error.to_string()))?;
-        Ok(())
+        let sealed = crate::shelf::export(&shelf, &self.key)?;
+        self.commit_shelf_revision(&shelf, &sealed, None, Some(operation.operation_id))
     }
 
     /// Every destructive operation without a durably anchored terminal receipt.
@@ -849,7 +1095,8 @@ impl LocalStore {
         self.read(STATE, SHELF_KEY)
     }
 
-    /// Discards unreadable Shelf state and clears the poison.
+    /// Discards unreadable Shelf state, clears all local journals, and clears
+    /// the poison flag.
     ///
     /// Deliberately verbose, deliberately explicit, and never called
     /// automatically: this is the operation that destroys the ciphertext a user
@@ -860,17 +1107,77 @@ impl LocalStore {
             .begin_write()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
         {
-            let mut table = txn
+            let mut state = txn
                 .open_table(STATE)
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
-            table
+            state
                 .remove(SHELF_KEY)
                 .map_err(|error| ClientError::LocalState(error.to_string()))?;
+            state
+                .remove(SHELF_REVISION_KEY)
+                .map_err(|error| ClientError::LocalState(error.to_string()))?;
         }
+        clear_id_table(&txn, JOURNAL)?;
+        clear_id_table(&txn, MUTATIONS)?;
+        clear_id_table(&txn, DESTRUCTIVE)?;
         txn.commit()
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
         self.poisoned = false;
+        self.poison_reason = None;
+        self.loaded_shelf = None;
+        self.loaded_shelf_revision = Some(0);
         Ok(())
+    }
+
+    /// Explicitly discards one pending creation journal entry by ID.
+    pub fn discard_pending_journal(&self, id: OperationId) -> Result<bool> {
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let removed = txn
+            .open_table(JOURNAL)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .remove(id.as_bytes())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .is_some();
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(removed)
+    }
+
+    /// Explicitly discards one stuck pending mutation entry by request nonce.
+    pub fn discard_pending_mutation(&self, nonce: RequestNonce) -> Result<bool> {
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let removed = txn
+            .open_table(MUTATIONS)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .remove(nonce.as_bytes())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .is_some();
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(removed)
+    }
+
+    /// Explicitly discards one stuck pending destructive entry by operation ID.
+    pub fn discard_pending_destructive(&self, operation_id: RequestNonce) -> Result<bool> {
+        let txn = self
+            .database
+            .begin_write()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        let removed = txn
+            .open_table(DESTRUCTIVE)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .remove(operation_id.as_bytes())
+            .map_err(|error| ClientError::LocalState(error.to_string()))?
+            .is_some();
+        txn.commit()
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+        Ok(removed)
     }
 
     /// Records the intent to perform a multi-object operation.
@@ -879,6 +1186,9 @@ impl LocalStore {
         operation: impl Into<String>,
         started_at: Timestamp,
     ) -> Result<JournalEntry> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         let entry = JournalEntry {
             id: OperationId::random()?,
             operation: operation.into(),
@@ -893,6 +1203,9 @@ impl LocalStore {
 
     /// Advances an operation to a later phase.
     pub fn advance(&self, entry: &mut JournalEntry, phase: Phase) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         entry.phase = entry.phase.max(phase);
         self.put_entry(entry)
     }
@@ -946,6 +1259,9 @@ impl LocalStore {
     }
 
     fn put_entry(&self, entry: &JournalEntry) -> Result<()> {
+        if self.poisoned {
+            return Err(ClientError::ShelfCorrupt);
+        }
         let sealed = aead::seal(
             &self.key,
             fubix_proto::labels::LOCAL_JOURNAL_AAD,
@@ -985,6 +1301,27 @@ impl LocalStore {
             .map_err(|error| ClientError::LocalState(error.to_string()))?;
         Ok(stored.map(|value| value.value().to_vec()))
     }
+}
+
+fn clear_id_table(
+    txn: &redb::WriteTransaction,
+    definition: TableDefinition<'static, &[u8; 16], &[u8]>,
+) -> Result<()> {
+    let mut table = txn
+        .open_table(definition)
+        .map_err(|error| ClientError::LocalState(error.to_string()))?;
+    let keys: Vec<[u8; 16]> = table
+        .iter()
+        .map_err(|error| ClientError::LocalState(error.to_string()))?
+        .map(|row| row.map(|(k, _)| *k.value()))
+        .collect::<core::result::Result<_, _>>()
+        .map_err(|error| ClientError::LocalState(error.to_string()))?;
+    for key in &keys {
+        table
+            .remove(key)
+            .map_err(|error| ClientError::LocalState(error.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

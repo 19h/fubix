@@ -64,7 +64,7 @@ pub use drop::{
 pub use error::{ClientError, Result};
 pub use grants::{Delegate, OfferTerms};
 #[cfg(not(target_family = "wasm"))]
-pub use local::{FileMutationJournal, JournalEntry, LocalStore, Phase};
+pub use local::{FileMutationJournal, JournalEntry, LocalStore, Phase, ReadOnlyLocalStore};
 pub use mutation::{
     DestructivePhase, MutationJournal, MutationPhase, PendingDestructiveOperation, PendingMutation,
 };

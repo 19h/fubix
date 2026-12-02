@@ -38,17 +38,78 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 /// The padding profile used for transport frames, matching the server.
 pub const FRAME_PROFILE: Profile = Profile::PowerOfTwo;
 
-/// Whether an origin addresses this machine over the loopback interface.
+/// Maximum padded response frame size accepted from the network.
 #[cfg(not(target_family = "wasm"))]
-fn is_loopback_origin(origin: &str) -> bool {
-    let host = origin
-        .split_once("://")
-        .map_or(origin, |(_, rest)| rest)
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    let host = host.rsplit_once(':').map_or(host, |(head, _)| head);
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+const MAX_RESPONSE_BYTES: usize = fubix_proto::padding::MAX_PAYLOAD + 4;
+
+/// Parsed and validated service origin.
+#[cfg(not(target_family = "wasm"))]
+struct ParsedOrigin {
+    normalized: String,
+    is_loopback: bool,
+    is_onion: bool,
+    is_plain_http: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_and_validate_origin(raw: &str) -> Result<ParsedOrigin, TransportError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| TransportError::Config("origin must be a valid http or https URL"))?;
+    let is_plain_http = match parsed.scheme() {
+        "https" => false,
+        "http" => true,
+        _ => {
+            return Err(TransportError::Config(
+                "origin must be an http or https URL",
+            ));
+        }
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TransportError::Config(
+            "origin must not contain userinfo credentials",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(TransportError::Config(
+            "origin must not contain a query string or fragment",
+        ));
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err(TransportError::Config(
+            "origin must not contain a path prefix",
+        ));
+    }
+    let host = parsed
+        .host()
+        .ok_or(TransportError::Config("origin must include a host"))?;
+    let is_loopback = match &host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(addr) => addr.is_loopback(),
+        url::Host::Ipv6(addr) => addr.is_loopback(),
+    };
+    let is_onion = match &host {
+        url::Host::Domain(domain) => domain
+            .rsplit_once('.')
+            .is_some_and(|(label, tld)| !label.is_empty() && tld.eq_ignore_ascii_case("onion")),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => false,
+    };
+    if is_plain_http && !is_onion && !is_loopback {
+        // Plain HTTP to a clearnet host would expose every request body, and
+        // request bodies carry locators. There are exactly two exceptions,
+        // and both are cases where TLS would add nothing: an onion service,
+        // which supplies its own authenticated encrypted transport, and the
+        // loopback interface, where the traffic never reaches a network.
+        return Err(TransportError::Config(
+            "plain HTTP is permitted only for onion addresses and loopback",
+        ));
+    }
+    let normalized = parsed.origin().ascii_serialization();
+    Ok(ParsedOrigin {
+        normalized,
+        is_loopback,
+        is_onion,
+        is_plain_http,
+    })
 }
 
 /// A transport failed.
@@ -205,6 +266,7 @@ pub struct HttpTransport {
     client: reqwest::Client,
     origin: String,
     profile: NetworkProfile,
+    max_retries: u32,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -213,6 +275,7 @@ impl fmt::Debug for HttpTransport {
         f.debug_struct("HttpTransport")
             .field("origin", &self.origin)
             .field("profile", &self.profile)
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -233,6 +296,12 @@ pub struct HttpConfig {
     pub timeout: core::time::Duration,
     /// Connection timeout.
     pub connect_timeout: core::time::Duration,
+    /// Per-read timeout for stalled response streams.
+    pub read_timeout: core::time::Duration,
+    /// Optional extra PEM-encoded root CA certificate for private deployments.
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Maximum automatic retries for transient network errors or 429/502/503/504.
+    pub max_retries: u32,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -244,13 +313,51 @@ impl HttpConfig {
             socks_proxy: None,
             timeout: core::time::Duration::from_secs(30),
             connect_timeout: core::time::Duration::from_secs(10),
+            read_timeout: core::time::Duration::from_secs(30),
+            ca_cert_pem: None,
+            max_retries: 2,
         }
     }
 
-    /// Routes through a SOCKS proxy.
+    /// Routes through a `socks5h://` proxy.
     #[must_use]
     pub fn through_socks(mut self, proxy: impl Into<String>) -> Self {
         self.socks_proxy = Some(proxy.into());
+        self
+    }
+
+    /// Sets the whole-request timeout.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: core::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets the connection timeout.
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: core::time::Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the read timeout.
+    #[must_use]
+    pub const fn with_read_timeout(mut self, timeout: core::time::Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// Adds a PEM-encoded root CA certificate to the trust store.
+    #[must_use]
+    pub fn with_ca_cert_pem(mut self, pem: Vec<u8>) -> Self {
+        self.ca_cert_pem = Some(pem);
+        self
+    }
+
+    /// Sets the maximum retry attempts for transient transport failures.
+    #[must_use]
+    pub const fn with_max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
         self
     }
 }
@@ -259,45 +366,48 @@ impl HttpConfig {
 impl HttpTransport {
     /// Builds a transport.
     pub fn new(config: &HttpConfig) -> Result<Self, TransportError> {
-        let origin = config.origin.trim_end_matches('/').to_owned();
-        if !origin.starts_with("https://") && !origin.starts_with("http://") {
-            return Err(TransportError::Config(
-                "origin must be an http or https URL",
-            ));
-        }
-        let is_onion = origin.contains(".onion");
-        let is_loopback = is_loopback_origin(&origin);
-        if origin.starts_with("http://") && !is_onion && !is_loopback {
-            // Plain HTTP to a clearnet host would expose every request body, and
-            // request bodies carry locators. There are exactly two exceptions,
-            // and both are cases where TLS would add nothing: an onion service,
-            // which supplies its own authenticated encrypted transport, and the
-            // loopback interface, where the traffic never reaches a network.
-            return Err(TransportError::Config(
-                "plain HTTP is permitted only for onion addresses and loopback",
-            ));
-        }
+        // Ensure the ring TLS crypto provider is installed when reqwest uses
+        // `rustls-no-provider`. Installing more than once is a harmless no-op.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let parsed = parse_and_validate_origin(&config.origin)?;
+        let _ = (parsed.is_loopback, parsed.is_plain_http);
 
         let mut builder = reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .timeout(config.timeout)
             .connect_timeout(config.connect_timeout)
+            .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             // No cookie store is enabled: cookies are ambient authority, which
             // has no role in a capability protocol, and a cookie jar is a
             // cross-request correlator the service is designed not to have.
-            .user_agent("fubix/2");
+            .user_agent(concat!("fubix/", env!("CARGO_PKG_VERSION")));
+
+        if let Some(pem) = &config.ca_cert_pem {
+            let certificate = reqwest::Certificate::from_pem(pem)
+                .map_err(|_| TransportError::Config("custom CA certificate PEM is invalid"))?;
+            builder = builder.add_root_certificate(certificate);
+        }
 
         let profile = if let Some(proxy) = &config.socks_proxy {
+            let proxy_url = url::Url::parse(proxy)
+                .map_err(|_| TransportError::Config("SOCKS proxy address is not usable"))?;
+            if proxy_url.scheme() != "socks5h" || proxy_url.host().is_none() {
+                return Err(TransportError::Config(
+                    "SOCKS proxy must use the socks5h:// scheme so DNS resolves at the proxy",
+                ));
+            }
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|_| TransportError::Config("SOCKS proxy address is not usable"))?;
             builder = builder.proxy(proxy);
-            if is_onion {
+            if parsed.is_onion {
                 NetworkProfile::Onion
             } else {
                 NetworkProfile::Socks
             }
         } else {
-            if is_onion {
+            if parsed.is_onion {
                 return Err(TransportError::Config(
                     "an onion address requires a SOCKS proxy",
                 ));
@@ -313,10 +423,90 @@ impl HttpTransport {
             .map_err(|error| TransportError::Unreachable(error.to_string()))?;
         Ok(Self {
             client,
-            origin,
+            origin: parsed.normalized,
             profile,
+            max_retries: config.max_retries,
         })
     }
+
+    /// Sends a bounded GET request against `path` on this transport's origin.
+    ///
+    /// Used by read-only auxiliary endpoints such as independent Merkle
+    /// witness tree-head queries, reusing the same strict TLS, timeout, and
+    /// `socks5h://` proxy configuration.
+    pub async fn get(&self, path: &str) -> Result<Vec<u8>, TransportError> {
+        let url = format!("{}{path}", self.origin);
+        let response = self
+            .client
+            .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
+        read_bounded_response(response).await
+    }
+
+    async fn send_once(&self, url: &str, body: Vec<u8>) -> Result<Vec<u8>, TransportError> {
+        let response = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            // Explicitly refuse transport compression: the payload is padded
+            // to a length class, and compressing it would undo that.
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| TransportError::Unreachable(error.to_string()))?;
+        read_bounded_response(response).await
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn read_bounded_response(mut response: reqwest::Response) -> Result<Vec<u8>, TransportError> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(TransportError::Status(status.as_u16()));
+    }
+    if let Some(announced) = response.content_length()
+        && announced > MAX_RESPONSE_BYTES as u64
+    {
+        return Err(TransportError::TooLarge);
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| TransportError::Unreachable(error.to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(TransportError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(target_family = "wasm"))]
+const fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn retry_backoff(attempt: u32) -> core::time::Duration {
+    let shift = attempt.min(5);
+    let base_ms = 100u64.saturating_mul(1u64 << shift);
+    let mut bytes = [0u8; 2];
+    let jitter_ms = if fubix_proto::crypto::random_bytes(&mut bytes).is_ok() {
+        u64::from(u16::from_le_bytes(bytes)) % 100
+    } else {
+        0
+    };
+    core::time::Duration::from_millis((base_ms + jitter_ms).min(2_000))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -328,27 +518,34 @@ impl Transport for HttpTransport {
     ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
         Box::pin(async move {
             let url = format!("{}{path}", self.origin);
-            let response = self
-                .client
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                // Explicitly refuse transport compression: the payload is padded
-                // to a length class, and compressing it would undo that.
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .body(body)
-                .send()
-                .await
-                .map_err(|error| TransportError::Unreachable(error.to_string()))?;
-
-            let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|error| TransportError::Unreachable(error.to_string()))?;
-            if !status.is_success() {
-                return Err(TransportError::Status(status.as_u16()));
+            // Only retry purely read-only endpoints automatically. Mutating
+            // endpoints (/create, /cas, /purge) surface failures directly to
+            // the client's durable journal and reconciliation layer.
+            let allow_retry = matches!(
+                path,
+                fubix_proto::wire::endpoint::FETCH | fubix_proto::wire::endpoint::QUOTA
+            );
+            let mut attempt = 0u32;
+            loop {
+                match self.send_once(&url, body.clone()).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => {
+                        let retryable = allow_retry
+                            && match &error {
+                                TransportError::Status(code) => is_retryable_status(*code),
+                                TransportError::Unreachable(_) => true,
+                                TransportError::Malformed
+                                | TransportError::TooLarge
+                                | TransportError::Config(_) => false,
+                            };
+                        if !retryable || attempt >= self.max_retries {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(retry_backoff(attempt)).await;
+                        attempt = attempt.saturating_add(1);
+                    }
+                }
             }
-            Ok(bytes.to_vec())
         })
     }
 

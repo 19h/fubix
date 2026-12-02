@@ -532,6 +532,7 @@ fn harness() -> Harness {
             // Cheap: these tests are about the protocol, not the puzzle.
             proof_of_work_difficulty: 2,
             challenge_window_secs: 600,
+            ..AdmissionConfig::default()
         },
         ..Config::default()
     };
@@ -2921,6 +2922,7 @@ fn compaction_crash_config(directory: &std::path::Path) -> Config {
             require_admission: true,
             proof_of_work_difficulty: 2,
             challenge_window_secs: 600,
+            ..AdmissionConfig::default()
         },
         ..Config::default()
     }

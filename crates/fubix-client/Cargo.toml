@@ -18,8 +18,13 @@ tracing.workspace = true
 # protocol layers above them are identical on both.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reqwest.workspace = true
+rustls.workspace = true
+url.workspace = true
 redb.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom.workspace = true

@@ -84,6 +84,9 @@ pub struct RecoveryReport {
     pub successful_slots: usize,
     /// Number of candidate locators the service conclusively reported absent.
     pub confirmed_absences: usize,
+    /// Number of catalog entries whose Drop is no longer available (expired,
+    /// deleted, or revoked) and was skipped rather than aborting recovery.
+    pub skipped_unavailable: usize,
     /// Candidates that remain indeterminate and must be retried.
     pub failed_probes: Vec<RecoveryFailure>,
 }
@@ -459,10 +462,21 @@ impl Shelf {
     }
 
     /// Gives a Drop a local title and tags. Never seen by the service.
+    ///
+    /// Values are bounded to the catalog descriptor codec limits so an
+    /// annotation can never render the encrypted Shelf unreadable on reload.
     pub fn annotate(&mut self, scope: DropScope, title: Option<String>, tags: Vec<String>) {
         if let Some(entry) = self.entries.get_mut(&scope) {
-            entry.title = title;
-            entry.tags = tags;
+            entry.title = title.map(|raw| {
+                truncate_utf8(&raw, fubix_proto::objects::catalog::MAX_TITLE_LEN).to_owned()
+            });
+            entry.tags = tags
+                .into_iter()
+                .take(fubix_proto::objects::catalog::MAX_TAGS)
+                .map(|tag| {
+                    truncate_utf8(&tag, fubix_proto::objects::catalog::MAX_TAG_LEN).to_owned()
+                })
+                .collect();
             let created_at = entry.created_at;
             self.mark_dirty(scope, created_at);
         }
@@ -533,10 +547,6 @@ impl Shelf {
 
     /// Merges a recovered catalog only after one current Drop open proves exact
     /// ancestry for every retained local and recovered checkpoint.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "recovery merge keeps candidate collection, multi-authority open, and trust promotion in one audit boundary"
-    )]
     pub async fn merge_recovered(
         &mut self,
         session: &Session,
@@ -599,11 +609,12 @@ impl Shelf {
                     Err(error) => return Err(error),
                 }
             }
-            let drop = opened.ok_or_else(|| {
-                ClientError::Verification(
-                    "no retained capability authenticated every recovery anchor".into(),
-                )
-            })?;
+            let Some(drop) = opened else {
+                // An individual expired, deleted, or revoked Drop must not
+                // block merging all other healthy recovered entries. Tampered
+                // or forked Drops still fail closed above.
+                continue;
+            };
 
             let freshness = existing.as_ref().map_or(incoming.freshness, |entry| {
                 if entry.freshness == CheckpointFreshness::Unanchored {
@@ -862,6 +873,10 @@ impl Shelf {
         Ok(written)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "slot CAS retry loop keeps fetch, merge, sealing, and conflict retry in one place"
+    )]
     async fn write_slot(
         &self,
         session: &Session,
@@ -873,112 +888,121 @@ impl Shelf {
         let slot_key = address.key(&roots.catalog);
         let authority = slot_authority(roots, address);
 
-        let existing = session.fetch(locator).await?;
-        let (mut slot, generation) = if let Some(stored) = &existing {
-            let decoded: CatalogSlot = fubix_proto::objects::open(
-                &stored.payload,
-                ObjectKind::CatalogSlot,
-                locator,
-                &slot_key,
-            )?;
-            (decoded.prune(session.now()), stored.generation)
-        } else {
-            // The first mutation creates generation one. Starting from the
-            // public `empty()` value (already generation one) would seal a
-            // brand-new mutable record at generation two.
-            let mut uncreated = CatalogSlot::empty(self.version);
-            uncreated.generation = 0;
-            (uncreated, 0)
-        };
-
-        for scope in scopes {
-            slot = match self.entries.get(scope) {
-                Some(descriptor)
-                    if SlotAddress::for_drop(&roots.locator, *scope, descriptor.created_at)
-                        == address =>
-                {
-                    slot.upsert(descriptor.clone())
-                        .map_err(|error| ClientError::Verification(error.to_string()))?
-                }
-                _ => slot.remove(*scope),
-            };
-        }
-        // One catalog publication is one mutable-object CAS, regardless of how
-        // many colliding descriptors or pruned entries were folded into it.
-        // `upsert`/`remove` advance their standalone value, so normalize the
-        // aggregate batch to the store's exact successor generation here.
-        slot.generation = generation.saturating_add(1);
-
-        let sealed = fubix_proto::objects::seal(
-            ObjectHeader::new(
-                self.version,
-                ObjectKind::CatalogSlot,
-                0,
-                Discriminator::from_generation(slot.generation),
-            ),
-            locator,
-            &slot_key,
-            self.padding,
-            existing
-                .as_ref()
-                .map_or(0, |stored| stored.payload.stored_len()),
-            &slot,
-        )?;
-
-        // A slot lives only as long as its latest live descriptor, plus one
-        // epoch of overlap for boundary scans. Empty removal slots become
-        // short-lived authenticated tombstones and are collected promptly.
-        let expiry = slot
-            .descriptors
-            .iter()
-            .map(|entry| entry.absolute_max_expiry)
-            .max()
-            .unwrap_or_else(|| session.now())
-            .saturating_add(Duration::from_secs(EPOCH_SECS));
-        let authorities = vec![ServerAuthority {
-            grant_id: fubix_proto::ids::ROOT_GRANT_ID,
-            grant_hash: Digest::default(),
-            envelope: None,
-            parent_grant_hash: None,
-            depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
-            public_key: authority.public(),
-            delegate_persona: Some(authority.public()),
-            rights: Rights::CONTROLLER,
-            valid_from: Timestamp::EPOCH,
-            valid_until: expiry,
-            quota: fubix_proto::objects::GrantQuota::CONTROLLER,
-            revoked: false,
-        }];
-
-        if existing.is_some() {
-            session
-                .compare_and_swap(
-                    fubix_proto::wire::Operation::CatalogCas,
-                    locator,
-                    generation,
-                    None,
-                    sealed,
-                    Some(authorities),
-                    &authority.signing_key(),
-                    fubix_proto::ids::ROOT_GRANT_ID,
-                    expiry,
-                )
-                .await?;
-        } else {
-            session
-                .create(
+        for attempt in 0..3 {
+            let existing = session.fetch(locator).await?;
+            let (mut slot, generation) = if let Some(stored) = &existing {
+                let decoded: CatalogSlot = fubix_proto::objects::open(
+                    &stored.payload,
                     ObjectKind::CatalogSlot,
                     locator,
-                    sealed,
-                    authorities,
-                    None,
-                    &authority.signing_key(),
-                    fubix_proto::ids::ROOT_GRANT_ID,
-                    expiry,
-                )
-                .await?;
+                    &slot_key,
+                )?;
+                (decoded.prune(session.now()), stored.generation)
+            } else {
+                // The first mutation creates generation one. Starting from the
+                // public `empty()` value (already generation one) would seal a
+                // brand-new mutable record at generation two.
+                let mut uncreated = CatalogSlot::empty(self.version);
+                uncreated.generation = 0;
+                (uncreated, 0)
+            };
+
+            for scope in scopes {
+                slot = match self.entries.get(scope) {
+                    Some(descriptor)
+                        if SlotAddress::for_drop(&roots.locator, *scope, descriptor.created_at)
+                            == address =>
+                    {
+                        slot.upsert(descriptor.clone())
+                            .map_err(|error| ClientError::Verification(error.to_string()))?
+                    }
+                    _ => slot.remove(*scope),
+                };
+            }
+            // One catalog publication is one mutable-object CAS, regardless of how
+            // many colliding descriptors or pruned entries were folded into it.
+            // `upsert`/`remove` advance their standalone value, so normalize the
+            // aggregate batch to the store's exact successor generation here.
+            slot.generation = generation.checked_add(1).ok_or_else(|| {
+                ClientError::Verification("catalog slot generation overflow".into())
+            })?;
+
+            let sealed = fubix_proto::objects::seal(
+                ObjectHeader::new(
+                    self.version,
+                    ObjectKind::CatalogSlot,
+                    0,
+                    Discriminator::from_generation(slot.generation),
+                ),
+                locator,
+                &slot_key,
+                self.padding,
+                existing
+                    .as_ref()
+                    .map_or(0, |stored| stored.payload.stored_len()),
+                &slot,
+            )?;
+
+            // A slot lives only as long as its latest live descriptor, plus one
+            // epoch of overlap for boundary scans. Empty removal slots become
+            // short-lived authenticated tombstones and are collected promptly.
+            let expiry = slot
+                .descriptors
+                .iter()
+                .map(|entry| entry.absolute_max_expiry)
+                .max()
+                .unwrap_or_else(|| session.now())
+                .saturating_add(Duration::from_secs(EPOCH_SECS));
+            let authorities = vec![ServerAuthority {
+                grant_id: fubix_proto::ids::ROOT_GRANT_ID,
+                grant_hash: Digest::default(),
+                envelope: None,
+                parent_grant_hash: None,
+                depth: fubix_proto::objects::grant::MAX_DELEGATION_DEPTH,
+                public_key: authority.public(),
+                delegate_persona: Some(authority.public()),
+                rights: Rights::CONTROLLER,
+                valid_from: Timestamp::EPOCH,
+                valid_until: expiry,
+                quota: fubix_proto::objects::GrantQuota::CONTROLLER,
+                revoked: false,
+            }];
+
+            let outcome = if existing.is_some() {
+                session
+                    .compare_and_swap(
+                        fubix_proto::wire::Operation::CatalogCas,
+                        locator,
+                        generation,
+                        None,
+                        sealed,
+                        Some(authorities),
+                        &authority.signing_key(),
+                        fubix_proto::ids::ROOT_GRANT_ID,
+                        expiry,
+                    )
+                    .await
+            } else {
+                session
+                    .create(
+                        ObjectKind::CatalogSlot,
+                        locator,
+                        sealed,
+                        authorities,
+                        None,
+                        &authority.signing_key(),
+                        fubix_proto::ids::ROOT_GRANT_ID,
+                        expiry,
+                    )
+                    .await
+            };
+            match outcome {
+                Ok(_) => return Ok(()),
+                Err(ClientError::Conflict) if attempt < 2 => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(())
+        Err(ClientError::Conflict)
     }
 
     fn mark_dirty(&mut self, scope: DropScope, created_at: Timestamp) {
@@ -1119,13 +1143,14 @@ impl Shelf {
                 }
             }
         }
-        shelf
+        let skipped_unavailable = shelf
             .authenticate_recovered_entries(session, recovery, now)
             .await?;
         Ok(RecoveryReport {
             shelf,
             successful_slots,
             confirmed_absences,
+            skipped_unavailable,
             failed_probes,
         })
     }
@@ -1177,8 +1202,9 @@ impl Shelf {
         session: &Session,
         recovery: &RecoveryKey,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let scopes: Vec<_> = self.entries.keys().copied().collect();
+        let mut skipped_unavailable = 0usize;
         for scope in scopes {
             let descriptor = self
                 .entries
@@ -1212,11 +1238,16 @@ impl Shelf {
                     Err(error) => return Err(error),
                 }
             }
-            let drop = authenticated.ok_or_else(|| {
-                ClientError::Verification(
-                    "no recovered capability authenticated the catalog entry".into(),
-                )
-            })?;
+            let Some(drop) = authenticated else {
+                // An expired, deleted, or revoked Drop must not abort recovery
+                // for all other healthy Drops in the Shelf. Remove the dead
+                // descriptor locally and schedule its slot for cleanup.
+                if let Some(removed) = self.entries.remove(&scope) {
+                    self.mark_dirty(scope, removed.created_at);
+                }
+                skipped_unavailable = skipped_unavailable.saturating_add(1);
+                continue;
+            };
             self.record_authenticated(&drop.authenticated_observation()?, now)?;
             if let Some(entry) = self.entries.get_mut(&scope)
                 && entry.freshness != CheckpointFreshness::WitnessAnchored
@@ -1226,7 +1257,7 @@ impl Shelf {
                 entry.freshness = CheckpointFreshness::Unanchored;
             }
         }
-        Ok(())
+        Ok(skipped_unavailable)
     }
 
     /// The number of lookups a recovery scan performs, for the interface to state
@@ -1234,6 +1265,17 @@ impl Shelf {
     pub const fn recovery_scan_size() -> u64 {
         SlotAddress::scan_size()
     }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
 }
 
 fn creation_time(absolute_max_expiry: Timestamp) -> Timestamp {

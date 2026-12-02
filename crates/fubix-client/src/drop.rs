@@ -157,6 +157,16 @@ impl RevisionView {
     }
 }
 
+/// Bounded device clock-skew tolerance for authorization chain checks (5 minutes).
+pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
+
+struct AuthenticatedChain {
+    locators: BTreeSet<Locator>,
+    manifests: BTreeMap<u64, (Digest, Digest)>,
+    historical_grants: Vec<GrantRecord>,
+    latest_authorized_at: Option<Timestamp>,
+}
+
 /// A Drop, opened against a service.
 #[derive(Debug)]
 pub struct Drop<'a> {
@@ -173,6 +183,7 @@ pub struct Drop<'a> {
     authorization_locators: BTreeSet<Locator>,
     authorization_manifests: BTreeMap<u64, (Digest, Digest)>,
     historical_grants: Vec<GrantRecord>,
+    last_authorized_at: Option<Timestamp>,
     pending_repair_evidence: Option<RepairEvidence>,
     pending_policy_evidence: PolicyTransitionEvidence,
     mutation_journal: Option<Arc<dyn MutationJournal>>,
@@ -402,6 +413,7 @@ impl<'a> Drop<'a> {
             authorization_locators: BTreeSet::new(),
             authorization_manifests: BTreeMap::new(),
             historical_grants: Vec::new(),
+            last_authorized_at: None,
             pending_repair_evidence: None,
             pending_policy_evidence: PolicyTransitionEvidence::None,
             mutation_journal,
@@ -436,22 +448,25 @@ impl<'a> Drop<'a> {
         persona: PersonaKeys,
         anchors: RepairAnchors,
     ) -> Result<RepairDrop<'a>> {
-        let mut handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
+        let mut handle =
+            Self::open_for_admin_unchecked(session, capability, persona, Rights::CONTROLLER)
+                .await?;
         handle.drop.repair_evidence(&anchors).await?;
         handle.anchors = Some(anchors);
         Ok(handle)
     }
 
-    /// Opens a controller-only deletion path without accepting or traversing
-    /// semantic history. Every retained checkpoint still has to be an exact
-    /// ancestor of the authenticated current Head.
+    /// Opens a deletion path without accepting or traversing semantic history.
+    /// Every retained checkpoint still has to be an exact ancestor of the
+    /// authenticated current Head.
     pub async fn open_for_deletion(
         session: &'a Session,
         capability: Capability,
         persona: PersonaKeys,
         checkpoints: Vec<Checkpoint>,
     ) -> Result<DeletionDrop<'a>> {
-        let handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
+        let handle =
+            Self::open_for_admin_unchecked(session, capability, persona, Rights::DELETE).await?;
         let manifest = handle.drop.head_manifest()?;
         for checkpoint in &checkpoints {
             crate::shelf::Shelf::verify_checkpoint_floor(handle.drop.head(), manifest, checkpoint)?;
@@ -460,12 +475,13 @@ impl<'a> Drop<'a> {
         Ok(DeletionDrop { drop: handle.drop })
     }
 
-    async fn open_for_repair_unchecked(
+    async fn open_for_admin_unchecked(
         session: &'a Session,
         capability: Capability,
         persona: PersonaKeys,
+        required: Rights,
     ) -> Result<RepairDrop<'a>> {
-        capability.require(Rights::CONTROLLER)?;
+        capability.require(required)?;
         let (head, head_sealed) = fetch_head(session, &capability).await?;
         let authority = capability
             .authority
@@ -475,7 +491,7 @@ impl<'a> Drop<'a> {
             || capability.content.epoch_key(head.key_epoch).is_err()
             || head.grant(authority.grant).is_none_or(|record| {
                 record.api_public_key != authority.seed.public()
-                    || !record.authorises(Rights::CONTROLLER, session.now())
+                    || !record.authorises(required, session.now())
                     || (head.attribution == AttributionMode::Audit
                         && record.delegate_persona != Some(persona.public()))
             })
@@ -503,6 +519,7 @@ impl<'a> Drop<'a> {
             authorization_locators: BTreeSet::new(),
             authorization_manifests: BTreeMap::new(),
             historical_grants: Vec::new(),
+            last_authorized_at: None,
             pending_repair_evidence: None,
             pending_policy_evidence: PolicyTransitionEvidence::None,
             mutation_journal: None,
@@ -522,7 +539,9 @@ impl<'a> Drop<'a> {
         capability: Capability,
         persona: PersonaKeys,
     ) -> Result<RepairDrop<'a>> {
-        let mut handle = Self::open_for_repair_unchecked(session, capability, persona).await?;
+        let mut handle =
+            Self::open_for_admin_unchecked(session, capability, persona, Rights::CONTROLLER)
+                .await?;
         handle.anchors = None;
         Ok(handle)
     }
@@ -593,20 +612,25 @@ impl<'a> Drop<'a> {
             authorization_locators: BTreeSet::new(),
             authorization_manifests: BTreeMap::new(),
             historical_grants: Vec::new(),
+            last_authorized_at: None,
             pending_repair_evidence: None,
             pending_policy_evidence: PolicyTransitionEvidence::None,
             mutation_journal: None,
             options,
         };
-        if !checkpoints.is_empty() {
-            let (locators, manifests, historical_grants) = drop
+        let verified_auth = if checkpoints.is_empty() {
+            false
+        } else {
+            let chain = drop
                 .authenticate_authorization_chain(&drop.head, &drop.head_sealed, &checkpoints)
                 .await?;
-            drop.authorization_locators.extend(locators);
-            drop.authorization_manifests = manifests;
-            drop.historical_grants = historical_grants;
-        }
-        drop.load_history().await?;
+            drop.authorization_locators.extend(chain.locators);
+            drop.authorization_manifests = chain.manifests;
+            drop.historical_grants = chain.historical_grants;
+            drop.last_authorized_at = chain.latest_authorized_at;
+            true
+        };
+        drop.load_history_inner(!verified_auth).await?;
         Ok(drop)
     }
 
@@ -717,7 +741,7 @@ impl<'a> Drop<'a> {
             .ok_or(ClientError::Tampered)?
             .commitment();
         crate::shelf::Shelf::verify_checkpoint_floor(&head, served_manifest, &retained)?;
-        let (authorization_locators, authorization_manifests, historical_grants) = self
+        let chain = self
             .authenticate_authorization_chain(&head, &head_sealed, core::slice::from_ref(&retained))
             .await?;
         if head.absolute_max_expiry != self.head.absolute_max_expiry
@@ -742,10 +766,14 @@ impl<'a> Drop<'a> {
         self.events.clear();
         self.child_evidence.clear();
         self.transition_locators.clear();
-        self.authorization_locators = authorization_locators;
-        self.authorization_manifests = authorization_manifests;
-        self.historical_grants = historical_grants;
-        self.load_history().await
+        self.authorization_locators = chain.locators;
+        self.authorization_manifests = chain.manifests;
+        self.historical_grants = chain.historical_grants;
+        self.last_authorized_at = match (self.last_authorized_at, chain.latest_authorized_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.load_history_inner(false).await
     }
 
     /// The capability this Drop was opened with.
@@ -882,31 +910,48 @@ impl<'a> Drop<'a> {
         // Topological within the DAG, then by the author's claimed time, then by
         // hash: a total order that never places a child before its parent and is
         // identical on every client.
+        let mut depths = BTreeMap::new();
+        for view in &views {
+            self.compute_depth(view.hash, &mut depths, &mut BTreeSet::new());
+        }
         views.sort_by(|left, right| {
-            let depth = self.depth(left.hash).cmp(&self.depth(right.hash));
-            depth
+            let left_depth = depths.get(&left.hash).copied().unwrap_or(0);
+            let right_depth = depths.get(&right.hash).copied().unwrap_or(0);
+            left_depth
+                .cmp(&right_depth)
                 .then_with(|| left.client_time().cmp(&right.client_time()))
                 .then_with(|| left.hash.cmp(&right.hash))
         });
         views
     }
 
-    /// The number of edges from an initial revision to `hash`.
-    fn depth(&self, hash: Digest) -> usize {
-        let mut depth = 0;
-        let mut current = hash;
-        let mut guard = 0;
-        while let Some(revision) = self.revisions.get(&current) {
-            let Some(parent) = revision.body.parents.first() else {
-                break;
-            };
-            depth += 1;
-            current = *parent;
-            guard += 1;
-            if guard > MAX_TRAVERSAL {
-                break;
-            }
+    /// The longest path length (in edges) from any initial revision to `hash`.
+    fn compute_depth(
+        &self,
+        hash: Digest,
+        memo: &mut BTreeMap<Digest, usize>,
+        visiting: &mut BTreeSet<Digest>,
+    ) -> usize {
+        if let Some(&cached) = memo.get(&hash) {
+            return cached;
         }
+        if visiting.len() >= MAX_TRAVERSAL || !visiting.insert(hash) {
+            return 0;
+        }
+        let depth = self.revisions.get(&hash).map_or(0, |revision| {
+            revision
+                .body
+                .parents
+                .iter()
+                .map(|parent| {
+                    self.compute_depth(*parent, memo, visiting)
+                        .saturating_add(1)
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        visiting.remove(&hash);
+        memo.insert(hash, depth);
         depth
     }
 
@@ -1120,6 +1165,7 @@ impl<'a> Drop<'a> {
             .map(|hash| self.document_at(*hash).map(|document| (*hash, document)))
             .collect::<Result<_>>()?;
         let merged = merge_documents(&branches);
+        merged.validate()?;
         let parents = self.head.heads.clone();
         let hash = self
             .write_new_revision(parents, PayloadKind::Snapshot, merged.to_canonical())
@@ -2104,6 +2150,10 @@ impl<'a> Drop<'a> {
                 .head_manifest
                 .ok_or(ClientError::Tampered)?;
             let signer = self.authority_seed()?.signing_key();
+            let authorized_at = self
+                .session
+                .now()
+                .max(self.last_authorized_at.unwrap_or(Timestamp::EPOCH));
             let intent = AuthorizationIntent {
                 version: self.head.version,
                 scope: self.capability.scope,
@@ -2116,7 +2166,7 @@ impl<'a> Drop<'a> {
                 required_right: authorized_operation.required_right().normalize(),
                 authorizer: self.grant_id(),
                 authorizer_key: signer.verifying_key(),
-                authorized_at: self.session.now(),
+                authorized_at,
                 previous: self.head.authorization,
                 semantic_transition: if authorized_operation.is_semantic() {
                     next.transition
@@ -2428,8 +2478,10 @@ impl<'a> Drop<'a> {
         clippy::too_many_lines,
         reason = "history loading validates coupled revision and visibility cutover invariants"
     )]
-    async fn load_history(&mut self) -> Result<()> {
-        self.verify_authorization_chain().await?;
+    async fn load_history_inner(&mut self, verify_auth_chain: bool) -> Result<()> {
+        if verify_auth_chain {
+            self.verify_authorization_chain().await?;
+        }
         let mut authenticated_grants = self.head.grants.clone();
         authenticated_grants.extend(self.historical_grants.iter().cloned());
         authenticated_grants
@@ -2840,16 +2892,16 @@ impl<'a> Drop<'a> {
     /// This is independent of the semantic child walk so a fabricated repair,
     /// revocation, expiry change, or policy transition cannot hide below a later
     /// legitimately signed edit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "authorization-chain verification checks every proof, authority set, skew bound, and checkpoint"
+    )]
     async fn authenticate_authorization_chain(
         &self,
         head: &HeadState,
         head_sealed: &SealedObject,
         checkpoints: &[Checkpoint],
-    ) -> Result<(
-        BTreeSet<Locator>,
-        BTreeMap<u64, (Digest, Digest)>,
-        Vec<GrantRecord>,
-    )> {
+    ) -> Result<AuthenticatedChain> {
         let mut successor = head_sealed
             .header
             .head_manifest
@@ -2873,7 +2925,10 @@ impl<'a> Drop<'a> {
         );
         let locator_key = self.locator_key()?;
         let mut seen = BTreeSet::new();
-        let mut latest_authorization_time = self.session.now();
+        let skew = Duration::from_secs(CLOCK_SKEW_TOLERANCE_SECS);
+        let future_ceiling = self.session.now().saturating_add(skew);
+        let mut min_seen_time: Option<Timestamp> = None;
+        let mut max_seen_time: Option<Timestamp> = None;
         while successor.generation != 1 {
             let reference = successor.authorization.ok_or(ClientError::Tampered)?;
             if !seen.insert(reference.commitment) || seen.len() > MAX_AUTHORIZATION_PROOFS as usize
@@ -2899,10 +2954,15 @@ impl<'a> Drop<'a> {
             {
                 return Err(ClientError::Tampered);
             }
-            if authorization.intent.authorized_at > latest_authorization_time {
+            let auth_time = authorization.intent.authorized_at;
+            let step_ceiling = min_seen_time.map_or(future_ceiling, |seen_time| {
+                seen_time.saturating_add(skew).min(future_ceiling)
+            });
+            if auth_time > step_ceiling {
                 return Err(ClientError::Tampered);
             }
-            latest_authorization_time = authorization.intent.authorized_at;
+            min_seen_time = Some(min_seen_time.map_or(auth_time, |prev| prev.min(auth_time)));
+            max_seen_time = Some(max_seen_time.map_or(auth_time, |prev| prev.max(auth_time)));
             locators.insert(reference.locator);
             historical_authorities.extend_from_slice(&authorization.predecessor_authorities);
             historical_authorities.extend_from_slice(&authorization.successor_authorities);
@@ -2943,16 +3003,25 @@ impl<'a> Drop<'a> {
             left.grant_id == right.grant_id
                 && left.attribution_commitment() == right.attribution_commitment()
         });
-        Ok((locators, manifests, historical_grants))
+        Ok(AuthenticatedChain {
+            locators,
+            manifests,
+            historical_grants,
+            latest_authorized_at: max_seen_time,
+        })
     }
 
     async fn verify_authorization_chain(&mut self) -> Result<()> {
-        let (locators, manifests, historical_grants) = self
+        let chain = self
             .authenticate_authorization_chain(&self.head, &self.head_sealed, &[])
             .await?;
-        self.authorization_locators.extend(locators);
-        self.authorization_manifests = manifests;
-        self.historical_grants = historical_grants;
+        self.authorization_locators.extend(chain.locators);
+        self.authorization_manifests = chain.manifests;
+        self.historical_grants = chain.historical_grants;
+        self.last_authorized_at = match (self.last_authorized_at, chain.latest_authorized_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         Ok(())
     }
 
@@ -3327,6 +3396,28 @@ fn checkpoint_matches_authenticated_lineage(
             })
 }
 
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn conflict_file_name(base: &str, suffix: &str, attempt: usize) -> String {
+    let tag = if attempt == 0 {
+        format!(".conflict-{suffix}")
+    } else {
+        format!(".conflict-{suffix}-{}", attempt + 1)
+    };
+    let max_prefix = fubix_proto::objects::document::MAX_NAME_LEN.saturating_sub(tag.len());
+    let prefix = truncate_utf8(base, max_prefix);
+    format!("{prefix}{tag}")
+}
+
 /// Merges branch documents deterministically, preserving every version.
 pub fn merge_documents(branches: &[(Digest, Document)]) -> Document {
     let mut ordered: Vec<&(Digest, Document)> = branches.iter().collect();
@@ -3342,14 +3433,19 @@ pub fn merge_documents(branches: &[(Digest, Document)]) -> Document {
                 Some(kept) if kept == file => {}
                 Some(_) => {
                     let suffix: String = hash.to_hex().chars().take(8).collect();
-                    let name = format!("{}.conflict-{suffix}", file.name);
-                    if !merged.files.iter().any(|kept| kept.name == name) {
-                        merged.files.push(fubix_proto::objects::DocumentFile {
-                            name,
-                            kind: file.kind.clone(),
-                            content: file.content.clone(),
-                        });
-                    }
+                    let mut attempt = 0usize;
+                    let name = loop {
+                        let candidate = conflict_file_name(&file.name, &suffix, attempt);
+                        if !merged.files.iter().any(|kept| kept.name == candidate) {
+                            break candidate;
+                        }
+                        attempt = attempt.saturating_add(1);
+                    };
+                    merged.files.push(fubix_proto::objects::DocumentFile {
+                        name,
+                        kind: file.kind.clone(),
+                        content: file.content.clone(),
+                    });
                 }
                 None => merged.files.push(file.clone()),
             }

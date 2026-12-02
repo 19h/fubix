@@ -217,7 +217,7 @@ impl Session {
             expected_manifest: control.map(|(_, _, manifest)| manifest),
             object_kind: kind,
         };
-        let request = CreateRequest {
+        let mut request = CreateRequest {
             request: context.sign(signer),
             kind,
             payload,
@@ -226,25 +226,23 @@ impl Session {
             control_anchor,
         };
 
-        let response = call(self.transport.as_ref(), endpoint::CREATE, &request).await?;
-        let response = match response {
-            ResponseKind::Challenge(challenge) => {
-                #[cfg(not(target_family = "wasm"))]
-                let (challenge, solution) =
-                    solve_admission(challenge, self.admission_budget).await?;
-                #[cfg(target_family = "wasm")]
-                let (challenge, solution) = solve_admission(challenge, self.admission_budget)?;
-                let retried = CreateRequest {
-                    admission: Admission::ProofOfWork {
-                        challenge,
-                        solution,
-                    },
-                    ..request
-                };
-                call(self.transport.as_ref(), endpoint::CREATE, &retried).await?
-            }
-            other => other,
-        };
+        // Retry up to 2 PoW challenges to survive an admission epoch bucket
+        // rollover between receiving the challenge and submitting the solution.
+        let mut response = call(self.transport.as_ref(), endpoint::CREATE, &request).await?;
+        for _ in 0..2 {
+            let ResponseKind::Challenge(challenge) = response else {
+                break;
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let (challenge, solution) = solve_admission(challenge, self.admission_budget).await?;
+            #[cfg(target_family = "wasm")]
+            let (challenge, solution) = solve_admission(challenge, self.admission_budget)?;
+            request.admission = Admission::ProofOfWork {
+                challenge,
+                solution,
+            };
+            response = call(self.transport.as_ref(), endpoint::CREATE, &request).await?;
+        }
         accepted(response)
     }
 
@@ -723,7 +721,7 @@ async fn solve_admission(
         pow::solve(&challenge, budget).map(|solution| (challenge, solution))
     })
     .await
-    .map_err(|_| ClientError::AdmissionTooExpensive)?
+    .map_err(|_| ClientError::Verification("admission worker task failed".into()))?
     .ok_or(ClientError::AdmissionTooExpensive)
 }
 
