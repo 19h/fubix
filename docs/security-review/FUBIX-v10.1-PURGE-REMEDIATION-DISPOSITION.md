@@ -7,9 +7,10 @@ node evidence is unavailable; the original selective Purge guard remains active.
 
 Date: 2026-09-02
 
-Scope: `docs/fubix-v10-1-addressed-review-bundle`. The submitted archive and
-bundle manifests are retained as evidence; this disposition describes the live
-source after integration and does not claim independent production approval.
+Scope: historical `fubix-v10-1-addressed-review-bundle` (preserved outside the
+trimmed production source tree and in pre-cleanup Git history). This disposition
+describes the live source after integration and does not claim independent
+production approval.
 
 ## Artifact intake
 

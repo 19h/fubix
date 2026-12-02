@@ -1,2 +1,0 @@
-RESULT event(ServerAccepted(op,p,s,r,a)) ==> event(PredecessorVerified(scope[],p)) && event(GrantAuthorizedAtPredecessor(p,r,a)) && event(OperationAuthorized(op,p,s,r,a)) is true.
-RESULT event(CleanClientAccepted(op,p,s,r,a)) ==> event(ServerAccepted(op,p,s,r,a)) && event(GenesisAuthorityPinned(scope[],p)) is true.

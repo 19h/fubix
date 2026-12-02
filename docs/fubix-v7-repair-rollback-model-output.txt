@@ -1,5 +1,0 @@
-protocol-v7 unanchored repair rollback
-highest known generation: 102
-malicious server supplied generation: 99
-vulnerable controller repair accepted: True
-corrected anchored repair accepted: False

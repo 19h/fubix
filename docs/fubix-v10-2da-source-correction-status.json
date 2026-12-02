@@ -1,8 +1,0 @@
-{
-  "source_root": "/mnt/data/2da_audit",
-  "fixed_root": "/mnt/data/2da_fixed_work",
-  "cargo": null,
-  "suspicious_sites": [],
-  "applied": [],
-  "commands": []
-}

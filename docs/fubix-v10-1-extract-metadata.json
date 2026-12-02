@@ -1,7 +1,0 @@
-{
-  "archive_sha256": "d3cdc1f2db31bee03cabfb4f2a2d882441d0d681221b0569ac79c0e9ffeda2ea",
-  "archive_bytes": 1288204,
-  "root": "/mnt/data/fubix_v10_1_submitted",
-  "entries": 352,
-  "cargo_toml": true
-}

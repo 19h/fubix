@@ -1,6 +1,0 @@
-durable operation survived restart: True
-same operation id with changed manifest accepted: False
-terminal: True
-cursor: 3
-removed: ['a', 'b', 'c']
-remaining: ['d']

@@ -59,9 +59,9 @@ retention/deletion policy, independent audit, and trust in distribution/origin
 freshness remain deployment or release-process gates rather than properties
 that repository code can establish.
 
-The original findings and supplied candidate are retained verbatim in the
-[`fubix-v10-1-addressed2-review-bundle`](fubix-v10-1-addressed2-review-bundle/)
-directory for auditability.
+The original findings and supplied candidate archive were preserved in the
+external review bundle outside the trimmed production source tree (and in the
+pre-cleanup repository history).
 
 ## Follow-up: poisoned expiry-row isolation
 

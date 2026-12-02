@@ -1,8 +1,0 @@
-authenticated higher-generation Head
-- old record accepted: False
-- fixed record accepted after ancestry verification: True
-- fixed record accepts unverified higher generation: False
-
-purge completion
-- old path: reported-failure-after-destructive-success
-- fixed path: ok
