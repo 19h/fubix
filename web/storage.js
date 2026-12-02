@@ -19,19 +19,70 @@ const LEASE_MILLISECONDS = 30_000;
 const HEARTBEAT_MILLISECONDS = 8_000;
 
 let databasePromise = null;
+let persistRequested = false;
+let activeLease = null;
+
+function unavailableError(detail) {
+  const error = new Error(detail);
+  error.code = "IDB_UNAVAILABLE";
+  return error;
+}
 
 function database() {
   if (databasePromise) return databasePromise;
+  if (typeof indexedDB === "undefined") {
+    return Promise.reject(unavailableError("IndexedDB is unavailable in this browser context"));
+  }
   databasePromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open(STORAGE_DATABASE, 1);
+    let request;
+    try {
+      request = indexedDB.open(STORAGE_DATABASE, 1);
+    } catch (error) {
+      databasePromise = null;
+      reject(
+        error?.name === "SecurityError"
+          ? unavailableError("IndexedDB is blocked by this browser's privacy mode")
+          : error,
+      );
+      return;
+    }
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORAGE_OBJECT_STORE)) {
         request.result.createObjectStore(STORAGE_OBJECT_STORE);
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"));
-    request.onblocked = () => reject(new Error("IndexedDB upgrade was blocked"));
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        databasePromise = null;
+      };
+      db.onversionchange = () => {
+        databasePromise = null;
+        try {
+          db.close();
+        } catch {
+          /* Ignore close races during version change. */
+        }
+      };
+      if (!persistRequested && navigator.storage && typeof navigator.storage.persist === "function") {
+        persistRequested = true;
+        navigator.storage.persist().catch(() => {});
+      }
+      resolve(db);
+    };
+    request.onerror = () => {
+      databasePromise = null;
+      const err = request.error;
+      if (err && (err.name === "SecurityError" || err.name === "InvalidStateError")) {
+        reject(unavailableError(err.message || "IndexedDB is unavailable in this browser context"));
+      } else {
+        reject(err ?? new Error("IndexedDB open failed"));
+      }
+    };
+    request.onblocked = () => {
+      databasePromise = null;
+      reject(new Error("IndexedDB upgrade was blocked"));
+    };
   });
   return databasePromise;
 }
@@ -72,7 +123,7 @@ function abort(transaction, failure, error) {
   }
 }
 
-async function acquireFence(owner) {
+async function acquireFence(owner, supersedeStale = false) {
   const db = await database();
   return new Promise((resolve, reject) => {
     const transaction = readWrite(db);
@@ -88,7 +139,12 @@ async function acquireFence(owner) {
         abort(transaction, failure, error);
         return;
       }
-      if (current.owner && current.owner !== owner && current.expiresAt > Date.now()) {
+      if (
+        !supersedeStale &&
+        current.owner &&
+        current.owner !== owner &&
+        current.expiresAt > Date.now()
+      ) {
         abort(transaction, failure, new Error("another browser tab holds the durable writer lease"));
         return;
       }
@@ -219,21 +275,46 @@ class WriterLease {
   }
 }
 
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    if (activeLease) {
+      const lease = activeLease;
+      lease.stop();
+      releaseFence(lease).catch(() => {});
+    }
+  });
+}
+
 export async function withExclusiveWriter(action) {
-  const execute = async () => {
-    const lease = new WriterLease(await acquireFence(ownerId()));
+  const execute = async (supersedeStale) => {
+    const lease = new WriterLease(await acquireFence(ownerId(), supersedeStale));
+    activeLease = lease;
     lease.start();
+    let actionError = null;
+    let result;
     try {
-      return await action(lease);
+      result = await action(lease);
+    } catch (error) {
+      actionError = error;
     } finally {
       lease.stop();
-      await releaseFence(lease);
+      if (activeLease === lease) activeLease = null;
+      try {
+        await releaseFence(lease);
+      } catch (releaseError) {
+        if (!actionError) throw releaseError;
+      }
     }
+    if (actionError) throw actionError;
+    return result;
   };
   if (navigator.locks && typeof navigator.locks.request === "function") {
-    return navigator.locks.request(WRITER_LOCK, { mode: "exclusive" }, execute);
+    // Web Locks guarantees no other live tab holds the writer lock, so any
+    // unexpired IndexedDB fence record belonged to a crashed or closed tab and
+    // can be monotonically superseded without a 30-second lockout.
+    return navigator.locks.request(WRITER_LOCK, { mode: "exclusive" }, () => execute(true));
   }
-  return execute();
+  return execute(false);
 }
 
 export async function durableStore(key, value, lease) {
@@ -262,4 +343,30 @@ export async function durableLoad(key) {
       /* The abort event is authoritative. */
     };
   });
+}
+
+export async function loadAllSealedState() {
+  const db = await database();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORAGE_OBJECT_STORE, "readonly");
+    const store = transaction.objectStore(STORAGE_OBJECT_STORE);
+    const shelf = store.get(STORAGE_SHELF);
+    const mutations = store.get(STORAGE_MUTATIONS);
+    const destructive = store.get(STORAGE_DESTRUCTIVE);
+    transaction.oncomplete = () =>
+      resolve({
+        shelf: shelf.result ?? null,
+        mutations: mutations.result ?? null,
+        destructive: destructive.result ?? null,
+      });
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("IndexedDB read transaction aborted"));
+    transaction.onerror = () => {
+      /* The abort event is authoritative. */
+    };
+  });
+}
+
+export function isStorageUnavailable(error) {
+  return Boolean(error && error.code === "IDB_UNAVAILABLE");
 }

@@ -1,25 +1,18 @@
 /*
  * fubix — the browser host.
  *
- * This file does three things: it fetches, it paints, and it moves bytes between
- * the two. It holds no key, parses no protocol object, verifies nothing, and
- * decides nothing. Every one of those happens inside the WebAssembly engine,
- * which is the same Rust that the native client and the service run.
+ * This module owns the DOM and fenced IndexedDB persistence. All cryptography,
+ * canonical CBOR parsing, PoW mining, and protocol state transitions execute in
+ * the Rust/WebAssembly engine inside `worker.js`, off the main UI thread.
  *
- * The engine imports exactly one function from this host — a cryptographic
- * random source — and exports a handful that take and return length-prefixed
- * buffers. That is the whole interface.
- *
- * Constraints this file works under, and why:
- *
- *   - No innerHTML, ever. The page is served with `require-trusted-types-for
- *     'script'`, and §19.3 requires that plain text render as text nodes. Both
- *     point at the same discipline: build DOM, never parse strings into it.
- *   - No third-party origin, no remote font, no analytics (§19.1, NFR-02).
- *   - The URL fragment is scrubbed the instant it is parsed (§10.3, R-URL-01).
- *   - Nothing this host stores is plaintext: the Shelf and exact mutation
- *     journal go to transaction-acknowledged IndexedDB, sealed by the engine.
- *     Recovery Keys are session-memory only.
+ * Security invariants:
+ *   - No innerHTML or inline styles, ever (`require-trusted-types-for 'script'`,
+ *     `style-src 'self'`).
+ *   - No third-party origins, remote fonts, or analytics (§19.1, NFR-02).
+ *   - The URL fragment is scrubbed immediately on parse (§10.3, R-URL-01).
+ *   - Modal DOM is wiped on close so secrets never linger in hidden nodes.
+ *   - Recovery Keys live only in worker memory for the tab session and are
+ *     never written to web storage.
  */
 
 import {
@@ -29,101 +22,141 @@ import {
   durableLoad,
   durableRemove,
   durableStore,
+  isStorageUnavailable,
+  loadAllSealedState,
   withExclusiveWriter,
 } from "./storage.js";
 
-const WASM_URL = "./fubix_web.wasm";
+const WORKER_URL = "./worker.js";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
 const FRAGMENT_PREFIX = "v10/";
-
-/* ------------------------------------------------------------------ engine */
-
-let wasm = null;
-
-/** Linear memory, re-read on every access because a wasm call may grow it. */
-function mem() {
-  return new Uint8Array(wasm.memory.buffer);
-}
+const MAX_FILES = 64;
+const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+const DOWNLOAD_REVOKE_DELAY_MS = 60_000;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: false });
 
-/** Runs `fn(pointer, length)` over a copy of `bytes` inside wasm memory. */
-function withBytes(bytes, fn) {
-  if (bytes.length === 0) return fn(0, 0);
-  const pointer = wasm.fubix_alloc(bytes.length);
-  if (pointer === 0) throw new Error("the engine is out of memory");
-  mem().set(bytes, pointer);
-  try {
-    return fn(pointer, bytes.length);
-  } finally {
-    wasm.fubix_free(pointer, bytes.length);
+/* ----------------------------------------------------------- worker client */
+
+let workerPolicy = null;
+
+function createTrustedWorkerUrl(path) {
+  if (path !== WORKER_URL) {
+    throw new Error("unexpected worker script URL");
+  }
+  if (window.trustedTypes && typeof window.trustedTypes.createPolicy === "function") {
+    workerPolicy ??= window.trustedTypes.createPolicy("fubix-worker", {
+      createScriptURL: (input) => {
+        if (input !== WORKER_URL) {
+          throw new Error("disallowed worker script URL");
+        }
+        return input;
+      },
+    });
+    return workerPolicy.createScriptURL(path);
+  }
+  return path;
+}
+
+class EngineClient {
+  constructor() {
+    this.worker = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.origin = location.origin;
+  }
+
+  ensureWorker() {
+    if (this.worker) return this.worker;
+    const worker = new Worker(createTrustedWorkerUrl(WORKER_URL), { type: "module" });
+    worker.addEventListener("message", (event) => this.onMessage(event.data));
+    worker.addEventListener("error", (event) => {
+      const reason = event?.message || "WebAssembly worker encountered a fatal error";
+      this.resetAfterCrash(new Error(reason));
+    });
+    worker.addEventListener("messageerror", () => {
+      this.resetAfterCrash(new Error("WebAssembly worker message deserialization failed"));
+    });
+    this.worker = worker;
+    return worker;
+  }
+
+  resetAfterCrash(error) {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        /* Ignore termination errors. */
+      }
+      this.worker = null;
+    }
+    const failures = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of failures) {
+      entry.reject(error);
+    }
+  }
+
+  async onMessage(message) {
+    if (!message || typeof message !== "object") return;
+
+    if (message.kind === "durable") {
+      try {
+        await handleDurableRequest(message.op, message.body);
+        this.worker?.postMessage({ kind: "durableReply", reqId: message.reqId, ok: true });
+      } catch (error) {
+        this.worker?.postMessage({
+          kind: "durableReply",
+          reqId: message.reqId,
+          ok: false,
+          error: String(error?.message ?? error),
+        });
+      }
+      return;
+    }
+
+    if (message.kind === "reply") {
+      const entry = this.pending.get(message.id);
+      if (!entry) return;
+      this.pending.delete(message.id);
+      if (message.ok) entry.resolve(message.value);
+      else entry.reject(new Error(message.error ?? "engine call failed"));
+    }
+  }
+
+  call(method, params = {}, transfer = []) {
+    const worker = this.ensureWorker();
+    return new Promise((resolve, reject) => {
+      const id = this.nextId;
+      this.nextId += 1;
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ kind: "call", id, method, params }, transfer);
+    });
+  }
+
+  async init() {
+    return this.call("init", { origin: this.origin, nowSecs: now() });
   }
 }
 
-const withText = (text, fn) => withBytes(encoder.encode(text), fn);
-
-/** Copies and frees a `[u32 length][payload]` buffer returned by the engine. */
-function takeBuffer(pointer) {
-  if (pointer === 0) return null;
-  const view = new DataView(wasm.memory.buffer);
-  const length = view.getUint32(pointer, true);
-  const payload = mem().slice(pointer + 4, pointer + 4 + length);
-  wasm.fubix_free(pointer, length + 4);
-  return payload;
-}
-
-const takeText = (pointer) => {
-  const bytes = takeBuffer(pointer);
-  return bytes === null ? null : decoder.decode(bytes);
-};
-
-const takeJson = (pointer) => {
-  const text = takeText(pointer);
-  return text === null ? null : JSON.parse(text);
-};
-
-async function loadEngine() {
-  const imports = {
-    fubix: {
-      /*
-       * The engine's only import. Assumption A-03 — that the Recovery Key
-       * carries 256 CSPRNG bits — rests entirely on this function, so it is
-       * `crypto.getRandomValues` and nothing else. If it is unavailable the
-       * engine is told, and it refuses to create keys rather than inventing
-       * them.
-       */
-      host_random(pointer, length) {
-        try {
-          crypto.getRandomValues(new Uint8Array(wasm.memory.buffer, pointer, length));
-          return 0;
-        } catch {
-          return 1;
-        }
-      },
-    },
-  };
-
-  const response = await fetch(WASM_URL, { cache: "no-store" });
-  const module = await WebAssembly.instantiate(await response.arrayBuffer(), imports);
-  wasm = module.instance.exports;
-}
+const engine = new EngineClient();
 
 /* ------------------------------------------------------------------- state */
 
 const state = {
-  engine: 0,
   route: "new",
   link: null,
   drop: null,
   shelf: null,
   identity: null,
   busy: false,
+  storageDegraded: false,
   mode: "edit",
-  files: [{ name: "paste.txt", kind: 0, label: "", text: "" }],
+  files: [{ name: "paste.txt", kind: 0, label: "", text: "", bytes: null }],
   active: 0,
   title: "",
   ttlDays: 30,
+  attribution: 0,
   editingLink: null,
   editingDrop: null,
   fileViews: Object.create(null),
@@ -132,153 +165,104 @@ const state = {
 };
 
 let activeWriter = null;
+let queuedLink = null;
+let previouslyFocused = null;
+let sheetDismissible = true;
 
 const now = () => Math.floor(Date.now() / 1000);
 
-function syncClock() {
-  wasm.fubix_engine_set_time(state.engine, BigInt(now()));
-}
+/* ---------------------------------------------------- durable host bridge */
 
-/* ------------------------------------------------- driving one operation */
-
-/**
- * Runs an engine operation to completion, performing the requests it asks for.
- *
- * The engine is a state machine: each poll either hands back a request or the
- * result. This loop is the entire network stack of the browser client.
- */
-async function run(startOperation) {
-  syncClock();
-  const operation = startOperation();
-  if (operation === 0) {
-    const message = takeText(wasm.fubix_take_error()) ?? "the engine refused the request";
-    throw new Error(message);
+async function handleDurableRequest(op, body) {
+  if (!activeWriter) {
+    throw new Error("protocol operation has no durable writer lease");
   }
-
-  try {
-    for (let step = 0; step < 100000; step += 1) {
-      const reply = takeJson(wasm.fubix_op_poll(state.engine, operation));
-      if (!reply) throw new Error("the engine returned nothing");
-      if (reply.state === "done") return reply;
-      if (reply.state === "error") throw new Error(reply.message);
-
-      // Renew the fence immediately before any local or remote transmission.
-      // The periodic heartbeat prevents long network waits from expiring it;
-      // this explicit check prevents a writer already fenced out from sending.
-      if (!activeWriter) throw new Error("protocol operation has no durable writer lease");
+  switch (op) {
+    case "assertActive":
       await activeWriter.assertActive();
-
-      /*
-       * The engine hands out a batch of independent requests. Performing them
-       * together is what makes a Shelf recovery — thousands of probes — finish
-       * in a browser rather than a minute later.
-       */
-      await Promise.all(
-        reply.requests.map(async (item) => {
-          if (item.path === "fubix-local:durable-shelf") {
-            await durableStore(STORAGE_SHELF, item.body, activeWriter);
-            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
-            return;
-          }
-          if (item.path === "fubix-local:durable-mutations") {
-            await durableStore(STORAGE_MUTATIONS, item.body, activeWriter);
-            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
-            return;
-          }
-          if (item.path === "fubix-local:clear-mutations") {
-            await durableRemove(STORAGE_MUTATIONS, activeWriter);
-            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
-            return;
-          }
-          if (item.path === "fubix-local:durable-destructive") {
-            await durableStore(STORAGE_DESTRUCTIVE, item.body, activeWriter);
-            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
-            return;
-          }
-          if (item.path === "fubix-local:clear-destructive") {
-            await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
-            wasm.fubix_op_respond(operation, item.id, 1, 0, 0);
-            return;
-          }
-          const outcome = await request(item.path, base64urlDecode(item.body));
-          withBytes(outcome.body, (pointer, length) =>
-            wasm.fubix_op_respond(operation, item.id, outcome.status, pointer, length),
-          );
-        }),
-      );
-    }
-    throw new Error("the operation did not finish");
-  } finally {
-    wasm.fubix_op_free(operation);
+      return;
+    case "fubix-local:durable-shelf":
+      await durableStore(STORAGE_SHELF, body, activeWriter);
+      return;
+    case "fubix-local:durable-mutations":
+      await durableStore(STORAGE_MUTATIONS, body, activeWriter);
+      return;
+    case "fubix-local:clear-mutations":
+      await durableRemove(STORAGE_MUTATIONS, activeWriter);
+      return;
+    case "fubix-local:durable-destructive":
+      await durableStore(STORAGE_DESTRUCTIVE, body, activeWriter);
+      return;
+    case "fubix-local:clear-destructive":
+      await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
+      return;
+    default:
+      throw new Error(`unknown durable host operation: ${op}`);
   }
 }
 
-/** Performs one padded request. */
-async function request(path, body) {
-  try {
-    const response = await fetch(path, {
-      method: "POST",
-      headers: { "content-type": "application/octet-stream" },
-      body,
-      cache: "no-store",
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      redirect: "error",
-    });
-    if (!response.ok) return { status: response.status, body: new Uint8Array(0) };
-    return { status: 1, body: new Uint8Array(await response.arrayBuffer()) };
-  } catch {
-    return { status: 2, body: new Uint8Array(0) };
-  }
-}
-
-function base64urlDecode(text) {
-  const padded = text.replace(/-/g, "+").replace(/_/g, "/");
-  const binary = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
+async function runOp(op, args = {}, { requireLease = true } = {}) {
+  return engine.call("runOp", {
+    nowSecs: now(),
+    op,
+    args,
+    requireLease,
+  });
 }
 
 function base64urlEncode(bytes) {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /* ------------------------------------------------------------ persistence */
 
-/**
- * IndexedDB holds ciphertext and nothing else.  A host acknowledgement is sent
- * back to the engine only from the transaction's `complete` event; queuing an
- * IDB request or resolving an earlier callback is not the durability boundary.
- *
- * §9 is clear that a root-enabled device is the highest-consequence persistence
- * level, so remembering the Recovery Key is off by default and the consequence
- * is stated where the choice is made. Sealing the Shelf does not defend against
- * code this origin serves — §5.1.3 — and is still worth doing for every other
- * way a browser leaks.
- */
 async function loadWithLegacyFallback(key) {
   const stored = await durableLoad(key);
-  if (stored !== null) return stored;
+  if (stored !== null) {
+    // Ensure any stale legacy mirror is purged so clear-device cannot resurrect it.
+    if (localStorage.getItem(key) !== null) {
+      localStorage.removeItem(key);
+    }
+    return stored;
+  }
   const legacy = localStorage.getItem(key);
-  if (legacy !== null) await durableStore(key, legacy, activeWriter);
+  if (legacy !== null) {
+    await durableStore(key, legacy, activeWriter);
+    localStorage.removeItem(key);
+  }
   return legacy;
 }
 
+async function readExistingSealedWithoutMutating() {
+  let stored = { shelf: null, mutations: null, destructive: null };
+  try {
+    stored = await loadAllSealedState();
+  } catch (error) {
+    if (!isStorageUnavailable(error)) throw error;
+  }
+  return {
+    shelf: stored.shelf ?? localStorage.getItem(STORAGE_SHELF),
+    mutations: stored.mutations ?? localStorage.getItem(STORAGE_MUTATIONS),
+    destructive: stored.destructive ?? localStorage.getItem(STORAGE_DESTRUCTIVE),
+  };
+}
+
 async function persistShelf() {
-  const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
-  if (sealed) await durableStore(STORAGE_SHELF, base64urlEncode(sealed), activeWriter);
+  if (!activeWriter) return;
+  const sealed = await engine.call("shelfExport");
+  if (sealed) {
+    await durableStore(STORAGE_SHELF, base64urlEncode(sealed), activeWriter);
+  }
 }
 
 async function restoreShelf() {
   const stored = await loadWithLegacyFallback(STORAGE_SHELF);
   if (stored) {
-    const bytes = base64urlDecode(stored);
-    const result = withBytes(bytes, (pointer, length) =>
-      takeJson(wasm.fubix_shelf_import(state.engine, pointer, length)),
-    );
+    const result = await engine.call("shelfImport", { base64url: stored });
     if (result && result.state === "error") {
       /* §6.2.19: abort the writer so later code cannot replace the ciphertext. */
       throw new Error("Stored Shelf state did not decrypt. It has been left untouched.");
@@ -286,10 +270,7 @@ async function restoreShelf() {
   }
   const pending = await loadWithLegacyFallback(STORAGE_MUTATIONS);
   if (pending) {
-    const mutationBytes = base64urlDecode(pending);
-    const mutationResult = withBytes(mutationBytes, (pointer, length) =>
-      takeJson(wasm.fubix_mutations_import(state.engine, pointer, length)),
-    );
+    const mutationResult = await engine.call("mutationsImport", { base64url: pending });
     if (mutationResult && mutationResult.state === "error") {
       throw new Error(
         "Stored mutation recovery state did not decrypt. It has been left untouched.",
@@ -298,15 +279,28 @@ async function restoreShelf() {
   }
   const destructive = await durableLoad(STORAGE_DESTRUCTIVE);
   if (destructive) {
-    const destructiveBytes = base64urlDecode(destructive);
-    const result = withBytes(destructiveBytes, (pointer, length) =>
-      takeJson(wasm.fubix_destructive_import(state.engine, pointer, length)),
-    );
+    const result = await engine.call("destructiveImport", { base64url: destructive });
     if (result && result.state === "error") {
       throw new Error(
         "Stored destructive recovery state did not decrypt. It has been left untouched.",
       );
     }
+  }
+}
+
+async function clearAllLocalStorageKeys() {
+  if (activeWriter) {
+    await durableRemove(STORAGE_SHELF, activeWriter);
+    await durableRemove(STORAGE_MUTATIONS, activeWriter);
+    await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
+  }
+  for (const key of [
+    LEGACY_PLAINTEXT_KEY,
+    STORAGE_SHELF,
+    STORAGE_MUTATIONS,
+    STORAGE_DESTRUCTIVE,
+  ]) {
+    localStorage.removeItem(key);
   }
 }
 
@@ -325,6 +319,19 @@ const clear = (node) => {
   return node;
 };
 
+function setBackgroundInert(inert) {
+  for (const id of ["bar", "main", "honesty"]) {
+    const node = byId(id);
+    if (node) node.inert = inert;
+  }
+}
+
+function focusableIn(container) {
+  return [...container.querySelectorAll(
+    'button:not([disabled]):not([hidden]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )].filter((node) => node.offsetParent !== null);
+}
+
 function toast(message, kind) {
   const node = byId("toast");
   node.textContent = message;
@@ -336,26 +343,39 @@ function toast(message, kind) {
   }, kind === "error" ? 9000 : 5000);
 }
 
-let sheetDismissible = true;
-
 function sheet(title, build, kind = "neutral", dismissible = true) {
+  if (byId("overlay").hidden) {
+    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   sheetDismissible = dismissible;
   byId("sheet-title").textContent = title;
   byId("sheet").dataset.kind = kind;
   byId("sheet-close").hidden = !dismissible;
   const body = clear(byId("sheet-body"));
   build(body);
+  setBackgroundInert(true);
   byId("overlay").hidden = false;
-  queueMicrotask(() => body.querySelector("button, input, textarea, select")?.focus());
+  queueMicrotask(() => {
+    const first = focusableIn(byId("sheet"))[0];
+    first?.focus();
+  });
 }
 
-const closeSheet = (force = false) => {
+function closeSheet(force = false) {
   if (!sheetDismissible && force !== true) return;
   sheetDismissible = true;
   byId("overlay").hidden = true;
   byId("sheet").dataset.kind = "neutral";
   byId("sheet-close").hidden = false;
-};
+  // Always wipe modal DOM on close so Recovery Keys and capability links never
+  // remain in hidden DOM nodes after dismissal.
+  clear(byId("sheet-body"));
+  setBackgroundInert(false);
+  if (previouslyFocused && previouslyFocused.isConnected) {
+    previouslyFocused.focus();
+  }
+  previouslyFocused = null;
+}
 
 function field(parent, label, value, className) {
   const wrap = el("label", "field");
@@ -403,13 +423,9 @@ function trustBanner() {
 /* --------------------------------------------------------------- markdown */
 
 /**
- * A deliberately small Markdown renderer.
- *
- * §19.3 requires a strict sanitiser with remote media blocked by default. The
- * strictest sanitiser is one that never constructs HTML: this builds DOM nodes
- * for a fixed set of constructs and drops everything else into text. Images are
- * not rendered at all, because an image is a request to a third party, and links
- * are rendered only for schemes that cannot execute.
+ * Strict DOM-only Markdown renderer (§19.3). Builds DOM nodes directly for a
+ * small fixed subset of Markdown, never constructs HTML, blocks remote images,
+ * and uses an O(N) linear inline scanner to prevent backtracking ReDoS.
  */
 function renderMarkdown(source, into) {
   const lines = source.split("\n");
@@ -461,26 +477,91 @@ function renderMarkdown(source, into) {
   }
 }
 
-/** Inline code and safe links. Everything else stays text. */
+/** O(N) linear scanner for inline code and safe http(s) links. */
 function inline(source, into) {
-  const pattern = /`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
-  let cursor = 0;
-  let match = pattern.exec(source);
-  while (match) {
-    if (match.index > cursor) into.appendChild(document.createTextNode(source.slice(cursor, match.index)));
-    if (match[1] !== undefined) {
-      into.appendChild(el("code", null, match[1]));
-    } else {
-      const anchor = el("a", null, match[2]);
-      anchor.href = match[3];
-      anchor.rel = "noopener noreferrer nofollow";
-      anchor.target = "_blank";
-      into.appendChild(anchor);
+  let plainStart = 0;
+  let i = 0;
+
+  const flushPlain = (end) => {
+    if (end > plainStart) {
+      into.appendChild(document.createTextNode(source.slice(plainStart, end)));
     }
-    cursor = match.index + match[0].length;
-    match = pattern.exec(source);
+  };
+
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "`") {
+      const close = source.indexOf("`", i + 1);
+      if (close > i + 1) {
+        flushPlain(i);
+        into.appendChild(el("code", null, source.slice(i + 1, close)));
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      const closeBracket = source.indexOf("]", i + 1);
+      if (
+        closeBracket > i + 1 &&
+        source[closeBracket + 1] === "(" &&
+        source.indexOf("[", i + 1) === -1 ||
+        (closeBracket > i + 1 &&
+          source[closeBracket + 1] === "(" &&
+          source.indexOf("[", i + 1) > closeBracket)
+      ) {
+        const closeParen = source.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const label = source.slice(i + 1, closeBracket);
+          const rawUrl = source.slice(closeBracket + 2, closeParen);
+          const parsed = parseSafeHttpUrl(rawUrl);
+          if (parsed && !/\s/.test(rawUrl)) {
+            flushPlain(i);
+            const anchor = el("a", null, label);
+            anchor.href = parsed.href;
+            anchor.rel = "noopener noreferrer nofollow";
+            anchor.target = "_blank";
+            into.appendChild(anchor);
+            const spoofedHost = detectSpoofedLinkHost(label, parsed);
+            if (spoofedHost) {
+              into.appendChild(el("span", "link-host-warn", ` [→ ${parsed.host}]`));
+            }
+            i = closeParen + 1;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
   }
-  if (cursor < source.length) into.appendChild(document.createTextNode(source.slice(cursor)));
+  flushPlain(source.length);
+}
+
+function parseSafeHttpUrl(raw) {
+  if (!raw.startsWith("http://") && !raw.startsWith("https://")) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function detectSpoofedLinkHost(label, targetUrl) {
+  const trimmed = label.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const claimed = new URL(trimmed);
+    return claimed.host.toLowerCase() !== targetUrl.host.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 /* ------------------------------------------------------------------ paint */
@@ -488,6 +569,10 @@ function inline(source, into) {
 function paint() {
   const main = clear(byId("main"));
   main.className = `route-${state.route}`;
+  main.setAttribute("aria-busy", String(state.busy));
+  const activity = byId("status-activity");
+  if (activity) activity.hidden = !state.busy;
+
   byId("bar").hidden = false;
   for (const route of ["new", "shelf"]) {
     const tab = byId(`nav-${route}`);
@@ -504,7 +589,9 @@ function paint() {
 
 function paintIdentity() {
   const node = byId("identity-button");
-  const profile = state.identity?.profile ?? "ephemeral";
+  const profile = state.storageDegraded
+    ? "ephemeral (storage blocked)"
+    : (state.identity?.profile ?? "ephemeral");
   byId("status-profile").textContent = `${profile} shelf`;
   if (!state.identity || !state.identity.present) {
     node.hidden = false;
@@ -519,6 +606,15 @@ function paintIdentity() {
 
 /* --- editor -------------------------------------------------------------- */
 
+const fileByteLength = (file) =>
+  file.bytes instanceof Uint8Array ? file.bytes.length : encoder.encode(file.text ?? "").length;
+
+const totalBytes = () =>
+  state.files.reduce((sum, file) => sum + fileByteLength(file), 0);
+
+const fileHasContent = (file) =>
+  file.bytes instanceof Uint8Array ? file.bytes.length > 0 : (file.text ?? "").trim() !== "";
+
 function editorView() {
   const frame = el("div", "frame editor-frame");
 
@@ -528,6 +624,7 @@ function editorView() {
   );
   const title = el("input", "title-input");
   title.type = "text";
+  title.maxLength = 256;
   title.placeholder = "title (optional, never leaves this device unencrypted)";
   title.value = state.title;
   title.addEventListener("input", () => {
@@ -538,7 +635,7 @@ function editorView() {
     el(
       "span",
       "meta",
-      `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${totalBytes()} b`,
+      `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${formatBytes(totalBytes())}`,
     ),
   );
   frame.appendChild(head);
@@ -549,9 +646,6 @@ function editorView() {
   frame.appendChild(editorFoot());
   return frame;
 }
-
-const totalBytes = () =>
-  state.files.reduce((sum, file) => sum + encoder.encode(file.text).length, 0);
 
 let draggedFileIndex = null;
 
@@ -587,6 +681,7 @@ const syntaxValue = (file) => {
 };
 
 function setFileSyntax(file, value) {
+  if (file.kind === 3) return;
   if (value === "plain text") Object.assign(file, { kind: 0, label: "" });
   else if (value === "markdown") Object.assign(file, { kind: 1, label: "" });
   else Object.assign(file, { kind: 2, label: value });
@@ -596,8 +691,10 @@ function commitFileRename(index, value) {
   const file = state.files[index];
   if (!file) return;
   file.name = value.trim() || `file${index + 1}.txt`;
-  const detected = syntaxForName(file.name);
-  if (detected) Object.assign(file, detected);
+  if (file.kind !== 3) {
+    const detected = syntaxForName(file.name);
+    if (detected) Object.assign(file, detected);
+  }
   state.renamingFile = null;
   if (file.kind !== 1) state.mode = "edit";
   paint();
@@ -605,6 +702,8 @@ function commitFileRename(index, value) {
 
 function fileTabs() {
   const bar = el("div", "files");
+  bar.setAttribute("role", "tablist");
+  bar.setAttribute("aria-label", "Files in this Drop");
   state.files.forEach((file, index) => {
     const tab = el("div", "file");
     tab.setAttribute("role", "tab");
@@ -636,7 +735,7 @@ function fileTabs() {
     tab.addEventListener("auxclick", (event) => {
       if (event.button !== 1) return;
       event.preventDefault();
-      if (file.text.trim() === "") removeEditorFile(index);
+      if (!fileHasContent(file)) removeEditorFile(index);
       else confirmFileRemoval(index);
     });
     if (state.renamingFile === index) {
@@ -672,7 +771,7 @@ function fileTabs() {
       const name = el("button", "file-name", file.name);
       name.type = "button";
       name.title = "click the active tab again to rename";
-      if (file.text.trim() !== "") name.appendChild(el("span", "file-dirty", "•"));
+      if (fileHasContent(file)) name.appendChild(el("span", "file-dirty", "•"));
       name.addEventListener("click", () => {
         if (state.active === index) state.renamingFile = index;
         else {
@@ -688,7 +787,7 @@ function fileTabs() {
     close.setAttribute("aria-label", `close ${file.name}`);
     close.addEventListener("click", (event) => {
       event.stopPropagation();
-      if (file.text.trim() === "") removeEditorFile(index);
+      if (!fileHasContent(file)) removeEditorFile(index);
       else confirmFileRemoval(index);
     });
     tab.appendChild(close);
@@ -696,8 +795,20 @@ function fileTabs() {
   });
   const add = el("button", "file-add", "+");
   add.type = "button";
+  add.title = "add a blank text tab";
+  add.setAttribute("aria-label", "add a blank text file");
   add.addEventListener("click", () => {
-    state.files.push({ name: `file${state.files.length + 1}.txt`, kind: 0, label: "", text: "" });
+    if (state.files.length >= MAX_FILES) {
+      toast(`A Drop may contain at most ${MAX_FILES} files.`, "error");
+      return;
+    }
+    state.files.push({
+      name: `file${state.files.length + 1}.txt`,
+      kind: 0,
+      label: "",
+      text: "",
+      bytes: null,
+    });
     state.active = state.files.length - 1;
     state.renamingFile = null;
     paint();
@@ -724,33 +835,53 @@ function editorBar() {
 
   bar.appendChild(el("span", "control-label", "treated as"));
 
-  const kind = el("select");
-  kind.setAttribute("aria-label", "how this file is treated");
-  const syntaxOptions = [
-    "plain text",
-    "markdown",
-    "python",
-    "rust",
-    "lua",
-    "javascript",
-    "shell",
-    "json",
-    "diff",
-  ];
-  const currentSyntax = syntaxValue(file);
-  if (!syntaxOptions.includes(currentSyntax)) syntaxOptions.push(currentSyntax);
-  for (const value of syntaxOptions) {
-    const option = el("option", null, value);
-    option.value = value;
-    if (currentSyntax === value) option.selected = true;
-    kind.appendChild(option);
+  if (file.kind === 3) {
+    bar.appendChild(badge(`binary · ${file.label || "application/octet-stream"}`, "neutral"));
+  } else {
+    const kind = el("select");
+    kind.setAttribute("aria-label", "how this file is treated");
+    const syntaxOptions = [
+      "plain text",
+      "markdown",
+      "python",
+      "rust",
+      "lua",
+      "javascript",
+      "shell",
+      "json",
+      "diff",
+    ];
+    const currentSyntax = syntaxValue(file);
+    if (!syntaxOptions.includes(currentSyntax)) syntaxOptions.push(currentSyntax);
+    for (const value of syntaxOptions) {
+      const option = el("option", null, value);
+      option.value = value;
+      if (currentSyntax === value) option.selected = true;
+      kind.appendChild(option);
+    }
+    kind.addEventListener("change", () => {
+      setFileSyntax(file, kind.value);
+      if (file.kind !== 1) state.mode = "edit";
+      paint();
+    });
+    bar.appendChild(kind);
   }
-  kind.addEventListener("change", () => {
-    setFileSyntax(file, kind.value);
-    if (file.kind !== 1) state.mode = "edit";
-    paint();
+
+  const filePicker = el("input", "sr-only");
+  filePicker.type = "file";
+  filePicker.multiple = true;
+  filePicker.setAttribute("aria-label", "Attach local files");
+  filePicker.addEventListener("change", () => {
+    const selected = filePicker.files;
+    if (selected && selected.length > 0) {
+      acceptDroppedFiles(selected).catch((error) => {
+        toast(String(error.message ?? error), "error");
+      });
+    }
+    filePicker.value = "";
   });
-  bar.appendChild(kind);
+  bar.appendChild(filePicker);
+  button(bar, "[ attach file ]", () => filePicker.click(), "action-quiet");
 
   if (!state.editingLink) {
     bar.appendChild(el("span", "control-label", "lives for"));
@@ -766,6 +897,24 @@ function editorBar() {
       state.ttlDays = Number(ttl.value);
     });
     bar.appendChild(ttl);
+
+    bar.appendChild(el("span", "control-label", "attribution"));
+    const attribution = el("select");
+    attribution.setAttribute("aria-label", "revision attribution mode");
+    for (const [value, label] of [
+      [0, "audit"],
+      [1, "group-ambiguous"],
+      [2, "unattributed"],
+    ]) {
+      const option = el("option", null, label);
+      option.value = String(value);
+      if (state.attribution === value) option.selected = true;
+      attribution.appendChild(option);
+    }
+    attribution.addEventListener("change", () => {
+      state.attribution = Number(attribution.value);
+    });
+    bar.appendChild(attribution);
     bar.appendChild(el("span", "service-clock", "service-enforced wall clock"));
   }
 
@@ -787,20 +936,56 @@ function editorBar() {
   return bar;
 }
 
+function renderPreviewInto(container, file) {
+  clear(container);
+  if ((file.text ?? "").trim() === "") {
+    container.appendChild(el("p", "empty", "nothing to preview yet"));
+  } else if (file.kind === 1) {
+    renderMarkdown(file.text, container);
+  } else {
+    container.appendChild(el("pre", null, file.text));
+  }
+}
+
 function panes() {
   const wrap = el("div", "panes");
   const file = state.files[state.active];
 
+  if (file.kind === 3) {
+    const card = el("div", "binary-card");
+    card.appendChild(badge("binary attachment", "neutral"));
+    card.appendChild(el("strong", null, file.name));
+    card.appendChild(
+      el(
+        "p",
+        null,
+        `${file.label || "application/octet-stream"} · ${formatBytes(fileByteLength(file))}`,
+      ),
+    );
+    card.appendChild(
+      el(
+        "p",
+        null,
+        "Stored and encrypted end-to-end as opaque bytes. Never executed or rendered by the browser.",
+      ),
+    );
+    wrap.appendChild(card);
+    return wrap;
+  }
+
+  let livePreviewNode = null;
+  let previewScheduled = false;
+
   if (state.mode !== "preview") {
     const pane = el("div", "pane");
-    const lines = Math.max(1, file.text.split("\n").length);
+    const lines = Math.max(1, (file.text ?? "").split("\n").length);
     pane.appendChild(
       el("div", "gutter", Array.from({ length: lines }, (_, index) => index + 1).join("\n")),
     );
     const area = el("textarea", "body");
-    area.value = file.text;
+    area.value = file.text ?? "";
     area.spellcheck = false;
-    area.placeholder = "paste or type. nothing has left this device yet.";
+    area.placeholder = "paste or type. nothing has left this device yet. (Esc exits editor focus)";
     area.setAttribute("aria-label", "content");
     area.addEventListener("input", () => {
       file.text = area.value;
@@ -808,17 +993,32 @@ function panes() {
       const count = Math.max(1, file.text.split("\n").length);
       gutter.textContent = Array.from({ length: count }, (_, index) => index + 1).join("\n");
       const stats = byId("main").querySelector(".editor-count");
-      if (stats) stats.textContent = `${encoder.encode(file.text).length} b · ${count} lines`;
+      if (stats) stats.textContent = `${formatBytes(fileByteLength(file))} · ${count} lines`;
       const meta = byId("main").querySelector(".frame-head .meta");
       if (meta) {
-        meta.textContent = `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${totalBytes()} b`;
+        meta.textContent = `${state.files.length} ${state.files.length === 1 ? "file" : "files"} · ${formatBytes(totalBytes())}`;
+      }
+      if (livePreviewNode && !previewScheduled) {
+        previewScheduled = true;
+        requestAnimationFrame(() => {
+          previewScheduled = false;
+          if (livePreviewNode && livePreviewNode.isConnected) {
+            renderPreviewInto(livePreviewNode, file);
+          }
+        });
       }
     });
     area.addEventListener("scroll", () => {
       pane.firstChild.scrollTop = area.scrollTop;
     });
     area.addEventListener("keydown", (event) => {
-      if (event.key !== "Tab") return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        area.blur();
+        byId("main").querySelector(".frame-foot .action-primary")?.focus();
+        return;
+      }
+      if (event.key !== "Tab" || event.shiftKey) return;
       event.preventDefault();
       const start = area.selectionStart;
       const end = area.selectionEnd;
@@ -833,13 +1033,8 @@ function panes() {
     const pane = el("div", "pane preview-pane");
     pane.appendChild(trustBanner());
     const preview = el("div", "preview");
-    if (file.text.trim() === "") {
-      preview.appendChild(el("p", "empty", "nothing to preview yet"));
-    } else if (file.kind === 1) {
-      renderMarkdown(file.text, preview);
-    } else {
-      preview.appendChild(el("pre", null, file.text));
-    }
+    livePreviewNode = preview;
+    renderPreviewInto(preview, file);
     pane.appendChild(preview);
     wrap.appendChild(pane);
   }
@@ -864,13 +1059,11 @@ function editorFoot() {
   );
   foot.appendChild(el("span", "spacer"));
   foot.appendChild(el("span", "encryption-note", "encrypted here · plaintext is never sent"));
-  foot.appendChild(
-    el(
-      "span",
-      "editor-count",
-      `${encoder.encode(file.text).length} b · ${Math.max(1, file.text.split("\n").length)} lines`,
-    ),
-  );
+  const statText =
+    file.kind === 3
+      ? `${formatBytes(fileByteLength(file))} · binary`
+      : `${formatBytes(fileByteLength(file))} · ${Math.max(1, (file.text ?? "").split("\n").length)} lines`;
+  foot.appendChild(el("span", "editor-count", statText));
   const shortcut = el("span", "shortcut");
   shortcut.appendChild(el("kbd", null, navigator.platform.includes("Mac") ? "cmd" : "ctrl"));
   shortcut.appendChild(document.createTextNode(" + "));
@@ -882,7 +1075,7 @@ function editorFoot() {
 
 function removeEditorFile(index) {
   if (state.files.length === 1) {
-    state.files[0] = { name: "paste.txt", kind: 0, label: "", text: "" };
+    state.files[0] = { name: "paste.txt", kind: 0, label: "", text: "", bytes: null };
     state.active = 0;
   } else {
     state.files.splice(index, 1);
@@ -913,6 +1106,14 @@ function confirmFileRemoval(index) {
 
 /* --- drop ---------------------------------------------------------------- */
 
+function isMarkdownFile(file) {
+  return file.mediaKind ? file.mediaKind === "markdown" : file.kind === "markdown";
+}
+
+function isBinaryFile(file) {
+  return file.mediaKind ? file.mediaKind === "binary" : file.text === null;
+}
+
 function dropView() {
   const drop = state.drop;
   const frame = el("div", "frame drop-frame");
@@ -920,7 +1121,8 @@ function dropView() {
   const head = el("header", "drop-head");
   const heading = el("div", "drop-heading");
   const eyebrow = el("div", "drop-eyebrow");
-  eyebrow.appendChild(badge(drop.tier, drop.tier === "root" ? "accent" : "neutral"));
+  const accentTier = drop.tier === "root" || drop.tier === "control";
+  eyebrow.appendChild(badge(drop.tier, accentTier ? "accent" : "neutral"));
   if (drop.forked) eyebrow.appendChild(badge("forked", "warn"));
   eyebrow.appendChild(el("span", "scope", `scope ${drop.scope.slice(0, 12)}`));
   heading.appendChild(eyebrow);
@@ -934,8 +1136,10 @@ function dropView() {
 
   const actions = el("div", "drop-actions");
   button(actions, "[ share ]", () => shareSheet(drop), "action-primary");
-  if (drop.rights.includes("edit") && drop.files.every((file) => file.text !== null)) {
-    button(actions, "[ new revision ]", () => beginEdit(drop));
+  if (drop.rights.includes("edit")) {
+    button(actions, "[ new revision ]", () => {
+      beginEdit(drop).catch((error) => toast(String(error.message ?? error), "error"));
+    });
   }
   if (drop.rights.includes("delegate")) {
     button(actions, "[ install grant ]", () => installGrantSheet(drop));
@@ -960,18 +1164,21 @@ function dropView() {
   const grid = el("div", "drop-grid");
   const files = el("div", "drop-files");
   drop.files.forEach((file, index) => {
+    const markdown = isMarkdownFile(file);
+    const binary = isBinaryFile(file);
     const key = `${drop.scope}:${index}`;
-    const view = state.fileViews[key] ?? (file.kind === "markdown" ? "rendered" : "source");
+    const view = state.fileViews[key] ?? (markdown ? "rendered" : "source");
     const card = el("article", "file-panel");
     const fileHead = el("header", "file-panel-head");
     const identity = el("div", "file-identity");
     identity.appendChild(el("h2", "file-panel-title", file.name));
-    identity.appendChild(
-      el("span", "meta", `${file.kind} · ${file.bytes} b · ${file.lines} lines`),
-    );
+    const kindMeta = binary
+      ? `${file.kind} · ${formatBytes(file.bytes)}`
+      : `${file.kind} · ${formatBytes(file.bytes)} · ${file.lines} lines`;
+    identity.appendChild(el("span", "meta", kindMeta));
     fileHead.appendChild(identity);
     const fileActions = el("div", "file-actions");
-    if (file.kind === "markdown" && file.text !== null) {
+    if (markdown && file.text !== null) {
       for (const option of ["rendered", "source"]) {
         const toggle = el("button", "file-view", option);
         toggle.type = "button";
@@ -985,22 +1192,34 @@ function dropView() {
     }
     if (file.text !== null) {
       button(fileActions, "[ copy ]", () => copy(file.text), "action-quiet");
-      button(fileActions, "[ download ]", () => downloadText(file.name, file.text), "action-quiet");
     }
+    button(
+      fileActions,
+      "[ download ]",
+      () => {
+        downloadDropFile(index, file).catch((error) =>
+          toast(String(error.message ?? error), "error"),
+        );
+      },
+      "action-quiet",
+    );
     fileHead.appendChild(fileActions);
     card.appendChild(fileHead);
     card.appendChild(trustBanner());
 
     const body = el("div", "read");
-    if (file.text === null) {
-      body.appendChild(
+    if (binary || file.text === null) {
+      const box = el("div", "binary-card");
+      box.appendChild(badge("binary attachment", "neutral"));
+      box.appendChild(
         el(
-          "span",
-          "warn",
-          "This browser build cannot render or export this non-text file.",
+          "p",
+          null,
+          `${file.label || file.kind} · ${formatBytes(file.bytes)}. Never executed or rendered inline; use [ download ] to save the exact bytes.`,
         ),
       );
-    } else if (file.kind === "markdown" && view === "rendered") {
+      body.appendChild(box);
+    } else if (markdown && view === "rendered") {
       const preview = el("div", "preview");
       renderMarkdown(file.text, preview);
       body.appendChild(preview);
@@ -1046,6 +1265,20 @@ function dropView() {
   }
   frame.appendChild(foot);
   return frame;
+}
+
+async function downloadDropFile(index, file) {
+  const bytes = await engine.call("dropFileBytes", { index });
+  if (bytes instanceof Uint8Array) {
+    const mime = file.text !== null ? "text/plain;charset=utf-8" : "application/octet-stream";
+    downloadBytes(file.name, bytes, mime);
+    return;
+  }
+  if (file.text !== null) {
+    downloadText(file.name, file.text);
+    return;
+  }
+  throw new Error("The raw bytes for this attachment are no longer loaded; reopen the Drop.");
 }
 
 function timeline(drop) {
@@ -1101,14 +1334,6 @@ function sigilNode(revision) {
   return grid;
 }
 
-function capabilityInfo(link) {
-  if (!link) return null;
-  const info = withText(link, (pointer, length) =>
-    takeJson(wasm.fubix_capability_json(state.engine, pointer, length)),
-  );
-  return info && info.state === "error" ? null : info;
-}
-
 /* --- shelf --------------------------------------------------------------- */
 
 function shelfView() {
@@ -1139,6 +1364,16 @@ function shelfView() {
       if (state.identity?.present) {
         button(actions, "[ recover ]", () => recoverShelf());
         button(actions, "[ export sealed Shelf ]", () => exportShelf());
+        const backupPicker = el("input", "sr-only");
+        backupPicker.type = "file";
+        backupPicker.setAttribute("aria-label", "Import sealed Shelf backup file");
+        backupPicker.addEventListener("change", () => {
+          const chosen = backupPicker.files?.[0];
+          if (chosen) importShelfBackupFile(chosen);
+          backupPicker.value = "";
+        });
+        actions.appendChild(backupPicker);
+        button(actions, "[ import sealed Shelf ]", () => backupPicker.click());
       } else {
         button(actions, "[ create Recovery Key ]", () => identitySheet(), "action-primary");
       }
@@ -1213,7 +1448,8 @@ function shelfEntry(entry) {
   title.type = "button";
   title.addEventListener("click", () => openLink(href));
   row.appendChild(title);
-  row.appendChild(badge(entry.tier, entry.tier === "root" ? "accent" : "neutral"));
+  const accentTier = entry.tier === "root" || entry.tier === "control";
+  row.appendChild(badge(entry.tier, accentTier ? "accent" : "neutral"));
   row.appendChild(el("span", null, entry.rights || "none"));
   row.appendChild(el("span", "freshness", entry.freshness));
   row.appendChild(el("span", null, humanize(entry.remaining)));
@@ -1265,24 +1501,17 @@ function installGrantSheet(drop) {
     const token = el("textarea", "field-value");
     token.rows = 6;
     token.placeholder = "fbxgrt1…";
+    token.autocomplete = "off";
+    token.spellcheck = false;
     token.setAttribute("aria-label", "Countersigned Grant token");
     body.appendChild(token);
     const buttons = el("div", "buttons");
     button(buttons, "[ verify and install ]", () =>
       guard(async () => {
-        const reply = await run(() =>
-          withText(drop.link, (linkPointer, linkLength) =>
-            withText(token.value.trim(), (tokenPointer, tokenLength) =>
-              wasm.fubix_op_grant_install(
-                state.engine,
-                linkPointer,
-                linkLength,
-                tokenPointer,
-                tokenLength,
-              ),
-            ),
-          ),
-        );
+        const reply = await runOp("grantInstall", {
+          link: drop.link,
+          token: token.value.trim(),
+        });
         adopt(reply.drop);
         await publish();
         closeSheet();
@@ -1310,22 +1539,51 @@ function securitySheet(drop) {
   }, "warn");
 }
 
+function licenseSheet() {
+  sheet("license & corresponding source", (body) => {
+    note(
+      body,
+      "fubix is free software licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).",
+    );
+    note(
+      body,
+      "Under AGPL-3.0 §13, anyone interacting with this service remotely over a network is entitled to receive the Corresponding Source of the deployed server and browser client.",
+    );
+    note(
+      body,
+      "For verifiable client integrity independent of this server origin, obtain and verify a signed native release build offline.",
+      "warn",
+    );
+    const buttons = el("div", "buttons");
+    button(buttons, "[ close ]", closeSheet);
+    body.appendChild(buttons);
+  });
+}
+
 function compactHistorySheet(drop) {
   sheet("compact history", (body) => {
-    note(body,
+    note(
+      body,
       "This retains the current document as one snapshot and removes prior revisions, visibility events, " +
-      "and attachment objects from this service. Authorization proofs remain available. Copies outside " +
-      "this service are unaffected.", "warn");
+        "and attachment objects from this service. Authorization proofs remain available. Copies outside " +
+        "this service are unaffected.",
+      "warn",
+    );
     const buttons = el("div", "buttons");
-    button(buttons, "[ retain snapshot and compact ]", async () => {
-      closeSheet();
-      await guard(async () => {
-        const reply = await run(() => withText(drop.link, (p, l) => wasm.fubix_op_compact_history(state.engine, p, l)));
-        adopt(reply.drop);
-        await publish();
-        toast("History compacted to one snapshot.");
-      });
-    }, "action-danger");
+    button(
+      buttons,
+      "[ retain snapshot and compact ]",
+      async () => {
+        closeSheet();
+        await guard(async () => {
+          const reply = await runOp("compactHistory", { link: drop.link });
+          adopt(reply.drop);
+          await publish();
+          toast("History compacted to one snapshot.");
+        });
+      },
+      "action-danger",
+    );
     button(buttons, "[ cancel ]", closeSheet);
     body.appendChild(buttons);
   }, "warn");
@@ -1348,12 +1606,8 @@ function removeSheet(drop) {
       async () => {
         closeSheet();
         await guard(async () => {
-          await run(() => withText(drop.link, (p, l) => wasm.fubix_op_remove(state.engine, p, l)));
-          if (wasm.fubix_persistent_state_reset(state.engine) !== 1) {
-            throw new Error("the engine could not reload its terminal receipt");
-          }
-          await restoreShelf();
-          refreshShelf();
+          await runOp("remove", { link: drop.link });
+          await refreshShelf();
           await publish();
           state.route = "shelf";
           state.drop = null;
@@ -1385,44 +1639,114 @@ function identitySheet() {
     );
 
     const buttons = el("div", "buttons");
-    button(buttons, "[ generate ]", () =>
-      guard(async () => {
-        const text = takeJson(wasm.fubix_identity_generate(state.engine));
-        if (typeof text !== "string") {
-          toast("Could not generate a Recovery Key.", "error");
-          return;
-        }
-        refreshIdentity();
-        await persistShelf();
-        revealSheet(true);
-      }),
-    );
+    button(buttons, "[ generate ]", () => {
+      beginGenerateIdentity().catch((error) => toast(String(error.message ?? error), "error"));
+    });
     button(buttons, "[ I already have one ]", () => importSheet());
     body.appendChild(buttons);
   });
 }
 
+async function beginGenerateIdentity() {
+  const existing = await readExistingSealedWithoutMutating();
+  if (existing.shelf || existing.mutations || existing.destructive) {
+    confirmOverwriteExistingShelf();
+    return;
+  }
+  await performGenerateIdentity(false);
+}
+
+function confirmOverwriteExistingShelf() {
+  sheet("replace existing sealed Shelf?", (body) => {
+    note(
+      body,
+      "This browser already stores an encrypted Shelf or pending recovery journal from a previous Recovery Key. Generating a brand-new key will permanently clear that local browser state (Drops already published to the service remain recoverable only with the previous key).",
+      "danger",
+    );
+    const buttons = el("div", "buttons");
+    button(
+      buttons,
+      "[ clear old Shelf & generate new key ]",
+      () => performGenerateIdentity(true),
+      "action-danger",
+    );
+    button(buttons, "[ import existing key instead ]", () => importSheet());
+    button(buttons, "[ cancel ]", closeSheet);
+    body.appendChild(buttons);
+  }, "danger");
+}
+
+async function performGenerateIdentity(clearExisting) {
+  await guard(async () => {
+    if (clearExisting) {
+      await clearAllLocalStorageKeys();
+    }
+    const generated = await engine.call("identityGenerate");
+    if (!generated || typeof generated.text !== "string") {
+      toast("Could not generate a Recovery Key.", "error");
+      return;
+    }
+    state.identity = generated.identity;
+    state.shelf = generated.shelf;
+    await persistShelf();
+    await revealSheet(true);
+  });
+}
+
 function importSheet() {
   sheet("use an existing Recovery Key", (body) => {
+    const row = el("div", "secret-input-row");
     const input = el("input", "field-value");
-    input.type = "text";
+    input.type = "password";
     input.placeholder = "fbxrk1…";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.autocapitalize = "off";
     input.setAttribute("aria-label", "Recovery Key");
-    body.appendChild(input);
-    note(body, "It is checksummed, so a mistyped character is caught here rather than later.");
+    row.appendChild(input);
+    const toggle = button(row, "[ show ]", () => {
+      const hidden = input.type === "password";
+      input.type = hidden ? "text" : "password";
+      toggle.textContent = hidden ? "[ hide ]" : "[ show ]";
+    }, "action-quiet");
+    body.appendChild(row);
+    note(
+      body,
+      "It is checksummed, so a mistyped character is caught here rather than later. If this browser already holds a sealed Shelf, the key is verified against it before replacing your active session.",
+    );
     const buttons = el("div", "buttons");
     button(buttons, "[ use it ]", () =>
       guard(async () => {
-        const result = withText(input.value.trim(), (pointer, length) =>
-          takeJson(wasm.fubix_identity_import(state.engine, pointer, length)),
-        );
-        if (!result || result.state === "error") {
-          toast(result ? result.message : "That is not a Recovery Key.", "error");
+        const candidate = input.value.trim();
+        const existing = await readExistingSealedWithoutMutating();
+        const result = await engine.call("identityImportChecked", {
+          text: candidate,
+          shelf: existing.shelf,
+          mutations: existing.mutations,
+          destructive: existing.destructive,
+        });
+        if (!result || !result.ok) {
+          toast(
+            result?.message ||
+              "That Recovery Key did not open the stored Shelf. Existing state was left untouched.",
+            "error",
+          );
           return;
         }
-        refreshIdentity();
-        await restoreShelf();
-        refreshShelf();
+        // Migrate any legacy localStorage copy cleanly now that decryption succeeded.
+        if (activeWriter) {
+          if (localStorage.getItem(STORAGE_SHELF) !== null) {
+            await durableStore(STORAGE_SHELF, existing.shelf, activeWriter);
+            localStorage.removeItem(STORAGE_SHELF);
+          }
+          if (localStorage.getItem(STORAGE_MUTATIONS) !== null) {
+            await durableStore(STORAGE_MUTATIONS, existing.mutations, activeWriter);
+            localStorage.removeItem(STORAGE_MUTATIONS);
+          }
+        }
+        state.identity = result.identity;
+        state.shelf = result.shelf;
+        input.value = "";
         closeSheet();
         paint();
       }),
@@ -1446,7 +1770,14 @@ function revealGateSheet() {
     acknowledge.appendChild(el("span", null, "I understand that revealing the key exposes the Shelf"));
     body.appendChild(acknowledge);
     const buttons = el("div", "buttons");
-    const reveal = button(buttons, "[ reveal ]", () => revealSheet(), "action-danger");
+    const reveal = button(
+      buttons,
+      "[ reveal ]",
+      () => {
+        revealSheet(false).catch((error) => toast(String(error.message ?? error), "error"));
+      },
+      "action-danger",
+    );
     reveal.disabled = true;
     acknowledge.addEventListener("click", () => {
       state.recoveryAcknowledged = !state.recoveryAcknowledged;
@@ -1459,8 +1790,8 @@ function revealGateSheet() {
   }, "danger");
 }
 
-function revealSheet(generated = false) {
-  const text = takeJson(wasm.fubix_identity_reveal(state.engine));
+async function revealSheet(generated = false) {
+  const text = await engine.call("identityReveal");
   if (typeof text !== "string") {
     toast("There is no Recovery Key on this device.", "warn");
     return;
@@ -1529,20 +1860,10 @@ function clearDeviceSheet() {
       async () => {
         closeSheet();
         await guard(async () => {
-          await durableRemove(STORAGE_SHELF, activeWriter);
-          await durableRemove(STORAGE_MUTATIONS, activeWriter);
-          await durableRemove(STORAGE_DESTRUCTIVE, activeWriter);
-          for (const key of [
-            LEGACY_PLAINTEXT_KEY,
-            STORAGE_SHELF,
-            STORAGE_MUTATIONS,
-            STORAGE_DESTRUCTIVE,
-          ]) {
-            localStorage.removeItem(key);
-          }
-          takeJson(wasm.fubix_identity_forget(state.engine));
-          refreshIdentity();
-          refreshShelf();
+          await clearAllLocalStorageKeys();
+          const cleared = await engine.call("identityForget");
+          state.identity = cleared.identity;
+          state.shelf = cleared.shelf;
           state.drop = null;
           state.link = null;
           resetEditorDraft();
@@ -1564,72 +1885,101 @@ function clearDeviceSheet() {
 
 async function exportShelf() {
   await guard(async () => {
-    const sealed = takeBuffer(wasm.fubix_shelf_export(state.engine));
+    const sealed = await engine.call("shelfExport");
     if (!sealed) throw new Error("the engine could not export this Shelf");
     downloadBytes("fubix-shelf-v10.bin", sealed, "application/octet-stream");
     toast("Exported the sealed Shelf. It still depends on the Recovery Key.");
   });
 }
 
+async function importShelfBackupFile(file) {
+  await guard(async () => {
+    if (file.size === 0 || file.size > 8 * 1024 * 1024) {
+      throw new Error("The selected Shelf backup file is empty or exceeds the 8 MiB limit.");
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const merged = await engine.call("shelfImportBackup", { bytes }, [bytes.buffer]);
+    if (!merged || merged.state === "error") {
+      throw new Error(
+        merged?.message || "The sealed Shelf backup could not be decrypted with your active Recovery Key.",
+      );
+    }
+    state.shelf = merged;
+    await persistShelf();
+    toast(`Merged sealed Shelf backup (${merged.count} Drops).`);
+  });
+}
+
 /* ----------------------------------------------------------------- actions */
 
-async function guard(action) {
+async function guard(action, { readOnly = false } = {}) {
   if (state.busy) return;
   state.busy = true;
   paint();
   try {
-    await withExclusiveWriter(async (writer) => {
-      activeWriter = writer;
-      try {
-        if (state.identity && state.identity.present) {
-          if (wasm.fubix_persistent_state_reset(state.engine) !== 1) {
-            throw new Error("the engine could not reset persistent state");
+    try {
+      await withExclusiveWriter(async (writer) => {
+        activeWriter = writer;
+        try {
+          if (state.identity && state.identity.present) {
+            const resetOk = await engine.call("persistentStateReset");
+            if (!resetOk) {
+              throw new Error("the engine could not reset persistent state");
+            }
+            await restoreShelf();
+            await refreshShelf();
           }
-          await restoreShelf();
-          refreshShelf();
+          await action({ leased: true });
+        } finally {
+          activeWriter = null;
         }
-        await action();
-      } finally {
-        activeWriter = null;
+      });
+    } catch (error) {
+      if (readOnly && isStorageUnavailable(error) && !(state.identity && state.identity.present)) {
+        state.storageDegraded = true;
+        toast(
+          "IndexedDB is blocked in this browsing mode; continuing in ephemeral read-only mode.",
+          "warn",
+        );
+        await action({ leased: false });
+      } else {
+        throw error;
       }
-    });
+    }
   } catch (error) {
     toast(String(error.message ?? error), "error");
   } finally {
     state.busy = false;
     paint();
+    if (queuedLink) {
+      const next = queuedLink;
+      queuedLink = null;
+      openLink(next);
+    }
   }
 }
 
-function buildDocument() {
-  const doc = wasm.fubix_doc_new();
-  withText(state.title, (pointer, length) => wasm.fubix_doc_title(doc, pointer, length));
-  for (const file of state.files) {
-    const name = encoder.encode(file.name || "file.txt");
-    const label = encoder.encode(file.label ?? "");
-    const content = encoder.encode(file.text);
-    withBytes(name, (namePointer, nameLength) =>
-      withBytes(label, (labelPointer, labelLength) =>
-        withBytes(content, (contentPointer, contentLength) =>
-          wasm.fubix_doc_file(
-            doc,
-            namePointer,
-            nameLength,
-            file.kind,
-            labelPointer,
-            labelLength,
-            contentPointer,
-            contentLength,
-          ),
-        ),
-      ),
+function serializeEditorDocument() {
+  const bytesTotal = totalBytes();
+  if (bytesTotal > MAX_DOCUMENT_BYTES) {
+    throw new Error(
+      `Combined files (${formatBytes(bytesTotal)}) exceed the 4 MiB document limit.`,
     );
   }
-  return doc;
+  return {
+    title: state.title,
+    files: state.files.map((file) => ({
+      name: file.name || "file.txt",
+      kind: file.kind,
+      label: file.label ?? "",
+      text: file.text ?? "",
+      bytes: file.bytes instanceof Uint8Array ? file.bytes : null,
+    })),
+  };
 }
 
 async function submitEditor() {
-  if (state.files.every((file) => file.text.trim() === "")) {
+  if (state.files.every((file) => !fileHasContent(file))) {
     toast(state.editingLink ? "There is nothing to save." : "There is nothing to drop yet.", "warn");
     return;
   }
@@ -1642,9 +1992,12 @@ async function submitEditor() {
 
 async function createDrop() {
   await guard(async () => {
-    const doc = buildDocument();
-    const ttl = BigInt(state.ttlDays * 86400);
-    const reply = await run(() => wasm.fubix_op_create(state.engine, doc, ttl, 0));
+    const document = serializeEditorDocument();
+    const reply = await runOp("create", {
+      document,
+      ttlSecs: state.ttlDays * 86400,
+      attribution: state.attribution,
+    });
     adopt(reply.drop);
     resetEditorDraft();
     await publish();
@@ -1652,18 +2005,56 @@ async function createDrop() {
   });
 }
 
-function beginEdit(drop) {
+async function beginEdit(drop) {
+  const mappedFiles = [];
+  for (let index = 0; index < drop.files.length; index += 1) {
+    const file = drop.files[index];
+    if (isBinaryFile(file)) {
+      const raw = await engine.call("dropFileBytes", { index });
+      if (!(raw instanceof Uint8Array)) {
+        throw new Error(`Could not load binary attachment "${file.name}" for editing.`);
+      }
+      mappedFiles.push({
+        name: file.name,
+        kind: 3,
+        label: file.label || "application/octet-stream",
+        text: null,
+        bytes: raw,
+      });
+    } else if (isMarkdownFile(file)) {
+      mappedFiles.push({
+        name: file.name,
+        kind: 1,
+        label: "",
+        text: file.text ?? "",
+        bytes: null,
+      });
+    } else if (file.mediaKind === "plain" || file.kind === "plain text") {
+      mappedFiles.push({
+        name: file.name,
+        kind: 0,
+        label: "",
+        text: file.text ?? "",
+        bytes: null,
+      });
+    } else {
+      mappedFiles.push({
+        name: file.name,
+        kind: 2,
+        label: file.label || file.kind,
+        text: file.text ?? "",
+        bytes: null,
+      });
+    }
+  }
   state.editingLink = drop.link;
   state.editingDrop = drop;
   state.route = "new";
   state.title = drop.title ?? "";
-  state.files = drop.files.map((file) => ({
-    name: file.name,
-    kind: file.kind === "markdown" ? 1 : file.kind === "plain text" ? 0 : 2,
-    label: file.kind === "markdown" || file.kind === "plain text" ? "" : file.kind,
-    text: file.text ?? "",
-  }));
-  if (state.files.length === 0) state.files = [{ name: "paste.txt", kind: 0, label: "", text: "" }];
+  state.files =
+    mappedFiles.length > 0
+      ? mappedFiles
+      : [{ name: "paste.txt", kind: 0, label: "", text: "", bytes: null }];
   state.active = 0;
   state.mode = "edit";
   history.replaceState(null, "", `${location.pathname}#/new`);
@@ -1673,10 +2064,8 @@ function beginEdit(drop) {
 async function saveRevision() {
   const link = state.editingLink;
   await guard(async () => {
-    const doc = buildDocument();
-    const reply = await run(() =>
-      withText(link, (pointer, length) => wasm.fubix_op_edit(state.engine, pointer, length, doc)),
-    );
+    const document = serializeEditorDocument();
+    const reply = await runOp("edit", { link, document });
     adopt(reply.drop);
     resetEditorDraft();
     await publish();
@@ -1686,10 +2075,11 @@ async function saveRevision() {
 
 function resetEditorDraft() {
   state.title = "";
-  state.files = [{ name: "paste.txt", kind: 0, label: "", text: "" }];
+  state.files = [{ name: "paste.txt", kind: 0, label: "", text: "", bytes: null }];
   state.active = 0;
   state.mode = "edit";
   state.ttlDays = 30;
+  state.attribution = 0;
   state.editingLink = null;
   state.editingDrop = null;
   state.renamingFile = null;
@@ -1697,7 +2087,7 @@ function resetEditorDraft() {
 
 function clearEditorSheet() {
   const isEdit = Boolean(state.editingLink);
-  const hasContent = state.title.trim() !== "" || state.files.some((file) => file.text.trim() !== "");
+  const hasContent = state.title.trim() !== "" || state.files.some((file) => fileHasContent(file));
   const finish = () => {
     const previous = state.editingDrop;
     resetEditorDraft();
@@ -1740,36 +2130,39 @@ async function recoverShelf() {
       `Probing ${state.identity.recoveryScanSize} candidate slots. A service watching this scan can group the lookups it makes.`,
       "warn",
     );
-    await run(() => wasm.fubix_op_recover(state.engine));
+    await runOp("recover");
     await persistShelf();
-    refreshShelf();
+    await refreshShelf();
     paint();
   });
 }
 
 async function openLink(link) {
-  await guard(async () => {
-    const reply = await run(() =>
-      withText(link, (pointer, length) => wasm.fubix_op_open(state.engine, pointer, length)),
-    );
-    adopt(reply.drop);
-    await publish();
-  });
+  if (state.busy) {
+    queuedLink = link;
+    return;
+  }
+  await guard(
+    async ({ leased }) => {
+      const reply = await runOp("open", { link }, { requireLease: leased });
+      adopt(reply.drop);
+      if (leased) await publish();
+    },
+    { readOnly: true },
+  );
 }
 
 /**
- * Writes the Shelf: sealed into this browser's storage, and — in the recoverable
- * profile — into the catalog, which is what makes a clean device recoverable at
- * all (§11). Publishing is a separate operation because it is a separate
- * privacy decision, and the profile the user chose decides whether it happens.
+ * Persists the Shelf locally and, in the recoverable profile, publishes dirty
+ * catalog slots to the service (§11).
  */
 async function publish() {
   await persistShelf();
-  refreshShelf();
+  await refreshShelf();
   if (state.identity && state.identity.profile === "recoverable") {
-    await run(() => wasm.fubix_op_publish(state.engine));
+    await runOp("publish");
     await persistShelf();
-    refreshShelf();
+    await refreshShelf();
   }
 }
 
@@ -1780,12 +2173,8 @@ function adopt(drop) {
   history.replaceState(null, "", `${location.pathname}#/drop`);
 }
 
-function refreshIdentity() {
-  state.identity = takeJson(wasm.fubix_identity_json(state.engine));
-}
-
-function refreshShelf() {
-  state.shelf = takeJson(wasm.fubix_shelf_json(state.engine));
+async function refreshShelf() {
+  state.shelf = await engine.call("shelfJson", { nowSecs: now() });
 }
 
 async function copy(text) {
@@ -1811,18 +2200,34 @@ function downloadBytes(name, bytes, type) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_REVOKE_DELAY_MS);
 }
 
 function safeDownloadName(name) {
-  const safe = String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim();
-  return safe || "fubix-drop.txt";
+  const stripped = String(name)
+    .replace(/[\u202a-\u202e\u2066-\u2069\u200e\u200f]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\\/:*?"<>|]/g, "_")
+    .replace(/^\.+/, "_")
+    .trim()
+    .slice(0, 200);
+  if (!stripped) return "fubix-drop.txt";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(stripped)) {
+    return `_${stripped}`;
+  }
+  return stripped;
 }
 
 /* ------------------------------------------------------------------ format */
 
+function formatBytes(count) {
+  if (count < 1024) return `${count} b`;
+  if (count < 1024 * 1024) return `${(count / 1024).toFixed(1)} KiB`;
+  return `${(count / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
 const humanize = (seconds) => {
-  if (seconds <= 0) return "0s";
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
+  if (seconds < 60) return `${Math.floor(seconds)}s`;
   const days = Math.floor(seconds / 86400);
   if (days > 0) return `${days}d${String(Math.floor((seconds % 86400) / 3600)).padStart(2, "0")}h`;
   const hours = Math.floor(seconds / 3600);
@@ -1832,14 +2237,21 @@ const humanize = (seconds) => {
 
 const remaining = (expiry) => humanize(expiry - now());
 const ago = (instant) => humanize(Math.max(0, now() - instant));
-const formatInstant = (instant) =>
-  new Intl.DateTimeFormat(undefined, {
+
+function formatInstant(instant) {
+  if (typeof instant !== "number" || !Number.isFinite(instant) || Math.abs(instant) > 8.64e12) {
+    return "unknown";
+  }
+  const date = new Date(instant * 1000);
+  if (Number.isNaN(date.getTime())) return "unknown";
+  return new Intl.DateTimeFormat(undefined, {
     year: "numeric",
     month: "short",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-  }).format(new Date(instant * 1000));
+  }).format(date);
+}
 
 /* ----------------------------------------------------------- local files */
 
@@ -1852,35 +2264,56 @@ function draggingFiles(event) {
 async function acceptDroppedFiles(fileList) {
   const incoming = Array.from(fileList ?? []);
   if (incoming.length === 0) return;
-  if (incoming.length > 64) {
-    toast("A Drop may contain at most 64 files.", "error");
+  if (incoming.length > MAX_FILES) {
+    toast(`A Drop may contain at most ${MAX_FILES} files.`, "error");
     return;
   }
 
+  const onlyBlank =
+    state.files.length === 1 &&
+    state.files[0].bytes === null &&
+    state.files[0].text === "" &&
+    state.files[0].name === "paste.txt";
+  const baseBytes = onlyBlank ? 0 : totalBytes();
+  let runningBytes = baseBytes;
+
   const files = [];
   for (const source of incoming) {
-    if (source.size > 4 * 1024 * 1024) {
-      toast(`${source.name} is larger than the 4 MiB per-file limit.`, "error");
+    if (source.size > MAX_DOCUMENT_BYTES) {
+      toast(`${source.name} is larger than the 4 MiB per-Drop limit.`, "error");
+      return;
+    }
+    runningBytes += source.size;
+    if (runningBytes > MAX_DOCUMENT_BYTES) {
+      toast("Combined files exceed the 4 MiB per-Drop limit.", "error");
       return;
     }
     const bytes = new Uint8Array(await source.arrayBuffer());
-    if (bytes.includes(0)) {
-      toast(`${source.name} appears to be binary. This editor accepts text files only.`, "error");
-      return;
+    let decodedText = null;
+    if (!bytes.includes(0)) {
+      try {
+        decodedText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        decodedText = null;
+      }
     }
-    let text;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      toast(`${source.name} is not valid UTF-8 text.`, "error");
-      return;
+    if (decodedText === null) {
+      files.push({
+        name: source.name || "attachment.bin",
+        kind: 3,
+        label: source.type || "application/octet-stream",
+        text: null,
+        bytes,
+      });
+    } else {
+      const syntax = syntaxForName(source.name) ?? { kind: 0, label: "" };
+      files.push({
+        name: source.name || "file.txt",
+        ...syntax,
+        text: decodedText,
+        bytes: null,
+      });
     }
-    const syntax = syntaxForName(source.name) ?? { kind: 0, label: "" };
-    files.push({
-      name: source.name || "file.txt",
-      ...syntax,
-      text,
-    });
   }
 
   if (state.route !== "new") {
@@ -1888,14 +2321,17 @@ async function acceptDroppedFiles(fileList) {
     state.route = "new";
     location.hash = "/new";
   }
-  const onlyBlank =
-    state.files.length === 1 && state.files[0].text === "" && state.files[0].name === "paste.txt";
-  const firstIncoming = onlyBlank ? 0 : state.files.length;
-  if (onlyBlank) state.files = files;
+  const replaceBlank =
+    state.files.length === 1 &&
+    state.files[0].bytes === null &&
+    state.files[0].text === "" &&
+    state.files[0].name === "paste.txt";
+  const firstIncoming = replaceBlank ? 0 : state.files.length;
+  if (replaceBlank) state.files = files;
   else state.files.push(...files);
-  if (state.files.length > 64) {
-    state.files = state.files.slice(0, 64);
-    toast("Only the first 64 files were added.", "warn");
+  if (state.files.length > MAX_FILES) {
+    state.files = state.files.slice(0, MAX_FILES);
+    toast(`Only the first ${MAX_FILES} files were added.`, "warn");
   } else {
     toast(`${files.length} ${files.length === 1 ? "file" : "files"} added locally.`);
   }
@@ -1915,10 +2351,10 @@ function genericHonestySheet() {
     ]) {
       const row = el("div", "row");
       row.appendChild(el("span", "row-label", label));
-      const copy = el("div");
-      copy.appendChild(el("div", null, value));
-      copy.appendChild(el("div", "row-detail", detail));
-      row.appendChild(copy);
+      const text = el("div");
+      text.appendChild(el("div", null, value));
+      text.appendChild(el("div", "row-detail", detail));
+      row.appendChild(text);
       rows.appendChild(row);
     }
     body.appendChild(rows);
@@ -1928,13 +2364,7 @@ function genericHonestySheet() {
 /* -------------------------------------------------------------------- boot */
 
 /**
- * Reads the fragment, then scrubs it.
- *
- * §10.3 and R-URL-01: parse once, validate, and replace the visible URL with a
- * secret-free route before any further navigation can record it. That stops the
- * fragment being written into this browser's own history; it cannot erase copies
- * already synchronised to a browser vendor, screenshotted, or forwarded, which
- * is why the share sheet says so.
+ * Reads the fragment, then scrubs it immediately (§10.3, R-URL-01).
  */
 function takeFragment() {
   const raw = location.hash.replace(/^#/, "");
@@ -1943,15 +2373,6 @@ function takeFragment() {
   return `${location.origin}/#${raw}`;
 }
 
-/**
- * Routes on the current fragment.
- *
- * A capability may arrive at any time, not only on first load: pasting a link
- * into an already-open tab is a same-document navigation, and it must be parsed
- * and scrubbed exactly as a cold load is (R-URL-01). Checking here rather than
- * only in `boot` is the difference between scrubbing the fragment and leaving it
- * in the address bar and in this browser's history.
- */
 function route() {
   const link = takeFragment();
   if (link) {
@@ -1964,8 +2385,9 @@ function route() {
 }
 
 async function boot() {
+  let initial;
   try {
-    await loadEngine();
+    initial = await engine.init();
   } catch (error) {
     document.body.appendChild(
       el("p", "noscript", `The fubix engine did not load: ${String(error.message ?? error)}`),
@@ -1973,21 +2395,15 @@ async function boot() {
     return;
   }
 
-  const origin = location.origin;
-  state.engine = withText(origin, (pointer, length) =>
-    wasm.fubix_engine_new(pointer, length, BigInt(now())),
-  );
-  if (state.engine === 0) {
-    toast("The engine would not start.", "error");
-    return;
-  }
+  byId("honesty-text").textContent = initial.honesty ?? "";
+  state.identity = initial.identity;
+  state.shelf = initial.shelf;
 
-  const honesty = takeJson(wasm.fubix_honesty_statement());
-  byId("honesty-text").textContent = honesty ?? "";
   byId("honesty-toggle").addEventListener("click", () => {
     if (state.drop) securitySheet(state.drop);
     else genericHonestySheet();
   });
+  byId("license-button").addEventListener("click", () => licenseSheet());
 
   if (localStorage.getItem(LEGACY_PLAINTEXT_KEY) !== null) {
     localStorage.removeItem(LEGACY_PLAINTEXT_KEY);
@@ -1996,10 +2412,8 @@ async function boot() {
       "warn",
     );
   }
-  refreshIdentity();
-  refreshShelf();
 
-  byId("sheet-close").addEventListener("click", closeSheet);
+  byId("sheet-close").addEventListener("click", () => closeSheet());
   byId("overlay").addEventListener("click", (event) => {
     if (event.target === byId("overlay")) closeSheet();
   });
@@ -2034,8 +2448,29 @@ async function boot() {
   });
   window.addEventListener("hashchange", route);
   document.addEventListener("keydown", (event) => {
+    const overlayOpen = !byId("overlay").hidden;
+    if (overlayOpen && event.key === "Tab") {
+      const items = focusableIn(byId("sheet"));
+      if (items.length > 0) {
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
     if (event.key === "Escape") closeSheet();
-    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && state.route === "new") {
+    if (
+      !overlayOpen &&
+      (event.ctrlKey || event.metaKey) &&
+      event.key === "Enter" &&
+      state.route === "new"
+    ) {
       event.preventDefault();
       submitEditor();
     }

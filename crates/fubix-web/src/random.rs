@@ -17,11 +17,11 @@
 //! generator. A client that cannot get entropy must refuse to create keys.
 
 #![cfg(target_family = "wasm")]
-#![expect(
-    unsafe_code,
-    reason = "the host randomness import; every unsafe item below states its contract"
-)]
 
+#[expect(
+    unsafe_code,
+    reason = "single WASM host import for cryptographic randomness (crypto.getRandomValues)"
+)]
 #[link(wasm_import_module = "fubix")]
 unsafe extern "C" {
     /// The host's cryptographic random source.
@@ -45,6 +45,10 @@ const HOST_UNAVAILABLE: getrandom::Error = getrandom::Error::new_custom(1);
 /// # Safety
 ///
 /// `dest` must address `len` writable bytes.
+#[expect(
+    unsafe_code,
+    reason = "getrandom custom backend symbol and FFI call to host_random"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,

@@ -15,14 +15,16 @@ crate-type = ["cdylib", "rlib"]
 fubix-proto.workspace = true
 fubix-client.workspace = true
 data-encoding.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom.workspace = true
 
-# This crate owns the only `unsafe` in the workspace: the four functions that
-# move bytes across the WebAssembly boundary. The lint is `deny` rather than
-# `forbid` so that each of those functions can carry an explicit `expect` with a
-# reason, which is a stronger review artefact than a crate-wide exemption.
+# This crate owns the only `unsafe` in the workspace: the WebAssembly FFI
+# entrypoints in `abi.rs` and the host randomness import in `random.rs`. The
+# lint is `deny` rather than `forbid` so that each unsafe item carries an
+# explicit `expect` with a reason, which is a stronger review artefact than a
+# crate-wide exemption.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

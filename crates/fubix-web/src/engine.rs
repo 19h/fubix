@@ -29,7 +29,7 @@ use fubix_proto::codec::Decode;
 use fubix_proto::crypto::{SymmetricKey, hash};
 use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{DropSecrets, PersistenceLevel, PersonaKeys, RecoveryKey};
-use fubix_proto::objects::{AttributionMode, Document, Grant, HeadState};
+use fubix_proto::objects::{AttributionMode, Document, Grant, HeadState, MediaKind};
 use fubix_proto::recovery;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
@@ -52,6 +52,9 @@ pub enum OpOutput {
     Removed {
         /// Which Drop.
         scope: DropScope,
+        /// Exact Shelf state (including its terminal Delete receipt) committed
+        /// by the durable browser journal.
+        durable_shelf: Option<Box<Shelf>>,
     },
     /// A Shelf was rebuilt from the Recovery Key.
     Recovered(Box<Shelf>),
@@ -89,9 +92,9 @@ pub struct DropSnapshot {
 /// The browser engine.
 pub struct Engine {
     origin: String,
-    transport: Arc<StepTransport>,
     recovery: Option<RecoveryKey>,
     shelf: Shelf,
+    last_document: Option<Document>,
     pending_mutations: Arc<Mutex<Vec<PendingMutation>>>,
     pending_destructive: Arc<Mutex<Vec<PendingDestructiveOperation>>>,
     mutation_persistence_busy: Arc<AtomicBool>,
@@ -111,12 +114,11 @@ impl core::fmt::Debug for Engine {
 impl Engine {
     /// Creates an engine for `origin`.
     pub fn new(origin: impl Into<String>, now: Timestamp) -> Self {
-        let origin = origin.into();
         Self {
-            transport: Arc::new(StepTransport::new(origin.clone())),
-            origin,
+            origin: origin.into(),
             recovery: None,
             shelf: Shelf::ephemeral(),
+            last_document: None,
             pending_mutations: Arc::new(Mutex::new(Vec::new())),
             pending_destructive: Arc::new(Mutex::new(Vec::new())),
             mutation_persistence_busy: Arc::new(AtomicBool::new(false)),
@@ -171,8 +173,65 @@ impl Engine {
         Ok(())
     }
 
+    /// Validates an existing Recovery Key against any already-stored sealed
+    /// Shelf and pending journals before adopting it. If decryption fails, the
+    /// engine's current identity and Shelf state remain completely untouched.
+    pub fn import_identity_checked(
+        &mut self,
+        text: &str,
+        sealed_shelf: Option<&[u8]>,
+        sealed_mutations: Option<&[u8]>,
+        sealed_destructive: Option<&[u8]>,
+    ) -> Result<(), ClientError> {
+        let key =
+            recovery::decode(text).map_err(|error| ClientError::Verification(error.to_string()))?;
+        let state_key = PersistenceLevel::Reader.state_key(&key.roots().device_root);
+        let shelf = match sealed_shelf {
+            Some(bytes) if !bytes.is_empty() => fubix_client::shelf::import(
+                bytes,
+                &state_key,
+                ShelfProfile::Recoverable,
+                Some(key.roots()),
+            )?,
+            _ => Shelf::recoverable(&key),
+        };
+        let mutations = match sealed_mutations {
+            Some(bytes) if !bytes.is_empty() => {
+                fubix_client::mutation::import_pending(bytes, &state_key)?
+            }
+            _ => Vec::new(),
+        };
+        let destructive = match sealed_destructive {
+            Some(bytes) if !bytes.is_empty() => {
+                fubix_client::mutation::import_pending_destructive(bytes, &state_key)?
+            }
+            _ => Vec::new(),
+        };
+        self.recovery = Some(key);
+        self.shelf = shelf;
+        self.last_document = None;
+        *self
+            .pending_mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = mutations;
+        *self
+            .pending_destructive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = destructive;
+        Ok(())
+    }
+
+    /// Raw bytes of a file in the most recently opened or created Drop.
+    pub fn drop_file_bytes(&self, index: usize) -> Option<&[u8]> {
+        self.last_document
+            .as_ref()
+            .and_then(|document| document.files.get(index))
+            .map(|file| file.content.as_slice())
+    }
+
     fn adopt(&mut self, key: RecoveryKey) {
         self.shelf = Shelf::recoverable(&key);
+        self.last_document = None;
         self.pending_mutations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -206,6 +265,7 @@ impl Engine {
     pub fn forget_identity(&mut self) {
         self.recovery = None;
         self.shelf = Shelf::ephemeral();
+        self.last_document = None;
         self.pending_mutations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -252,6 +312,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Merges an exported sealed Shelf backup without downgrading any existing
+    /// local checkpoint, authority, or annotation.
+    pub fn merge_shelf_backup(&mut self, sealed: &[u8]) -> Result<(), ClientError> {
+        let key = self.state_key().ok_or(ClientError::Unauthorized)?;
+        let roots = self.recovery.as_ref().map(RecoveryKey::roots);
+        let backup = fubix_client::shelf::import(sealed, &key, ShelfProfile::Recoverable, roots)?;
+        let mut merged = self.shelf.clone();
+        for entry in backup.entries() {
+            merged.merge_entry(entry.clone())?;
+        }
+        self.shelf = merged;
+        Ok(())
+    }
+
     /// Restores a crash-surviving exact-successor intent.
     pub fn import_pending_mutations(&mut self, sealed: &[u8]) -> Result<(), ClientError> {
         let key = self.state_key().ok_or(ClientError::Unauthorized)?;
@@ -274,18 +348,21 @@ impl Engine {
         Ok(())
     }
 
-    fn mutation_journal(&self) -> Result<Arc<dyn MutationJournal>, ClientError> {
-        Ok(self.browser_mutation_journal()?)
+    fn new_transport(&self) -> Arc<StepTransport> {
+        Arc::new(StepTransport::new(self.origin.clone()))
     }
 
-    fn browser_mutation_journal(&self) -> Result<Arc<BrowserMutationJournal>, ClientError> {
+    fn browser_mutation_journal_with(
+        &self,
+        transport: &Arc<StepTransport>,
+    ) -> Result<Arc<BrowserMutationJournal>, ClientError> {
         let key = self.state_key().ok_or_else(|| {
             ClientError::Verification(
                 "protocol v10 requires a Recovery Key before browser mutation".into(),
             )
         })?;
         Ok(Arc::new(BrowserMutationJournal {
-            transport: Arc::clone(&self.transport),
+            transport: Arc::clone(transport),
             shelf: Mutex::new(self.shelf.clone()),
             pending: Arc::clone(&self.pending_mutations),
             pending_destructive: Arc::clone(&self.pending_destructive),
@@ -294,244 +371,14 @@ impl Engine {
         }))
     }
 
-    fn session(&self) -> Session {
-        Session::new(Arc::clone(&self.transport) as Arc<dyn Transport>)
-            .with_clock(Clock::Fixed(self.now))
+    fn session_with(&self, transport: &Arc<StepTransport>) -> Session {
+        Session::new(Arc::clone(transport) as Arc<dyn Transport>).with_clock(Clock::Fixed(self.now))
     }
 
-    fn persona(&self, scope: DropScope) -> Result<PersonaKeys, ClientError> {
-        match &self.recovery {
-            Some(key) => Ok(key.roots().persona(scope)),
-            None => PersonaKeys::generate().map_err(ClientError::from),
-        }
-    }
-
-    /// Creates a Drop.
-    pub fn create(
+    fn pending_for_scope(
         &self,
-        document: Document,
-        lifetime: Duration,
-        attribution: AttributionMode,
-    ) -> Result<EngineOperation, ClientError> {
-        let secrets = DropSecrets::generate()?;
-        let persona = self.persona(secrets.scope)?;
-        let session = self.session();
-        let options = DropOptions {
-            attribution,
-            lifetime: lifetime.min(MAX_LIFETIME),
-            ..DropOptions::default()
-        };
-        let journal = self.mutation_journal()?;
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let drop =
-                Drop::create_journaled(&session, secrets, persona, &document, options, journal)
-                    .await?;
-            Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
-        }))
-    }
-
-    /// Opens a Drop from a link.
-    pub fn open(&self, link: &str) -> Result<EngineOperation, ClientError> {
-        self.open_action(link, false)
-    }
-
-    /// Atomically retains the current document and removes prior content history.
-    pub fn compact_history(&self, link: &str) -> Result<EngineOperation, ClientError> {
-        Capability::parse(link)?.require(fubix_proto::rights::Rights::CONTROLLER)?;
-        self.open_action(link, true)
-    }
-
-    fn open_action(&self, link: &str, compact: bool) -> Result<EngineOperation, ClientError> {
-        let capability = Capability::parse(link)?;
-        let persona = self.persona(capability.scope)?;
-        let checkpoints: Vec<_> = self
-            .shelf
-            .get(capability.scope)
-            .and_then(|entry| entry.checkpoint.clone())
-            .into_iter()
-            .collect();
-        let pending: Vec<_> = self
-            .pending_mutations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|mutation| mutation.scope == capability.scope)
-            .cloned()
-            .collect();
-        if pending.len() > 1 {
-            return Err(ClientError::LocalState(
-                "multiple pending Head mutations exist for one Drop".into(),
-            ));
-        }
-        let destructive: Vec<_> = self
-            .pending_destructive
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|operation| operation.scope == capability.scope)
-            .cloned()
-            .collect();
-        if destructive.len() > 1 {
-            return Err(ClientError::LocalState(
-                "multiple destructive operations exist for one Drop".into(),
-            ));
-        }
-        if !pending.is_empty() && !destructive.is_empty() {
-            return Err(ClientError::LocalState(
-                "Head and destructive journals coexist for one Drop".into(),
-            ));
-        }
-        let journal = (compact || !pending.is_empty() || !destructive.is_empty())
-            .then(|| self.browser_mutation_journal())
-            .transpose()?;
-        let session = self.session();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
-            if let Some(operation) = destructive.first() {
-                let recovery = Arc::clone(journal.as_ref().ok_or_else(|| {
-                    ClientError::LocalState(
-                        "destructive operation has no durability journal".into(),
-                    )
-                })?);
-                Drop::reconcile_destructive(
-                    &session,
-                    operation,
-                    recovery as Arc<dyn MutationJournal>,
-                )
-                .await?;
-                if operation.operation == fubix_proto::wire::Operation::Delete {
-                    return Err(ClientError::Unavailable);
-                }
-            }
-            let mutation_journal = journal
-                .as_ref()
-                .map(|journal| Arc::clone(journal) as Arc<dyn MutationJournal>);
-            let mut drop = Drop::open_reconciling_mutation(
-                &session,
-                capability,
-                persona,
-                checkpoints,
-                pending.into_iter().next(),
-                mutation_journal,
-            )
-            .await?;
-            let already_compacted = destructive.first().is_some_and(|operation| {
-                operation.operation == fubix_proto::wire::Operation::CompactHistory
-            });
-            if compact && !already_compacted {
-                let durable = journal.as_ref().ok_or_else(|| {
-                    ClientError::LocalState("compaction has no durability journal".into())
-                })?;
-                drop.set_mutation_journal(durable.clone());
-                drop.compact_history().await?;
-            }
-            let mut snapshot = snapshot(&drop)?;
-            if let Some(journal) = journal {
-                snapshot.durable_shelf = Some(
-                    journal
-                        .shelf
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone(),
-                );
-            }
-            Ok(OpOutput::Drop(Box::new(snapshot)))
-        }))
-    }
-
-    /// Appends a revision.
-    pub fn edit(&self, link: &str, document: Document) -> Result<EngineOperation, ClientError> {
-        let capability = Capability::parse(link)?;
-        let persona = self.persona(capability.scope)?;
-        let checkpoints: Vec<_> = self
-            .shelf
-            .get(capability.scope)
-            .and_then(|entry| entry.checkpoint.clone())
-            .into_iter()
-            .collect();
-        let pending: Vec<_> = self
-            .pending_mutations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|mutation| mutation.scope == capability.scope)
-            .cloned()
-            .collect();
-        if pending.len() > 1 {
-            return Err(ClientError::LocalState(
-                "multiple pending Head mutations exist for one Drop".into(),
-            ));
-        }
-        let journal = self.mutation_journal()?;
-        let session = self.session();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let mut drop = Drop::open_reconciling_mutation(
-                &session,
-                capability,
-                persona,
-                checkpoints,
-                pending.into_iter().next(),
-                Some(Arc::clone(&journal)),
-            )
-            .await?;
-            drop.set_mutation_journal(journal);
-            drop.edit(&document).await?;
-            Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
-        }))
-    }
-
-    /// Verifies and installs a completed countersigned Grant.
-    pub fn install_grant(&self, link: &str, token: &str) -> Result<EngineOperation, ClientError> {
-        let capability = Capability::parse(link)?;
-        let grant = decode_grant_token(token)?;
-        let persona = self.persona(capability.scope)?;
-        let checkpoints: Vec<_> = self
-            .shelf
-            .get(capability.scope)
-            .and_then(|entry| entry.checkpoint.clone())
-            .into_iter()
-            .collect();
-        let pending: Vec<_> = self
-            .pending_mutations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|mutation| mutation.scope == capability.scope)
-            .cloned()
-            .collect();
-        if pending.len() > 1 {
-            return Err(ClientError::LocalState(
-                "multiple pending Head mutations exist for one Drop".into(),
-            ));
-        }
-        let journal = self.mutation_journal()?;
-        let session = self.session();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
-            let mut drop = Drop::open_reconciling_mutation(
-                &session,
-                capability,
-                persona,
-                checkpoints,
-                pending.into_iter().next(),
-                Some(Arc::clone(&journal)),
-            )
-            .await?;
-            drop.set_mutation_journal(journal);
-            drop.install_grant(&grant).await?;
-            Ok(OpOutput::Drop(Box::new(snapshot(&drop)?)))
-        }))
-    }
-
-    /// Removes a Drop from the service.
-    pub fn remove(&self, link: &str) -> Result<EngineOperation, ClientError> {
-        let capability = Capability::parse(link)?;
-        let scope = capability.scope;
-        let persona = self.persona(scope)?;
-        let checkpoints: Vec<_> = self
-            .shelf
-            .get(scope)
-            .and_then(|entry| entry.checkpoint.clone())
-            .into_iter()
-            .collect();
+        scope: DropScope,
+    ) -> Result<(Option<PendingMutation>, Option<PendingDestructiveOperation>), ClientError> {
         let pending: Vec<_> = self
             .pending_mutations
             .lock()
@@ -563,16 +410,302 @@ impl Engine {
                 "Head and destructive journals coexist for one Drop".into(),
             ));
         }
-        let journal = self.browser_mutation_journal()?;
-        let session = self.session();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
-            if let Some(operation) = destructive.first() {
-                Drop::reconcile_destructive(&session, operation, journal.clone()).await?;
+        Ok((pending.into_iter().next(), destructive.into_iter().next()))
+    }
+
+    fn persona(&self, scope: DropScope) -> Result<PersonaKeys, ClientError> {
+        match &self.recovery {
+            Some(key) => Ok(key.roots().persona(scope)),
+            None => PersonaKeys::generate().map_err(ClientError::from),
+        }
+    }
+
+    /// Creates a Drop.
+    pub fn create(
+        &self,
+        document: Document,
+        lifetime: Duration,
+        attribution: AttributionMode,
+    ) -> Result<EngineOperation, ClientError> {
+        let secrets = DropSecrets::generate()?;
+        let persona = self.persona(secrets.scope)?;
+        let transport = self.new_transport();
+        let session = self.session_with(&transport);
+        let options = DropOptions {
+            attribution,
+            lifetime: lifetime.min(MAX_LIFETIME),
+            ..DropOptions::default()
+        };
+        let journal = self.browser_mutation_journal_with(&transport)?;
+        let mutation_journal = Arc::clone(&journal) as Arc<dyn MutationJournal>;
+        Ok(Operation::new(transport, async move {
+            let drop = Drop::create_journaled(
+                &session,
+                secrets,
+                persona,
+                &document,
+                options,
+                mutation_journal,
+            )
+            .await?;
+            let mut snapshot = snapshot(&drop)?;
+            snapshot.durable_shelf = Some(
+                journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            );
+            Ok(OpOutput::Drop(Box::new(snapshot)))
+        }))
+    }
+
+    /// Opens a Drop from a link.
+    pub fn open(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        self.open_action(link, false)
+    }
+
+    /// Atomically retains the current document and removes prior content history.
+    pub fn compact_history(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        Capability::parse(link)?.require(fubix_proto::rights::Rights::CONTROLLER)?;
+        self.open_action(link, true)
+    }
+
+    fn open_action(&self, link: &str, compact: bool) -> Result<EngineOperation, ClientError> {
+        let capability = Capability::parse(link)?;
+        let scope = capability.scope;
+        let persona = self.persona(scope)?;
+        let mut checkpoints: Vec<_> = self
+            .shelf
+            .get(scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let (pending, destructive) = self.pending_for_scope(scope)?;
+        let transport = self.new_transport();
+        let journal = (compact || pending.is_some() || destructive.is_some())
+            .then(|| self.browser_mutation_journal_with(&transport))
+            .transpose()?;
+        let session = self.session_with(&transport);
+        Ok(Operation::new(transport, async move {
+            let mut already_compacted = false;
+            if let Some(operation) = destructive {
+                let recovery = Arc::clone(journal.as_ref().ok_or_else(|| {
+                    ClientError::LocalState(
+                        "destructive operation has no durability journal".into(),
+                    )
+                })?);
+                Drop::reconcile_destructive(
+                    &session,
+                    &operation,
+                    Arc::clone(&recovery) as Arc<dyn MutationJournal>,
+                )
+                .await?;
                 if operation.operation == fubix_proto::wire::Operation::Delete {
-                    return Ok(OpOutput::Removed { scope });
+                    return Err(ClientError::Unavailable);
                 }
+                already_compacted =
+                    operation.operation == fubix_proto::wire::Operation::CompactHistory;
+                checkpoints = recovery
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(scope)
+                    .and_then(|entry| entry.checkpoint.clone())
+                    .into_iter()
+                    .collect();
             }
-            if let Some(mutation) = pending.into_iter().next() {
+            let mutation_journal = journal
+                .as_ref()
+                .map(|journal| Arc::clone(journal) as Arc<dyn MutationJournal>);
+            let mut drop = Drop::open_reconciling_mutation(
+                &session,
+                capability,
+                persona,
+                checkpoints,
+                pending,
+                mutation_journal,
+            )
+            .await?;
+            if compact && !already_compacted {
+                let durable = journal.as_ref().ok_or_else(|| {
+                    ClientError::LocalState("compaction has no durability journal".into())
+                })?;
+                drop.set_mutation_journal(durable.clone());
+                drop.compact_history().await?;
+            }
+            let mut snapshot = snapshot(&drop)?;
+            if let Some(journal) = journal {
+                snapshot.durable_shelf = Some(
+                    journal
+                        .shelf
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone(),
+                );
+            }
+            Ok(OpOutput::Drop(Box::new(snapshot)))
+        }))
+    }
+
+    /// Appends a revision.
+    pub fn edit(&self, link: &str, document: Document) -> Result<EngineOperation, ClientError> {
+        let capability = Capability::parse(link)?;
+        let scope = capability.scope;
+        let persona = self.persona(scope)?;
+        let mut checkpoints: Vec<_> = self
+            .shelf
+            .get(scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let (pending, destructive) = self.pending_for_scope(scope)?;
+        let transport = self.new_transport();
+        let journal = self.browser_mutation_journal_with(&transport)?;
+        let session = self.session_with(&transport);
+        Ok(Operation::new(transport, async move {
+            if let Some(operation) = destructive {
+                Drop::reconcile_destructive(
+                    &session,
+                    &operation,
+                    Arc::clone(&journal) as Arc<dyn MutationJournal>,
+                )
+                .await?;
+                if operation.operation == fubix_proto::wire::Operation::Delete {
+                    return Err(ClientError::Unavailable);
+                }
+                checkpoints = journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(scope)
+                    .and_then(|entry| entry.checkpoint.clone())
+                    .into_iter()
+                    .collect();
+            }
+            let mut drop = Drop::open_reconciling_mutation(
+                &session,
+                capability,
+                persona,
+                checkpoints,
+                pending,
+                Some(Arc::clone(&journal) as Arc<dyn MutationJournal>),
+            )
+            .await?;
+            drop.set_mutation_journal(Arc::clone(&journal) as Arc<dyn MutationJournal>);
+            drop.edit(&document).await?;
+            let mut snapshot = snapshot(&drop)?;
+            snapshot.durable_shelf = Some(
+                journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            );
+            Ok(OpOutput::Drop(Box::new(snapshot)))
+        }))
+    }
+
+    /// Verifies and installs a completed countersigned Grant.
+    pub fn install_grant(&self, link: &str, token: &str) -> Result<EngineOperation, ClientError> {
+        let capability = Capability::parse(link)?;
+        let scope = capability.scope;
+        let grant = decode_grant_token(token)?;
+        let persona = self.persona(scope)?;
+        let mut checkpoints: Vec<_> = self
+            .shelf
+            .get(scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let (pending, destructive) = self.pending_for_scope(scope)?;
+        let transport = self.new_transport();
+        let journal = self.browser_mutation_journal_with(&transport)?;
+        let session = self.session_with(&transport);
+        Ok(Operation::new(transport, async move {
+            if let Some(operation) = destructive {
+                Drop::reconcile_destructive(
+                    &session,
+                    &operation,
+                    Arc::clone(&journal) as Arc<dyn MutationJournal>,
+                )
+                .await?;
+                if operation.operation == fubix_proto::wire::Operation::Delete {
+                    return Err(ClientError::Unavailable);
+                }
+                checkpoints = journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(scope)
+                    .and_then(|entry| entry.checkpoint.clone())
+                    .into_iter()
+                    .collect();
+            }
+            let mut drop = Drop::open_reconciling_mutation(
+                &session,
+                capability,
+                persona,
+                checkpoints,
+                pending,
+                Some(Arc::clone(&journal) as Arc<dyn MutationJournal>),
+            )
+            .await?;
+            drop.set_mutation_journal(Arc::clone(&journal) as Arc<dyn MutationJournal>);
+            drop.install_grant(&grant).await?;
+            let mut snapshot = snapshot(&drop)?;
+            snapshot.durable_shelf = Some(
+                journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            );
+            Ok(OpOutput::Drop(Box::new(snapshot)))
+        }))
+    }
+
+    /// Removes a Drop from the service.
+    pub fn remove(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        let capability = Capability::parse(link)?;
+        let scope = capability.scope;
+        let persona = self.persona(scope)?;
+        let mut checkpoints: Vec<_> = self
+            .shelf
+            .get(scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .into_iter()
+            .collect();
+        let (pending, destructive) = self.pending_for_scope(scope)?;
+        let transport = self.new_transport();
+        let journal = self.browser_mutation_journal_with(&transport)?;
+        let session = self.session_with(&transport);
+        Ok(Operation::new(transport, async move {
+            if let Some(operation) = destructive {
+                Drop::reconcile_destructive(&session, &operation, journal.clone()).await?;
+                if operation.operation == fubix_proto::wire::Operation::Delete {
+                    let durable_shelf = Some(Box::new(
+                        journal
+                            .shelf
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
+                    ));
+                    return Ok(OpOutput::Removed {
+                        scope,
+                        durable_shelf,
+                    });
+                }
+                checkpoints = journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(scope)
+                    .and_then(|entry| entry.checkpoint.clone())
+                    .into_iter()
+                    .collect();
+            }
+            if let Some(mutation) = pending {
                 let mut drop = Drop::open_reconciling_mutation(
                     &session,
                     capability,
@@ -591,7 +724,17 @@ impl Engine {
                 drop.delete().await?;
             }
             journal.remove(scope).await?;
-            Ok(OpOutput::Removed { scope })
+            let durable_shelf = Some(Box::new(
+                journal
+                    .shelf
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ));
+            Ok(OpOutput::Removed {
+                scope,
+                durable_shelf,
+            })
         }))
     }
 
@@ -599,10 +742,11 @@ impl Engine {
     pub fn recover_shelf(&self) -> Result<EngineOperation, ClientError> {
         let key = self.recovery.as_ref().ok_or(ClientError::Unauthorized)?;
         let recovery = RecoveryKey::from_secret(SymmetricKey::new(*key.expose()));
-        let session = self.session();
+        let transport = self.new_transport();
+        let session = self.session_with(&transport);
         let now = self.now;
         let mut retained = self.shelf.clone();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
+        Ok(Operation::new(transport, async move {
             let recovered = Shelf::recover(&session, &recovery, now)
                 .await?
                 .into_complete()?;
@@ -626,8 +770,9 @@ impl Engine {
             return Err(ClientError::Unauthorized);
         }
         let mut shelf = self.shelf.clone();
-        let session = self.session();
-        Ok(Operation::new(Arc::clone(&self.transport), async move {
+        let transport = self.new_transport();
+        let session = self.session_with(&transport);
+        Ok(Operation::new(transport, async move {
             let slots = shelf.publish(&session).await?;
             Ok(OpOutput::Published {
                 slots,
@@ -648,8 +793,18 @@ impl Engine {
                 }
                 self.shelf
                     .record_authenticated(&snapshot.authenticated, self.now)?;
+                self.last_document.clone_from(&snapshot.document);
             }
-            OpOutput::Removed { scope } => self.shelf.forget(*scope),
+            OpOutput::Removed {
+                scope,
+                durable_shelf,
+            } => {
+                if let Some(shelf) = durable_shelf {
+                    self.shelf = (**shelf).clone();
+                }
+                self.shelf.forget(*scope);
+                self.last_document = None;
+            }
             OpOutput::Recovered(shelf) | OpOutput::Published { shelf, .. } => {
                 self.shelf = (**shelf).clone();
             }
@@ -666,7 +821,7 @@ impl Engine {
                 json.key("drop");
                 self.render_drop(&mut json, snapshot);
             }
-            OpOutput::Removed { scope } => {
+            OpOutput::Removed { scope, .. } => {
                 json.field("removed", &scope.to_base32());
             }
             OpOutput::Recovered(shelf) => {
@@ -707,9 +862,18 @@ impl Engine {
         json.key("files").array();
         if let Some(document) = &snapshot.document {
             for file in &document.files {
+                let (media_kind, label) = match &file.kind {
+                    MediaKind::PlainText => ("plain", ""),
+                    MediaKind::Markdown => ("markdown", ""),
+                    MediaKind::Code { language } => ("code", language.as_str()),
+                    MediaKind::Binary { media_type } => ("binary", media_type.as_str()),
+                    _ => ("binary", ""),
+                };
                 json.object()
                     .field("name", &file.name)
                     .field("kind", &file.kind.to_string())
+                    .field("mediaKind", media_kind)
+                    .field("label", label)
                     .field_bool("renderable", file.kind.is_renderable())
                     .field_number("bytes", file.len() as u64)
                     .field_number("lines", file.line_count() as u64)
@@ -1826,5 +1990,122 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert!(pending_destructive.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_identity_checked_rejects_wrong_key_without_mutating_engine() {
+        let mut engine = Engine::new("https://drop.example", Timestamp::from_secs(1_700_000_000));
+        let original_key = engine.generate_identity().unwrap();
+        let original_fp = engine.recovery_fingerprint().unwrap();
+        let sealed_shelf = engine.export_shelf().unwrap();
+
+        let other = RecoveryKey::generate().unwrap();
+        let other_text = recovery::encode(&other);
+
+        let err = engine
+            .import_identity_checked(&other_text, Some(&sealed_shelf), None, None)
+            .unwrap_err();
+        assert!(matches!(err, ClientError::ShelfCorrupt));
+        assert_eq!(
+            engine.recovery_fingerprint().as_deref(),
+            Some(original_fp.as_str())
+        );
+
+        // The real key opens the sealed Shelf cleanly.
+        engine
+            .import_identity_checked(&original_key, Some(&sealed_shelf), None, None)
+            .unwrap();
+        assert_eq!(
+            engine.recovery_fingerprint().as_deref(),
+            Some(original_fp.as_str())
+        );
+    }
+
+    #[test]
+    fn operations_use_isolated_transports_and_do_not_cross_deliver() {
+        let mut engine = Engine::new("https://drop.example", Timestamp::from_secs(1_700_000_000));
+        engine.generate_identity().unwrap();
+        let secrets = DropSecrets::generate().unwrap();
+        let link = Capability::owner(
+            Version::CURRENT,
+            secrets.scope,
+            secrets.root,
+            secrets.authority,
+        )
+        .to_link("https://drop.example");
+
+        let mut op_a = engine.open(&link).unwrap();
+        let mut op_b = engine.open(&link).unwrap();
+        let Some(crate::driver::Step::Requests(req_a)) = op_a.step() else {
+            panic!("op_a should request");
+        };
+        let Some(crate::driver::Step::Requests(req_b)) = op_b.step() else {
+            panic!("op_b should request");
+        };
+        assert_eq!(req_a[0].id, 1);
+        assert_eq!(req_b[0].id, 1);
+
+        // Responding to op_a must not deliver to op_b.
+        op_a.respond(req_a[0].id, Err(TransportError::Status(404)));
+        assert!(
+            op_b.step().is_none(),
+            "op_b must still be awaiting its own response"
+        );
+        assert!(matches!(
+            op_a.step(),
+            Some(crate::driver::Step::Done(Err(ClientError::Transport(
+                TransportError::Status(404)
+            ))))
+        ));
+    }
+
+    #[test]
+    fn apply_removed_retains_terminal_delete_receipt_and_clears_last_document() {
+        let mut engine = Engine::new("https://drop.example", Timestamp::from_secs(1_700_000_000));
+        engine.generate_identity().unwrap();
+        let secrets = DropSecrets::generate().unwrap();
+        let capability = Capability::owner(
+            Version::CURRENT,
+            secrets.scope,
+            secrets.root,
+            secrets.authority,
+        );
+        let mut shelf_with_receipt = engine.shelf().clone();
+        let transport = Arc::new(StepTransport::new("https://drop.example"));
+        let session = Session::new(transport as Arc<dyn Transport>);
+        let prepared = session
+            .prepare_destructive(
+                fubix_proto::wire::Operation::Delete,
+                capability.head_locator().unwrap(),
+                Vec::new(),
+                1,
+                Digest::from_bytes([0x89; 32]),
+                Timestamp::from_secs(1_700_100_000),
+                &capability.signing_key().unwrap(),
+                ROOT_GRANT_ID,
+            )
+            .unwrap();
+        let receipt = fubix_proto::wire::DestructiveReceipt {
+            target_count: 1,
+            removed_count: 1,
+            missing_count: 0,
+            terminal_manifest: Digest::from_bytes([0x8b; 32]),
+            ..prepared.expected_receipt()
+        };
+        shelf_with_receipt
+            .anchor_destructive_receipt(capability.scope, &capability, receipt)
+            .unwrap();
+
+        engine
+            .apply(&OpOutput::Removed {
+                scope: capability.scope,
+                durable_shelf: Some(Box::new(shelf_with_receipt)),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.shelf().destructive_receipt(capability.scope),
+            Some(&receipt)
+        );
+        assert!(engine.drop_file_bytes(0).is_none());
     }
 }

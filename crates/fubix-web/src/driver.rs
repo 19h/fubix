@@ -116,9 +116,18 @@ impl StepTransport {
 
     fn claim_id(&self) -> u32 {
         let mut next = self.next_id.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = *next;
-        *next = next.wrapping_add(1).max(1);
-        id
+        let responses = self
+            .responses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let id = *next;
+            *next = next.wrapping_add(1).max(1);
+            if !responses.contains_key(&id) && !pending.iter().any(|req| req.id == id) {
+                return id;
+            }
+        }
     }
 }
 

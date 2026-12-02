@@ -1,14 +1,14 @@
 //! The WebAssembly boundary.
 //!
-//! This module is the only place in the workspace that contains `unsafe`, and it
-//! contains exactly as much as moving bytes across a WebAssembly linear-memory
-//! boundary requires: reading a host-provided slice, and handing back an
-//! allocation the host will free. Everything above it is safe Rust.
+//! Together with `random.rs`, this module owns the only `unsafe` in the
+//! workspace: moving bytes across the WebAssembly linear-memory boundary and
+//! exporting C-ABI symbols. Everything above it is safe Rust.
 //!
 //! # Conventions
 //!
+//! * The host checks [`fubix_abi_version`] immediately after instantiation.
 //! * The host allocates input buffers with [`fubix_alloc`] and frees them with
-//!   [`fubix_free`].
+//!   [`fubix_free`], which wipes the allocation with `zeroize` before release.
 //! * Every function that returns data returns a pointer to a buffer laid out as
 //!   `[u32 little-endian length][payload]`. The host reads the length, copies the
 //!   payload, and frees `4 + length` bytes.
@@ -17,16 +17,6 @@
 //! * Nothing panics across the boundary. A WebAssembly panic aborts the module
 //!   and takes every key in memory with it, so every fallible path returns a
 //!   handle of zero or an error buffer instead.
-//!
-//! `unsafe` is permitted in this module and nowhere else in the workspace. Every
-//! block below carries a `SAFETY` comment stating the host contract it relies on,
-//! and `clippy::undocumented_unsafe_blocks` is denied so that a future block
-//! without one does not compile.
-
-#![expect(
-    unsafe_code,
-    reason = "the WebAssembly boundary; every unsafe block below states its contract"
-)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,10 +24,14 @@ use std::collections::BTreeMap;
 use fubix_client::ClientError;
 use fubix_proto::objects::{AttributionMode, Document, DocumentFile, MediaKind};
 use fubix_proto::time::{Duration, Timestamp};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::driver::Step;
 use crate::engine::{Engine, EngineOperation, render_error};
 use crate::json::Json;
+
+/// Current binary ABI version exported to the host shell/worker.
+pub const ABI_VERSION: u32 = 1;
 
 thread_local! {
     static ENGINES: RefCell<Table<Engine>> = RefCell::new(Table::new());
@@ -62,10 +56,14 @@ impl<T> Table<T> {
     }
 
     fn insert(&mut self, value: T) -> u32 {
-        let handle = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
-        self.items.insert(handle, value);
-        handle
+        loop {
+            let handle = self.next;
+            self.next = self.next.wrapping_add(1).max(1);
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.items.entry(handle) {
+                slot.insert(value);
+                return handle;
+            }
+        }
     }
 
     fn get_mut(&mut self, handle: u32) -> Option<&mut T> {
@@ -82,20 +80,24 @@ fn set_error(message: impl Into<String>) {
 }
 
 // ---------------------------------------------------------------------------
-// Memory
+// Memory & versioning
 // ---------------------------------------------------------------------------
 
 /// Largest buffer this module will allocate or accept, matching the protocol's
 /// own object limit plus framing.
 const MAX_BUFFER: usize = 8 << 20;
 
+/// Returns the binary ABI version so the host can fail closed on mismatch.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
+#[unsafe(no_mangle)]
+pub extern "C" fn fubix_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 /// The layout every buffer this module hands out is allocated with.
 ///
 /// Byte-aligned and exactly `len` bytes, so that the corresponding `dealloc` is
-/// unambiguous. `Vec` is deliberately not used for this: `Vec::with_capacity`
-/// promises *at least* the requested capacity, and `Vec::from_raw_parts` requires
-/// the exact one, so round-tripping a `Vec` through a raw pointer is only
-/// accidentally correct.
+/// unambiguous.
 fn layout_for(len: usize) -> Option<std::alloc::Layout> {
     (len > 0 && len <= MAX_BUFFER)
         .then(|| std::alloc::Layout::from_size_align(len, 1).ok())
@@ -106,6 +108,7 @@ fn layout_for(len: usize) -> Option<std::alloc::Layout> {
 ///
 /// Returns null when the length is unreasonable, which the host treats as
 /// out-of-memory rather than proceeding with a dangling pointer.
+#[expect(unsafe_code, reason = "WebAssembly linear-memory allocator export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_alloc(len: usize) -> *mut u8 {
     let Some(layout) = layout_for(len) else {
@@ -115,13 +118,17 @@ pub extern "C" fn fubix_alloc(len: usize) -> *mut u8 {
     unsafe { std::alloc::alloc(layout) }
 }
 
-/// Frees a buffer previously returned by this module.
+/// Wipes and frees a buffer previously returned by this module.
 ///
 /// # Safety
 ///
 /// `pointer` must be a buffer returned by [`fubix_alloc`] or by a function of
 /// this module that returns data, `len` must be the length that buffer was
 /// created with, and the buffer must not have been freed already.
+#[expect(
+    unsafe_code,
+    reason = "WebAssembly linear-memory deallocator with volatile wipe"
+)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_free(pointer: *mut u8, len: usize) {
     let Some(layout) = layout_for(len) else {
@@ -131,8 +138,14 @@ pub unsafe extern "C" fn fubix_free(pointer: *mut u8, len: usize) {
         return;
     }
     // SAFETY: the caller guarantees `pointer` came from this module's allocator
-    // with exactly `layout`, and has not been freed.
-    unsafe { std::alloc::dealloc(pointer, layout) }
+    // with exactly `layout`, is writable for `layout.size()` bytes, and has not
+    // been freed. Volatile zeroization runs before release so secrets carried
+    // across the ABI boundary do not linger in the heap freelist.
+    unsafe {
+        let slice = core::slice::from_raw_parts_mut(pointer, layout.size());
+        slice.zeroize();
+        std::alloc::dealloc(pointer, layout);
+    }
 }
 
 /// Borrows a host-provided buffer.
@@ -141,6 +154,7 @@ pub unsafe extern "C" fn fubix_free(pointer: *mut u8, len: usize) {
 ///
 /// `pointer` must address `len` initialised bytes that stay valid for the
 /// duration of the call.
+#[expect(unsafe_code, reason = "read host-provided bytes across linear memory")]
 unsafe fn input<'a>(pointer: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
@@ -158,12 +172,17 @@ unsafe fn input<'a>(pointer: *const u8, len: usize) -> Option<&'a [u8]> {
 /// # Safety
 ///
 /// As [`input`].
+#[expect(unsafe_code, reason = "read host-provided UTF-8 across linear memory")]
 unsafe fn input_str<'a>(pointer: *const u8, len: usize) -> Option<&'a str> {
     // SAFETY: delegated to the caller's obligation on `input`.
     core::str::from_utf8(unsafe { input(pointer, len) }?).ok()
 }
 
 /// Hands a payload to the host as `[u32 length][payload]`.
+#[expect(
+    unsafe_code,
+    reason = "allocate and copy length-prefixed return buffer"
+)]
 fn into_buffer(payload: &[u8]) -> *mut u8 {
     let Ok(len) = u32::try_from(payload.len()) else {
         return core::ptr::null_mut();
@@ -192,6 +211,7 @@ fn into_json(text: &str) -> *mut u8 {
 }
 
 /// Returns the last error message, or null if there is none.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_take_error() -> *mut u8 {
     let message = LAST_ERROR.with_borrow_mut(Option::take);
@@ -208,6 +228,7 @@ pub extern "C" fn fubix_take_error() -> *mut u8 {
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_engine_new(
     origin: *const u8,
@@ -224,12 +245,14 @@ pub unsafe extern "C" fn fubix_engine_new(
 }
 
 /// Releases an engine and everything it holds.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_engine_free(engine: u32) {
     ENGINES.with_borrow_mut(|table| drop(table.remove(engine)));
 }
 
 /// Updates the engine's clock.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_engine_set_time(engine: u32, now_secs: u64) {
     ENGINES.with_borrow_mut(|table| {
@@ -240,10 +263,15 @@ pub extern "C" fn fubix_engine_set_time(engine: u32, now_secs: u64) {
 }
 
 /// Generates a Recovery Key. Returns it in its checksummed text form.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_identity_generate(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| match engine.generate_identity() {
-        Ok(text) => into_json(&crate::json::string(&text)),
+        Ok(text) => {
+            let text = Zeroizing::new(text);
+            let encoded = Zeroizing::new(crate::json::string(&text));
+            into_json(&encoded)
+        }
         Err(error) => into_json(&render_error(&error)),
     })
 }
@@ -254,6 +282,7 @@ pub extern "C" fn fubix_identity_generate(engine: u32) -> *mut u8 {
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_identity_import(
     engine: u32,
@@ -272,7 +301,57 @@ pub unsafe extern "C" fn fubix_identity_import(
     })
 }
 
+/// Validates an existing Recovery Key against any already-stored sealed Shelf
+/// and pending journals before adopting it. Leaves the engine untouched if
+/// decryption fails.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialised bytes,
+/// which must remain valid for the duration of the call. Zero-length slices may
+/// pass null.
+#[expect(
+    unsafe_code,
+    reason = "WebAssembly C-ABI export reading host UTF-8 and optional sealed buffers"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_identity_import_checked(
+    engine: u32,
+    text: *const u8,
+    text_len: usize,
+    shelf: *const u8,
+    shelf_len: usize,
+    mutations: *const u8,
+    mutations_len: usize,
+    destructive: *const u8,
+    destructive_len: usize,
+) -> *mut u8 {
+    // SAFETY: delegated to this function's own safety contract.
+    let (Some(text), Some(shelf), Some(mutations), Some(destructive)) = (unsafe {
+        (
+            input_str(text, text_len),
+            input(shelf, shelf_len),
+            input(mutations, mutations_len),
+            input(destructive, destructive_len),
+        )
+    }) else {
+        return into_json(&render_error(&ClientError::Verification(
+            "invalid Recovery Key or sealed buffer input".into(),
+        )));
+    };
+    let shelf_opt = (!shelf.is_empty()).then_some(shelf);
+    let mutations_opt = (!mutations.is_empty()).then_some(mutations);
+    let destructive_opt = (!destructive.is_empty()).then_some(destructive);
+    with_engine(engine, |engine| {
+        match engine.import_identity_checked(text, shelf_opt, mutations_opt, destructive_opt) {
+            Ok(()) => into_json(&engine.identity_json()),
+            Err(error) => into_json(&render_error(&error)),
+        }
+    })
+}
+
 /// Forgets the Recovery Key held in memory.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_identity_forget(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| {
@@ -282,30 +361,36 @@ pub extern "C" fn fubix_identity_forget(engine: u32) -> *mut u8 {
 }
 
 /// The identity panel.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_identity_json(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| into_json(&engine.identity_json()))
 }
 
 /// The Recovery Key in grouped text form, for the reveal gate.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_identity_reveal(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| {
         engine
             .recovery_text()
             .map_or_else(core::ptr::null_mut, |text| {
-                into_json(&crate::json::string(&text))
+                let text = Zeroizing::new(text);
+                let encoded = Zeroizing::new(crate::json::string(&text));
+                into_json(&encoded)
             })
     })
 }
 
 /// The Shelf listing.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_shelf_json(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| into_json(&engine.shelf_json()))
 }
 
 /// Clears in-memory durable state before a fenced IndexedDB reload.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_persistent_state_reset(engine: u32) -> u32 {
     ENGINES.with_borrow_mut(|engines| {
@@ -317,6 +402,7 @@ pub extern "C" fn fubix_persistent_state_reset(engine: u32) -> u32 {
 }
 
 /// The sealed Shelf, for the host to persist.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_shelf_export(engine: u32) -> *mut u8 {
     with_engine(engine, |engine| {
@@ -332,6 +418,7 @@ pub extern "C" fn fubix_shelf_export(engine: u32) -> *mut u8 {
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host bytes")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_shelf_import(engine: u32, bytes: *const u8, len: usize) -> *mut u8 {
     // SAFETY: delegated to this function's own safety contract.
@@ -344,12 +431,52 @@ pub unsafe extern "C" fn fubix_shelf_import(engine: u32, bytes: *const u8, len: 
     })
 }
 
+/// Merges an exported sealed Shelf backup without downgrading existing local
+/// checkpoints or annotations.
+///
+/// # Safety
+///
+/// Every pointer argument must address the stated number of initialised bytes,
+/// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host bytes")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_shelf_import_backup(
+    engine: u32,
+    bytes: *const u8,
+    len: usize,
+) -> *mut u8 {
+    // SAFETY: delegated to this function's own safety contract.
+    let Some(bytes) = (unsafe { input(bytes, len) }) else {
+        return into_json(&render_error(&ClientError::ShelfCorrupt));
+    };
+    with_engine(engine, |engine| match engine.merge_shelf_backup(bytes) {
+        Ok(()) => into_json(&engine.shelf_json()),
+        Err(error) => into_json(&render_error(&error)),
+    })
+}
+
+/// Returns the raw bytes of file `index` in the most recently opened or created
+/// Drop, enabling lossless binary and large-file downloads without JSON bloat.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
+#[unsafe(no_mangle)]
+pub extern "C" fn fubix_drop_file_bytes(engine: u32, index: u32) -> *mut u8 {
+    with_engine(engine, |engine| {
+        let Ok(index) = usize::try_from(index) else {
+            return core::ptr::null_mut();
+        };
+        engine
+            .drop_file_bytes(index)
+            .map_or_else(core::ptr::null_mut, into_buffer)
+    })
+}
+
 /// Restores the encrypted exact-successor journal after a browser crash.
 ///
 /// # Safety
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host bytes")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_mutations_import(
     engine: u32,
@@ -372,8 +499,9 @@ pub unsafe extern "C" fn fubix_mutations_import(
 ///
 /// # Safety
 ///
-/// Every pointer argument must address the stated number of initialized bytes
+/// Every pointer argument must address the stated number of initialised bytes
 /// and remain valid for this call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host bytes")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_destructive_import(
     engine: u32,
@@ -398,6 +526,7 @@ pub unsafe extern "C" fn fubix_destructive_import(
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_capability_json(
     engine: u32,
@@ -417,6 +546,7 @@ pub unsafe extern "C" fn fubix_capability_json(
 }
 
 /// The statement a browser client must always show.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_honesty_statement() -> *mut u8 {
     into_json(&crate::json::string(Engine::honesty_statement()))
@@ -438,6 +568,7 @@ fn with_engine(handle: u32, action: impl FnOnce(&mut Engine) -> *mut u8) -> *mut
 // ---------------------------------------------------------------------------
 
 /// Starts building a document.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_doc_new() -> u32 {
     DOCUMENTS.with_borrow_mut(|table| table.insert(Document::default()))
@@ -449,6 +580,7 @@ pub extern "C" fn fubix_doc_new() -> u32 {
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_doc_title(doc: u32, title: *const u8, len: usize) -> u32 {
     // SAFETY: delegated to this function's own safety contract.
@@ -472,6 +604,7 @@ pub unsafe extern "C" fn fubix_doc_title(doc: u32, title: *const u8, len: usize)
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host bytes")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_doc_file(
     doc: u32,
@@ -517,6 +650,7 @@ pub unsafe extern "C" fn fubix_doc_file(
 }
 
 /// Discards a document under construction.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_doc_free(doc: u32) {
     DOCUMENTS.with_borrow_mut(|table| drop(table.remove(doc)));
@@ -548,6 +682,7 @@ fn start(
 }
 
 /// Starts creating a Drop from a built document.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_op_create(engine: u32, doc: u32, ttl_secs: u64, attribution: u32) -> u32 {
     let Some(document) = take_document(doc) else {
@@ -574,6 +709,7 @@ pub extern "C" fn fubix_op_create(engine: u32, doc: u32, ttl_secs: u64, attribut
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_open(engine: u32, link: *const u8, len: usize) -> u32 {
     // SAFETY: delegated to this function's own safety contract.
@@ -590,6 +726,7 @@ pub unsafe extern "C" fn fubix_op_open(engine: u32, link: *const u8, len: usize)
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_edit(engine: u32, link: *const u8, len: usize, doc: u32) -> u32 {
     // SAFETY: delegated to this function's own safety contract.
@@ -606,6 +743,7 @@ pub unsafe extern "C" fn fubix_op_edit(engine: u32, link: *const u8, len: usize,
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_grant_install(
     engine: u32,
@@ -630,6 +768,7 @@ pub unsafe extern "C" fn fubix_op_grant_install(
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_compact_history(engine: u32, link: *const u8, len: usize) -> u32 {
     // SAFETY: delegated to this function's own safety contract.
@@ -646,6 +785,7 @@ pub unsafe extern "C" fn fubix_op_compact_history(engine: u32, link: *const u8, 
 ///
 /// Every pointer argument must address the stated number of initialised bytes,
 /// which must remain valid for the duration of the call.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_remove(engine: u32, link: *const u8, len: usize) -> u32 {
     // SAFETY: delegated to this function's own safety contract.
@@ -657,12 +797,14 @@ pub unsafe extern "C" fn fubix_op_remove(engine: u32, link: *const u8, len: usiz
 }
 
 /// Starts rebuilding the Shelf from the Recovery Key.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_op_recover(engine: u32) -> u32 {
     start(engine, |engine| engine.recover_shelf())
 }
 
 /// Starts publishing changed catalog slots.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_op_publish(engine: u32) -> u32 {
     start(engine, |engine| engine.publish_shelf())
@@ -685,6 +827,10 @@ mod status {
 ///
 /// `body` must address `body_len` initialised bytes that remain valid for the
 /// duration of the call.
+#[expect(
+    unsafe_code,
+    reason = "WebAssembly C-ABI export reading response bytes"
+)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fubix_op_respond(
     operation: u32,
@@ -723,6 +869,7 @@ pub unsafe extern "C" fn fubix_op_respond(
 ///   independent and may be performed concurrently;
 /// * `{"state":"done",…}` — the result;
 /// * `{"state":"error",…}` — the operation failed.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_op_poll(engine: u32, operation: u32) -> *mut u8 {
     let step = OPERATIONS
@@ -768,6 +915,7 @@ pub extern "C" fn fubix_op_poll(engine: u32, operation: u32) -> *mut u8 {
 }
 
 /// Releases an operation.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn fubix_op_free(operation: u32) {
     OPERATIONS.with_borrow_mut(|table| drop(table.remove(operation)));
@@ -777,6 +925,7 @@ pub extern "C" fn fubix_op_free(operation: u32) {
 mod tests {
     use super::*;
 
+    #[expect(unsafe_code, reason = "test helper reading and freeing ABI buffers")]
     fn take(pointer: *mut u8) -> Vec<u8> {
         assert!(!pointer.is_null(), "expected a buffer");
         // SAFETY: the pointer came from `into_buffer`, whose layout is a
@@ -803,10 +952,30 @@ mod tests {
     }
 
     /// Opens an engine over a string that outlives the call.
+    #[expect(unsafe_code, reason = "test helper calling FFI constructor")]
     fn engine_over(origin: &str) -> u32 {
         let (pointer, len) = bytes_of(origin);
         // SAFETY: `origin` is a live `&str` for the duration of the call.
         unsafe { fubix_engine_new(pointer, len, 1_700_000_000) }
+    }
+
+    #[test]
+    fn abi_version_is_exported() {
+        assert_eq!(fubix_abi_version(), ABI_VERSION);
+    }
+
+    #[test]
+    fn handle_table_skips_in_use_handles_on_wraparound() {
+        let mut table = Table::new();
+        let first = table.insert("first");
+        assert_eq!(first, 1);
+        table.next = u32::MAX;
+        let max_handle = table.insert("max");
+        assert_eq!(max_handle, u32::MAX);
+        // Wrap skips 0 and live handle 1, landing on 2.
+        let wrapped = table.insert("wrapped");
+        assert_eq!(wrapped, 2);
+        assert_eq!(table.items.get(&1), Some(&"first"));
     }
 
     #[test]
@@ -829,6 +998,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "test exercises FFI document builder")]
     fn a_document_is_built_across_calls_and_consumed_once() {
         let doc = fubix_doc_new();
         assert_ne!(doc, 0);
@@ -860,6 +1030,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "test exercises FFI media kind rejection")]
     fn an_unknown_media_kind_is_refused() {
         let doc = fubix_doc_new();
         let (name, name_len) = bytes_of("a.txt");
@@ -883,6 +1054,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "test exercises FFI error reporting")]
     fn operations_against_a_missing_engine_fail_rather_than_panic() {
         let (link, len) = bytes_of("v10/nonsense");
         // SAFETY: the pointer addresses a live string literal.
@@ -892,6 +1064,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "test exercises FFI capability inspection")]
     fn a_capability_query_needs_no_network() {
         let engine = engine_over("https://drop.example");
         text(fubix_identity_generate(engine));
@@ -915,6 +1088,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "test exercises FFI Shelf round-trip and backup merge"
+    )]
     fn a_sealed_shelf_round_trips_through_the_host() {
         let engine = engine_over("https://drop.example");
         text(fubix_identity_generate(engine));
@@ -923,6 +1100,10 @@ mod tests {
         // SAFETY: the slice is live for the duration of the call.
         let restored = text(unsafe { fubix_shelf_import(engine, payload.as_ptr(), payload.len()) });
         assert!(restored.contains("\"count\":0"));
+        // SAFETY: the slice is live for the duration of the call.
+        let merged =
+            text(unsafe { fubix_shelf_import_backup(engine, payload.as_ptr(), payload.len()) });
+        assert!(merged.contains("\"count\":0"));
         fubix_engine_free(engine);
     }
 
@@ -941,6 +1122,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "test exercises FFI null/oversized input bounds")]
     fn oversized_and_null_inputs_are_refused() {
         assert!(fubix_alloc(0).is_null());
         assert!(fubix_alloc(MAX_BUFFER + 1).is_null());
