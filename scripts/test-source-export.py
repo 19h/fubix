@@ -66,7 +66,7 @@ class SourceExportTests(unittest.TestCase):
 
     def test_committed_database_inside_an_allowed_root_is_rejected(self) -> None:
         (self.repo / "crates/database.redb").write_bytes(b"operational state")
-        subprocess.run(["git", "add", "crates/database.redb"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "-f", "crates/database.redb"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-qm", "database fixture"], cwd=self.repo, check=True)
         result = self.run_export()
         self.assertNotEqual(result.returncode, 0)

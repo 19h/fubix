@@ -3,10 +3,14 @@ name: security
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [master, main]
     tags: ["v*"]
   schedule:
     - cron: "17 4 * * 1"
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -14,6 +18,7 @@ permissions:
 jobs:
   verify-build-and-attest:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -23,12 +28,12 @@ jobs:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v8.0.1
 
-      - name: Install the declared minimum Rust toolchain
+      - name: Install the declared Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          toolchain: "1.90"
+          toolchain: "1.90.0"
           targets: wasm32-unknown-unknown
-          components: clippy,rustfmt
+          components: clippy, rustfmt
 
       - name: Install pinned supply-chain tools
         run: |
@@ -36,18 +41,24 @@ jobs:
           cargo install cargo-deny --version 0.20.2 --locked
           cargo install cargo-cyclonedx --version 0.5.9 --locked
 
-      - name: Test and lint the locked workspace
+      - name: Format, lint, doc, and test the locked workspace (native + wasm32)
         run: |
           cargo fmt --all -- --check
           cargo test --locked --workspace --all-targets --all-features
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -p fubix-web -p fubix-client -p fubix-proto --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 
-      - name: Verify checked-in WASM and exercise the browser
+      - name: Verify checked-in WASM, check web assets, and exercise the browser
         run: |
           ./scripts/verify-web-build.sh
+          if strings web/fubix_web.wasm | grep -qE '(/home/|/Users/|/runner/|/media/)'; then
+            echo "developer/runner filesystem path leaked into WASM binary" >&2
+            exit 1
+          fi
           node --check web/app.js
           node --check web/storage.js
+          if [ -f web/worker.js ]; then node --check web/worker.js; fi
           ./scripts/test-browser.py
 
       - name: Exercise CLI compaction and both Shelf publication profiles
@@ -86,7 +97,7 @@ jobs:
         run: |
           ./scripts/stage-release.sh dist
 
-      - name: Generate reproducible CycloneDX SBOMs
+      - name: Generate reproducible CycloneDX SBOMs and re-verify release tree
         run: |
           cargo cyclonedx --manifest-path Cargo.toml --format json --spec-version 1.5 --target x86_64-unknown-linux-gnu --all-features --describe binaries -q
           mv crates/fubix-cli/fubix_bin.cdx.json dist/fubix-cli-sbom.json
@@ -96,6 +107,29 @@ jobs:
           mv crates/fubix-web/fubix_web_cdylib-rlib.cdx.json dist/fubix-web-sbom.json
           find crates -maxdepth 2 -type f -name '*.cdx.json' -delete
           ./scripts/write-release-manifest.py dist
+          ./scripts/verify-release.py dist
+
+      - name: Run live end-to-end browser tests against staged server
+        run: |
+          cat > "$RUNNER_TEMP/fubixd-ci.toml" <<EOF
+          listen = "127.0.0.1:8788"
+          [storage]
+          path = "$RUNNER_TEMP/fubix-ci-data"
+          [admission]
+          proof_of_work_difficulty = 10
+          [shell]
+          directory = "$PWD/dist/web"
+          EOF
+          ./dist/fubixd --config "$RUNNER_TEMP/fubixd-ci.toml" run &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8788/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          node scripts/browser-test.mjs http://127.0.0.1:8788
 
       - name: Attest native client SBOM
         if: github.event_name == 'push'
@@ -131,13 +165,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  independent-rebuild:
-    name: independent rebuild ${{ matrix.builder }}
-    runs-on: ubuntu-latest
+  cross-platform-test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        builder: [one, two]
+        os: [macos-latest, windows-latest]
     steps:
       - name: Check out the exact revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v8.0.1
@@ -146,29 +181,58 @@ jobs:
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: "1.90.0"
+
+      - name: Test the locked workspace
+        run: cargo test --locked --workspace --all-targets --all-features
+
+  independent-rebuild:
+    name: independent rebuild ${{ matrix.builder }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        builder: [one, two]
+    steps:
+      - name: Check out the exact revision into distinct paths
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v8.0.1
+        with:
+          path: build-${{ matrix.builder }}
+
+      - name: Install the declared Rust toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: "1.90.0"
           targets: wasm32-unknown-unknown
 
       - name: Record deterministic build identity
+        working-directory: build-${{ matrix.builder }}
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
           echo "FUBIX_SOURCE_REVISION=${GITHUB_SHA}" >> "$GITHUB_ENV"
 
-      - name: Build in an isolated target directory
-        run: CARGO_TARGET_DIR="$RUNNER_TEMP/fubix-target" ./scripts/stage-release.sh dist
+      - name: Build in isolated target and CARGO_HOME directories
+        working-directory: build-${{ matrix.builder }}
+        run: |
+          CARGO_HOME="$RUNNER_TEMP/cargo-${{ matrix.builder }}" \
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fubix-target-${{ matrix.builder }}" \
+            ./scripts/stage-release.sh dist
 
       - name: Verify the staged manifest and every covered byte
+        working-directory: build-${{ matrix.builder }}
         run: ./scripts/verify-release.py dist
 
       - name: Upload independent rebuild
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v8.0.1
         with:
           name: fubix-v10-rebuild-${{ matrix.builder }}
-          path: dist/
+          path: build-${{ matrix.builder }}/dist/
           if-no-files-found: error
 
   compare-independent-rebuilds:
     needs: independent-rebuild
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out verification script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v8.0.1

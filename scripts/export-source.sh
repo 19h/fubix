@@ -27,8 +27,9 @@ revision="$(git rev-parse --verify HEAD)"
 # Keep the export surface explicit. A newly committed operator file or
 # top-level data directory is not silently promoted into a source release.
 allow=(
-  .cargo .github .gitattributes .gitignore Cargo.lock Cargo.toml README.md crates deny.toml
-  docs formal mockup release rust-toolchain.toml scripts web
+  .cargo .github .gitattributes .gitignore CHANGELOG.md CONTRIBUTING.md Cargo.lock Cargo.toml
+  LICENSE README.md SECURITY.md crates deny.toml deploy docs formal fuzz
+  release rust-toolchain.toml scripts web
 )
 selected=()
 for path in "${allow[@]}"; do

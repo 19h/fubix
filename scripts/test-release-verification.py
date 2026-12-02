@@ -23,6 +23,7 @@ REQUIRED = (
     "web/fubix_web.wasm",
     "web/index.html",
     "web/storage.js",
+    "web/worker.js",
     "web/security-headers.txt",
 )
 
@@ -242,6 +243,38 @@ class ReleaseVerificationTests(unittest.TestCase):
         result = self.verify()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot snapshot release path", result.stdout)
+
+    def test_extra_unsigned_files_in_dist_are_rejected(self) -> None:
+        (self.dist / "web/malicious.js").write_bytes(b"alert(1)\n")
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected unsigned files", result.stdout)
+
+    def test_nested_manifest_or_sig_filenames_are_not_exempt(self) -> None:
+        (self.dist / "web/release-manifest.fake.sig").write_bytes(b"spoof\n")
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected unsigned files", result.stdout)
+
+    def test_output_snapshot_exports_verified_immutable_tree(self) -> None:
+        exported = self.directory / "verified-snapshot"
+        result = subprocess.run(
+            [
+                ROOT / "scripts/verify-trusted-release.py",
+                self.dist,
+                self.policy,
+                self.state,
+                "--output-snapshot",
+                exported,
+            ],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((exported / "fubix").is_file())
+        self.assertTrue((exported / "release-manifest.json").is_file())
 
 
 if __name__ == "__main__":

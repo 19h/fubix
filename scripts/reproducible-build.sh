@@ -14,26 +14,24 @@ trap cleanup EXIT
 for build in first second; do
   CARGO_TARGET_DIR="$scratch/target-$build" \
     "$root/scripts/stage-release.sh" "$scratch/dist-$build"
+  "$root/scripts/verify-release.py" "$scratch/dist-$build"
 done
 
-for build in first second; do
-  python3 - "$scratch/dist-$build" > "$scratch/$build-files" <<'PY'
-from pathlib import Path
-import sys
+python3 - "$scratch/dist-first" "$scratch/dist-second" <<'PY'
+import pathlib, sys
 
-root = Path(sys.argv[1])
-for path in sorted(root.rglob("*")):
-    if path.is_file():
-        print(path.relative_to(root).as_posix())
+first, second = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+files_a = sorted(p.relative_to(first).as_posix() for p in first.rglob("*") if p.is_file())
+files_b = sorted(p.relative_to(second).as_posix() for p in second.rglob("*") if p.is_file())
+if files_a != files_b:
+    raise SystemExit(f"file list mismatch: {files_a} != {files_b}")
+for rel in files_a:
+    if (first / rel).read_bytes() != (second / rel).read_bytes():
+        raise SystemExit(f"non-reproducible byte mismatch in {rel}")
 PY
-done
-cmp "$scratch/first-files" "$scratch/second-files"
-while IFS= read -r relative; do
-  cmp "$scratch/dist-first/$relative" "$scratch/dist-second/$relative"
-done < "$scratch/first-files"
 
 if [[ $# -eq 1 ]]; then
-  destination="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1")"
+  destination="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).absolute())' "$1")"
   if [[ -e "$destination" ]] && [[ -n "$(find "$destination" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
     printf 'refusing to overwrite non-empty release directory: %s\n' "$destination" >&2
     exit 2

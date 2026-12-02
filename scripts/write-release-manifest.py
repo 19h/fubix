@@ -7,11 +7,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 
 def fail(message: str) -> "NoReturn":
     raise SystemExit(message)
+
+
+def is_root_manifest_or_sig(dist: Path, path: Path) -> bool:
+    if path.parent != dist:
+        return False
+    return path.name == "release-manifest.json" or (
+        path.name.startswith("release-manifest.") and path.name.endswith(".sig")
+    )
 
 
 if len(sys.argv) != 2:
@@ -27,15 +36,26 @@ required = {
     "web/fubix_web.wasm",
     "web/index.html",
     "web/storage.js",
+    "web/worker.js",
     "web/security-headers.txt",
 }
-files = {
-    path.relative_to(dist).as_posix()
-    for path in dist.rglob("*")
-    if path.is_file()
-    and path.name != "release-manifest.json"
-    and not (path.name.startswith("release-manifest.") and path.name.endswith(".sig"))
-}
+
+files: set[str] = set()
+for dirpath, dirnames, filenames in os.walk(dist, followlinks=False):
+    current = Path(dirpath)
+    for dname in dirnames:
+        dpath = current / dname
+        if dpath.is_symlink():
+            fail(f"release tree contains a symlink directory: {dpath.relative_to(dist).as_posix()}")
+    for fname in filenames:
+        fpath = current / fname
+        st = fpath.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            fail(f"release tree contains a non-regular file: {fpath.relative_to(dist).as_posix()}")
+        if is_root_manifest_or_sig(dist, fpath):
+            continue
+        files.add(fpath.relative_to(dist).as_posix())
+
 missing = required - files
 if missing:
     fail(f"release staging tree is incomplete: {', '.join(sorted(missing))}")
