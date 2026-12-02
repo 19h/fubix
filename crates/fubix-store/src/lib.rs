@@ -53,6 +53,6 @@ pub use error::{Result, StoreError};
 pub use record::{Burial, ObjectRecord, Outcome, Tombstone};
 pub use shard::Counters;
 pub use store::{
-    DEFAULT_CACHE_BYTES, DEFAULT_MAX_BATCH, DEFAULT_QUEUE_DEPTH, DEFAULT_SHARDS, FetchedObject,
-    Stats, Store, StoreConfig,
+    CompactReport, DEFAULT_CACHE_BYTES, DEFAULT_MAX_BATCH, DEFAULT_QUEUE_DEPTH, DEFAULT_SHARDS,
+    FetchedObject, Stats, Store, StoreConfig, StoreUsage,
 };

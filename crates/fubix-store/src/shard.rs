@@ -31,14 +31,14 @@
 //! that receives `Accepted` has a durable write, which is what makes the client's
 //! transaction journal (and therefore its crash recovery) sound.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::node::{self, AuthorizedBatch, NodeSigner};
 use fubix_proto::node::{EvidenceKind, NodeEvidence};
 use fubix_proto::time::Timestamp;
-use redb::{Database, Durability};
+use redb::{Database, Durability, ReadableDatabase as _, ReadableTableMetadata as _};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::command::{CasCommand, CreateCommand, PurgeCommand};
@@ -75,6 +75,39 @@ pub struct Counters {
     pub collected: AtomicU64,
 }
 
+#[derive(Default)]
+struct BatchMetrics {
+    mutations: u64,
+    unavailable: u64,
+    rejected: u64,
+    collected: u64,
+    usage_dirty: bool,
+}
+
+impl BatchMetrics {
+    fn record(&mut self, outcome: &Outcome) {
+        self.mutations = self.mutations.saturating_add(1);
+        match outcome {
+            Outcome::Accepted { .. } | Outcome::Terminal(_) => {
+                self.usage_dirty = true;
+            }
+            Outcome::Unavailable => {
+                self.unavailable = self.unavailable.saturating_add(1);
+            }
+            Outcome::Rejected(_) => {
+                self.rejected = self.rejected.saturating_add(1);
+            }
+        }
+    }
+
+    fn commit_to(&self, counters: &Counters) {
+        Counters::add(&counters.mutations, self.mutations);
+        Counters::add(&counters.unavailable, self.unavailable);
+        Counters::add(&counters.rejected, self.rejected);
+        Counters::add(&counters.collected, self.collected);
+    }
+}
+
 impl Counters {
     fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -82,15 +115,6 @@ impl Counters {
 
     fn add(counter: &AtomicU64, value: u64) {
         counter.fetch_add(value, Ordering::Relaxed);
-    }
-
-    fn record(&self, outcome: &Outcome) {
-        Self::bump(&self.mutations);
-        match outcome {
-            Outcome::Accepted { .. } | Outcome::Terminal(_) => {}
-            Outcome::Unavailable => Self::bump(&self.unavailable),
-            Outcome::Rejected(_) => Self::bump(&self.rejected),
-        }
     }
 }
 
@@ -234,25 +258,16 @@ impl Pending {
 
     /// Fails the reply when the batch could not be committed.
     fn fail(self, error: &StoreError) {
-        let message = error.to_string();
         match self {
-            Self::Outcome(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
-            Self::Permit(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
-            Self::AuthorizedPurge(reply, _) => {
-                drop(reply.send(Err(StoreError::Engine(message))));
-            }
-            Self::Collect(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
-            Self::Check(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
-            Self::Bool(reply, _) => drop(reply.send(Err(StoreError::Engine(message)))),
-            Self::PurgeTargetReport(reply, _) => {
-                drop(reply.send(Err(StoreError::Engine(message))));
-            }
-            Self::PurgeExecutions(reply, _) => {
-                drop(reply.send(Err(StoreError::Engine(message))));
-            }
-            Self::PurgeExecution(reply, _) => {
-                drop(reply.send(Err(StoreError::Engine(message))));
-            }
+            Self::Outcome(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::Permit(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::AuthorizedPurge(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::Collect(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::Check(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::Bool(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::PurgeTargetReport(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::PurgeExecutions(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
+            Self::PurgeExecution(reply, _) => drop(reply.send(Err(error.clone_for_batch()))),
             Self::Flush(reply) => drop(reply.send(())),
         }
     }
@@ -262,8 +277,11 @@ impl Pending {
 #[derive(Debug)]
 pub(crate) struct Shard {
     pub(crate) node: NodeSigner,
+    path: PathBuf,
     database: Arc<Database>,
     writer: mpsc::Sender<Job>,
+    live_objects: Arc<AtomicU64>,
+    live_bytes: Arc<AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -284,7 +302,7 @@ impl Shard {
         path: &Path,
         config: ShardConfig,
         counters: &Arc<Counters>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, ConsistencyReport)> {
         let mut builder = Database::builder();
         builder.set_cache_size(config.cache_bytes);
         let database = Arc::new(builder.create(path)?);
@@ -301,39 +319,90 @@ impl Shard {
             )?;
         }
 
+        let mut startup_report = ConsistencyReport::default();
+
         let node = {
             let txn = database.begin_write()?;
             engine::initialize(&txn)?;
             let node = NodeSigner::open(&txn, index)?;
             if config.repair_on_open {
-                let _ = engine::check(&txn, true)?;
-                if !engine::check(&txn, false)?.is_consistent() {
-                    return Err(StoreError::Corrupt {
-                        context: "startup repair left an unsafe cross-table inconsistency",
-                    });
+                let first = engine::check(&txn, true)?;
+                if !first.is_consistent() {
+                    // Only re-scan when repair actually encountered anomalies
+                    // so clean startups execute a single pass instead of three.
+                    if !engine::check(&txn, false)?.is_consistent() {
+                        return Err(StoreError::Corrupt {
+                            context: "startup repair left an unsafe cross-table inconsistency",
+                        });
+                    }
                 }
+                startup_report = first;
             }
             txn.commit()?;
             node
         };
 
+        let (initial_objects, initial_bytes) = {
+            let read_txn = database.begin_read()?;
+            engine::live_usage(&read_txn)?
+        };
+        let live_objects = Arc::new(AtomicU64::new(initial_objects));
+        let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
+
         let (writer, receiver) = mpsc::channel(config.queue_depth.max(1));
         let thread_database = Arc::clone(&database);
         let thread_counters = Arc::clone(counters);
+        let thread_objects = Arc::clone(&live_objects);
+        let thread_bytes = Arc::clone(&live_bytes);
         let thread = std::thread::Builder::new()
             .name(format!("fubix-store-{index}"))
-            .spawn(move || run_writer(&thread_database, receiver, config, &thread_counters))
+            .spawn(move || {
+                run_writer(
+                    &thread_database,
+                    receiver,
+                    config,
+                    &thread_counters,
+                    &thread_objects,
+                    &thread_bytes,
+                );
+            })
             .map_err(|source| StoreError::Open {
                 path: path.to_path_buf(),
                 source,
             })?;
 
-        Ok(Self {
-            node,
-            database,
-            writer,
-            thread: Some(thread),
-        })
+        Ok((
+            Self {
+                node,
+                path: path.to_path_buf(),
+                database,
+                writer,
+                live_objects,
+                live_bytes,
+                thread: Some(thread),
+            },
+            startup_report,
+        ))
+    }
+
+    /// On-disk path of this shard's database file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the dedicated shard writer thread is still accepting jobs.
+    pub(crate) fn is_writer_alive(&self) -> bool {
+        !self.writer.is_closed()
+    }
+
+    /// Approximate live object count in this shard.
+    pub(crate) fn live_objects(&self) -> u64 {
+        self.live_objects.load(Ordering::Relaxed)
+    }
+
+    /// Approximate live payload bytes in this shard.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
     }
 
     /// A clone of the database handle, for read work on a blocking thread.
@@ -646,11 +715,31 @@ impl Shard {
     }
 
     pub(crate) async fn collect(&self, now: Timestamp, budget: usize) -> Result<CollectReport> {
+        let database = self.database();
+        let has_work = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let txn = database.begin_read()?;
+            engine::has_due_work(&txn, now)
+        })
+        .await
+        .map_err(|_| StoreError::WriterUnavailable)??;
+        if !has_work {
+            return Ok(CollectReport::default());
+        }
         self.submit(|reply| Job::Collect { now, budget, reply })
             .await
     }
 
     pub(crate) async fn pending_purges(&self, budget: usize) -> Result<PendingPurgeScan> {
+        let database = self.database();
+        let has_work = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let txn = database.begin_read()?;
+            engine::has_pending_purges(&txn)
+        })
+        .await
+        .map_err(|_| StoreError::WriterUnavailable)??;
+        if !has_work {
+            return Ok(PendingPurgeScan::default());
+        }
         self.submit(|reply| Job::PendingPurges { budget, reply })
             .await
     }
@@ -702,6 +791,8 @@ fn run_writer(
     mut queue: mpsc::Receiver<Job>,
     config: ShardConfig,
     counters: &Counters,
+    live_objects: &AtomicU64,
+    live_bytes: &AtomicU64,
 ) {
     while let Some(first) = queue.blocking_recv() {
         let mut batch = Vec::with_capacity(config.max_batch);
@@ -714,7 +805,7 @@ fn run_writer(
         }
 
         let batched = batch.len() as u64;
-        match apply_batch(database, batch, config, counters) {
+        match apply_batch(database, batch, config, counters, live_objects, live_bytes) {
             Ok(()) => {
                 Counters::bump(&counters.commits);
                 Counters::add(&counters.batched_jobs, batched);
@@ -728,6 +819,40 @@ fn run_writer(
     }
 }
 
+fn job_to_failed_pending(job: Job) -> Pending {
+    match job {
+        Job::Create(_, reply) | Job::CreateAuthorizedChild(_, _, reply) | Job::Cas(_, reply) => {
+            Pending::Outcome(reply, Outcome::Unavailable)
+        }
+        Job::AuthorizePurge(_, reply) => Pending::AuthorizedPurge(
+            reply,
+            Box::new(AuthorizedPurge {
+                outcome: Outcome::Unavailable,
+                execution: None,
+            }),
+        ),
+        Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
+        Job::PurgeTargets { reply, .. }
+        | Job::AccountPurgedChildren { reply, .. }
+        | Job::ConfirmChild { reply, .. }
+        | Job::ClaimInvitation { reply, .. }
+        | Job::CancelChildAuthorization { reply, .. }
+        | Job::CompletePurgeBatch { reply, .. }
+        | Job::MarkPurgeTerminal { reply, .. }
+        | Job::AdvanceTerminalSync { reply, .. } => Pending::Bool(reply, false),
+        Job::PurgeOperationTargets { reply, .. } => {
+            Pending::PurgeTargetReport(reply, PurgeTargetReport::default())
+        }
+        Job::PendingPurges { reply, .. } => {
+            Pending::PurgeExecutions(reply, PendingPurgeScan::default())
+        }
+        Job::PurgeExecution { reply, .. } => Pending::PurgeExecution(reply, None),
+        Job::Collect { reply, .. } => Pending::Collect(reply, CollectReport::default()),
+        Job::Check { reply, .. } => Pending::Check(reply, ConsistencyReport::default()),
+        Job::Flush(reply) => Pending::Flush(reply),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the shard worker dispatches one atomic transaction across all protocol operations"
@@ -737,67 +862,75 @@ fn apply_batch(
     batch: Vec<Job>,
     config: ShardConfig,
     counters: &Counters,
+    live_objects: &AtomicU64,
+    live_bytes: &AtomicU64,
 ) -> Result<()> {
-    let mut txn = database.begin_write()?;
-    txn.set_durability(if config.durable {
+    let mut txn = match database.begin_write() {
+        Ok(txn) => txn,
+        Err(error) => {
+            let error = StoreError::from(error);
+            for job in batch {
+                job_to_failed_pending(job).fail(&error);
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = txn.set_durability(if config.durable {
         Durability::Immediate
     } else {
         Durability::None
-    })?;
+    }) {
+        let error = StoreError::from(error);
+        let _ = txn.abort();
+        for job in batch {
+            job_to_failed_pending(job).fail(&error);
+        }
+        return Err(error);
+    }
 
     let mut pending = Vec::with_capacity(batch.len());
+    let mut batch_metrics = BatchMetrics::default();
+    let mut bytes_added = 0i64;
     let mut failure: Option<StoreError> = None;
 
     for job in batch {
         if failure.is_some() {
             // Once the transaction is doomed, later jobs are not applied; they
             // are failed alongside it so that no caller sees a partial result.
-            pending.push(match job {
-                Job::Create(_, reply)
-                | Job::CreateAuthorizedChild(_, _, reply)
-                | Job::Cas(_, reply) => Pending::Outcome(reply, Outcome::Unavailable),
-                Job::AuthorizePurge(_, reply) => Pending::AuthorizedPurge(
-                    reply,
-                    Box::new(AuthorizedPurge {
-                        outcome: Outcome::Unavailable,
-                        execution: None,
-                    }),
-                ),
-                Job::AuthorizeChild(_, reply) => Pending::Permit(reply, None),
-                Job::PurgeTargets { reply, .. }
-                | Job::AccountPurgedChildren { reply, .. }
-                | Job::ConfirmChild { reply, .. }
-                | Job::ClaimInvitation { reply, .. }
-                | Job::CancelChildAuthorization { reply, .. }
-                | Job::CompletePurgeBatch { reply, .. }
-                | Job::MarkPurgeTerminal { reply, .. }
-                | Job::AdvanceTerminalSync { reply, .. } => Pending::Bool(reply, false),
-                Job::PurgeOperationTargets { reply, .. } => {
-                    Pending::PurgeTargetReport(reply, PurgeTargetReport::default())
-                }
-                Job::PendingPurges { reply, .. } => {
-                    Pending::PurgeExecutions(reply, PendingPurgeScan::default())
-                }
-                Job::PurgeExecution { reply, .. } => Pending::PurgeExecution(reply, None),
-                Job::Collect { reply, .. } => Pending::Collect(reply, CollectReport::default()),
-                Job::Check { reply, .. } => Pending::Check(reply, ConsistencyReport::default()),
-                Job::Flush(reply) => Pending::Flush(reply),
-            });
+            pending.push(job_to_failed_pending(job));
             continue;
         }
 
-        let applied = match job {
-            Job::Create(command, reply) => engine::create(&txn, &command).map(|outcome| {
-                counters.record(&outcome);
-                Pending::Outcome(reply, outcome)
-            }),
-            Job::AuthorizeChild(command, reply) => engine::authorize_child(&txn, &command)
-                .map(|permit| Pending::Permit(reply, permit.map(Box::new))),
+        let applied: core::result::Result<Pending, (Pending, StoreError)> = match job {
+            Job::Create(command, reply) => {
+                let len = i64::try_from(command.payload.len()).unwrap_or(i64::MAX);
+                match engine::create(&txn, &command) {
+                    Ok(outcome) => {
+                        batch_metrics.record(&outcome);
+                        if outcome.is_accepted() {
+                            bytes_added = bytes_added.saturating_add(len);
+                        }
+                        Ok(Pending::Outcome(reply, outcome))
+                    }
+                    Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
+                }
+            }
+            Job::AuthorizeChild(command, reply) => match engine::authorize_child(&txn, &command) {
+                Ok(permit) => Ok(Pending::Permit(reply, permit.map(Box::new))),
+                Err(error) => Err((Pending::Permit(reply, None), error)),
+            },
             Job::CreateAuthorizedChild(command, permit, reply) => {
-                engine::create_authorized_child(&txn, &command, &permit).map(|outcome| {
-                    counters.record(&outcome);
-                    Pending::Outcome(reply, outcome)
-                })
+                let len = i64::try_from(command.payload.len()).unwrap_or(i64::MAX);
+                match engine::create_authorized_child(&txn, &command, &permit) {
+                    Ok(outcome) => {
+                        batch_metrics.record(&outcome);
+                        if outcome.is_accepted() {
+                            bytes_added = bytes_added.saturating_add(len);
+                        }
+                        Ok(Pending::Outcome(reply, outcome))
+                    }
+                    Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
+                }
             }
             Job::ConfirmChild {
                 anchor,
@@ -805,28 +938,47 @@ fn apply_batch(
                 body,
                 now,
                 reply,
-            } => engine::confirm_child(&txn, anchor, child, body, now)
-                .map(|confirmed| Pending::Bool(reply, confirmed)),
+            } => match engine::confirm_child(&txn, anchor, child, body, now) {
+                Ok(confirmed) => Ok(Pending::Bool(reply, confirmed)),
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
             Job::ClaimInvitation {
                 invitation,
                 claim,
                 reply,
-            } => engine::claim_invitation(&txn, invitation, claim)
-                .map(|claimed| Pending::Bool(reply, claimed)),
+            } => match engine::claim_invitation(&txn, invitation, claim) {
+                Ok(claimed) => Ok(Pending::Bool(reply, claimed)),
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
             Job::CancelChildAuthorization { permit, reply } => {
-                engine::cancel_child_authorization(&txn, &permit)
-                    .map(|cancelled| Pending::Bool(reply, cancelled))
+                match engine::cancel_child_authorization(&txn, &permit) {
+                    Ok(cancelled) => Ok(Pending::Bool(reply, cancelled)),
+                    Err(error) => Err((Pending::Bool(reply, false), error)),
+                }
             }
-            Job::Cas(command, reply) => engine::compare_and_swap(&txn, &command).map(|outcome| {
-                counters.record(&outcome);
-                Pending::Outcome(reply, outcome)
-            }),
-            Job::AuthorizePurge(command, reply) => {
-                engine::authorize_purge(&txn, &command).map(|authorization| {
-                    counters.record(&authorization.outcome);
-                    Pending::AuthorizedPurge(reply, Box::new(authorization))
-                })
-            }
+            Job::Cas(command, reply) => match engine::compare_and_swap(&txn, &command) {
+                Ok(outcome) => {
+                    batch_metrics.record(&outcome);
+                    Ok(Pending::Outcome(reply, outcome))
+                }
+                Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
+            },
+            Job::AuthorizePurge(command, reply) => match engine::authorize_purge(&txn, &command) {
+                Ok(authorization) => {
+                    batch_metrics.record(&authorization.outcome);
+                    Ok(Pending::AuthorizedPurge(reply, Box::new(authorization)))
+                }
+                Err(error) => Err((
+                    Pending::AuthorizedPurge(
+                        reply,
+                        Box::new(AuthorizedPurge {
+                            outcome: Outcome::Unavailable,
+                            execution: None,
+                        }),
+                    ),
+                    error,
+                )),
+            },
             Job::PurgeTargets {
                 anchor,
                 targets,
@@ -834,8 +986,16 @@ fn apply_batch(
                 cause,
                 absolute_max_expiry,
                 reply,
-            } => engine::purge_targets(&txn, anchor, &targets, now, cause, absolute_max_expiry)
-                .map(|accounted| Pending::Bool(reply, accounted)),
+            } => {
+                match engine::purge_targets(&txn, anchor, &targets, now, cause, absolute_max_expiry)
+                {
+                    Ok(accounted) => {
+                        batch_metrics.usage_dirty = true;
+                        Ok(Pending::Bool(reply, accounted))
+                    }
+                    Err(error) => Err((Pending::Bool(reply, false), error)),
+                }
+            }
             Job::PurgeOperationTargets {
                 anchor,
                 operation_id,
@@ -844,7 +1004,7 @@ fn apply_batch(
                 cause,
                 absolute_max_expiry,
                 reply,
-            } => engine::purge_operation_targets(
+            } => match engine::purge_operation_targets(
                 &txn,
                 anchor,
                 operation_id,
@@ -852,76 +1012,135 @@ fn apply_batch(
                 now,
                 cause,
                 absolute_max_expiry,
-            )
-            .map(|report| Pending::PurgeTargetReport(reply, report)),
+            ) {
+                Ok(report) => {
+                    if report.removed_count > 0 {
+                        batch_metrics.usage_dirty = true;
+                    }
+                    Ok(Pending::PurgeTargetReport(reply, report))
+                }
+                Err(error) => Err((
+                    Pending::PurgeTargetReport(reply, PurgeTargetReport::default()),
+                    error,
+                )),
+            },
             Job::AccountPurgedChildren {
                 anchor,
                 targets,
                 reply,
-            } => engine::account_purged_children(&txn, anchor, &targets)
-                .map(|accounted| Pending::Bool(reply, accounted)),
+            } => match engine::account_purged_children(&txn, anchor, &targets) {
+                Ok(accounted) => Ok(Pending::Bool(reply, accounted)),
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
             Job::CompletePurgeBatch {
                 execution,
                 targets,
                 removed_count,
                 missing_count,
                 reply,
-            } => engine::complete_purge_batch(
+            } => match engine::complete_purge_batch(
                 &txn,
                 &execution,
                 &targets,
                 removed_count,
                 missing_count,
-            )
-            .map(|completed| Pending::Bool(reply, completed)),
+            ) {
+                Ok(completed) => Ok(Pending::Bool(reply, completed)),
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
             Job::MarkPurgeTerminal {
                 execution,
                 proof,
                 reply,
-            } => engine::mark_purge_terminal_signed(&txn, &execution, &proof)
-                .map(|marked| Pending::Bool(reply, marked)),
+            } => match engine::mark_purge_terminal_signed(&txn, &execution, &proof) {
+                Ok(marked) => {
+                    batch_metrics.usage_dirty = true;
+                    Ok(Pending::Bool(reply, marked))
+                }
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
             Job::AdvanceTerminalSync {
                 execution,
                 synchronized_count,
                 reply,
-            } => engine::advance_terminal_sync(&txn, &execution, synchronized_count)
-                .map(|completed| Pending::Bool(reply, completed)),
-            Job::Collect { now, budget, reply } => {
-                engine::collect(&txn, now, budget).map(|report| {
-                    Counters::add(&counters.collected, report.objects_expired as u64);
-                    Pending::Collect(reply, report)
-                })
-            }
-            Job::PendingPurges { budget, reply } => engine::pending_purges(&txn, budget)
-                .map(|executions| Pending::PurgeExecutions(reply, executions)),
+            } => match engine::advance_terminal_sync(&txn, &execution, synchronized_count) {
+                Ok(completed) => Ok(Pending::Bool(reply, completed)),
+                Err(error) => Err((Pending::Bool(reply, false), error)),
+            },
+            Job::Collect { now, budget, reply } => match engine::collect(&txn, now, budget) {
+                Ok(report) => {
+                    if report.objects_expired > 0 {
+                        batch_metrics.collected = batch_metrics
+                            .collected
+                            .saturating_add(report.objects_expired as u64);
+                        batch_metrics.usage_dirty = true;
+                    }
+                    Ok(Pending::Collect(reply, report))
+                }
+                Err(error) => Err((Pending::Collect(reply, CollectReport::default()), error)),
+            },
+            Job::PendingPurges { budget, reply } => match engine::pending_purges(&txn, budget) {
+                Ok(executions) => Ok(Pending::PurgeExecutions(reply, executions)),
+                Err(error) => Err((
+                    Pending::PurgeExecutions(reply, PendingPurgeScan::default()),
+                    error,
+                )),
+            },
             Job::PurgeExecution {
                 anchor,
                 operation_id,
                 reply,
-            } => engine::purge_execution(&txn, anchor, operation_id)
-                .map(|execution| Pending::PurgeExecution(reply, execution)),
-            Job::Check { repair, reply } => {
-                engine::check(&txn, repair).map(|report| Pending::Check(reply, report))
-            }
+            } => match engine::purge_execution(&txn, anchor, operation_id) {
+                Ok(execution) => Ok(Pending::PurgeExecution(reply, execution)),
+                Err(error) => Err((Pending::PurgeExecution(reply, None), error)),
+            },
+            Job::Check { repair, reply } => match engine::check(&txn, repair) {
+                Ok(report) => Ok(Pending::Check(reply, report)),
+                Err(error) => Err((Pending::Check(reply, ConsistencyReport::default()), error)),
+            },
             Job::Flush(reply) => Ok(Pending::Flush(reply)),
         };
 
         match applied {
             Ok(item) => pending.push(item),
-            Err(error) => failure = Some(error),
+            Err((failed_item, error)) => {
+                pending.push(failed_item);
+                failure = Some(error);
+            }
         }
     }
 
     if let Some(error) = failure {
-        txn.abort()?;
+        let _ = txn.abort();
         for item in pending {
             item.fail(&error);
         }
         return Err(error);
     }
 
+    // Read exact O(1) live object count right before commit.
+    let post_objects = txn
+        .open_table(engine::META)
+        .ok()
+        .and_then(|table| table.len().ok());
+
     match txn.commit() {
         Ok(()) => {
+            // Update counters strictly AFTER durable commit succeeds.
+            batch_metrics.commit_to(counters);
+            if let Some(count) = post_objects {
+                live_objects.store(count, Ordering::Relaxed);
+            }
+            if batch_metrics.usage_dirty {
+                if bytes_added > 0 && batch_metrics.collected == 0 {
+                    live_bytes.fetch_add(bytes_added.cast_unsigned(), Ordering::Relaxed);
+                } else if let Ok(read_txn) = database.begin_read()
+                    && let Ok((objects, bytes)) = engine::live_usage(&read_txn)
+                {
+                    live_objects.store(objects, Ordering::Relaxed);
+                    live_bytes.store(bytes, Ordering::Relaxed);
+                }
+            }
             for item in pending {
                 item.release();
             }

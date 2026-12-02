@@ -56,6 +56,19 @@ pub struct StoreConfig {
     pub durable: bool,
     /// Whether to repair cross-table inconsistencies at startup.
     pub repair_on_open: bool,
+    /// Optional global live payload-byte cap across all shards.
+    ///
+    /// When set, new `Create` and `CAS` mutations fail with
+    /// [`StoreError::StorageFull`] once reached while `Delete` and `collect()`
+    /// remain operational.
+    pub max_total_bytes: Option<u64>,
+    /// Optional global live object-count cap across all shards.
+    pub max_total_objects: Option<u64>,
+    /// Optional minimum free filesystem bytes required to accept new writes.
+    ///
+    /// Prevents copy-on-write `redb` ENOSPC deadlocks by halting new intake
+    /// while leaving free space headroom for deletions and collection.
+    pub min_free_disk_bytes: Option<u64>,
 }
 
 impl StoreConfig {
@@ -69,6 +82,9 @@ impl StoreConfig {
             cache_bytes: DEFAULT_CACHE_BYTES,
             durable: true,
             repair_on_open: true,
+            max_total_bytes: None,
+            max_total_objects: None,
+            min_free_disk_bytes: None,
         }
     }
 
@@ -162,12 +178,51 @@ impl Stats {
     }
 }
 
+/// Live storage utilization snapshot across all shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreUsage {
+    /// Number of configured shards.
+    pub shard_count: usize,
+    /// Approximate number of live objects across all shards.
+    pub live_objects: u64,
+    /// Approximate sum of live payload bytes across all shards.
+    pub live_bytes: u64,
+    /// Sum of on-disk `.redb` file sizes across all shards.
+    pub disk_bytes: u64,
+    /// Available bytes on the store's filesystem, if measurable on this platform.
+    pub free_disk_bytes: Option<u64>,
+}
+
+/// Result of compacting all shards offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompactReport {
+    /// Number of shards compacted.
+    pub shards: usize,
+    /// Total on-disk `.redb` bytes before compaction.
+    pub bytes_before: u64,
+    /// Total on-disk `.redb` bytes after compaction.
+    pub bytes_after: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoreManifest {
+    schema_version: u32,
+    shards: usize,
+}
+
+const MANIFEST_FILE: &str = "store-manifest.json";
+
 /// A sharded, transactional, durable object store.
 #[derive(Debug)]
 pub struct Store {
+    root: PathBuf,
     shards: Box<[Shard]>,
     mask: usize,
     counters: Arc<Counters>,
+    startup_report: ConsistencyReport,
+    max_total_bytes: Option<u64>,
+    max_total_objects: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
 }
 
 impl Store {
@@ -178,6 +233,7 @@ impl Store {
             path: config.path.clone(),
             source,
         })?;
+        verify_or_init_manifest(&config.path, config.shards)?;
 
         let counters = Arc::new(Counters::default());
         let shard_config = ShardConfig {
@@ -189,9 +245,12 @@ impl Store {
         };
 
         let mut shards = Vec::with_capacity(config.shards);
+        let mut startup_report = ConsistencyReport::default();
         for index in 0..config.shards {
             let path = shard_path(&config.path, index);
-            shards.push(Shard::open(index, &path, shard_config, &counters)?);
+            let (shard, report) = Shard::open(index, &path, shard_config, &counters)?;
+            startup_report.merge(report);
+            shards.push(shard);
         }
 
         let peers: Arc<[fubix_proto::VerifyingKey]> =
@@ -204,9 +263,14 @@ impl Store {
         }
 
         let store = Self {
+            root: config.path.clone(),
             shards: shards.into_boxed_slice(),
             mask: config.shards.saturating_sub(1),
             counters,
+            startup_report,
+            max_total_bytes: config.max_total_bytes,
+            max_total_objects: config.max_total_objects,
+            min_free_disk_bytes: config.min_free_disk_bytes,
         };
         Ok(store)
     }
@@ -218,6 +282,190 @@ impl Store {
             .iter()
             .map(|shard| shard.node.public_key())
             .collect()
+    }
+
+    /// Consistency report captured during startup repair (if `repair_on_open` was enabled).
+    pub const fn startup_report(&self) -> &ConsistencyReport {
+        &self.startup_report
+    }
+
+    /// Whether every shard writer thread is alive and the filesystem is above
+    /// the configured free-space waterline.
+    pub fn is_healthy(&self) -> bool {
+        if !self.shards.iter().all(Shard::is_writer_alive) {
+            return false;
+        }
+        if let (Some(min_free), Some(free)) =
+            (self.min_free_disk_bytes, free_disk_bytes(&self.root))
+            && free < min_free
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns a point-in-time snapshot of live and on-disk storage utilization.
+    pub fn usage(&self) -> StoreUsage {
+        let mut live_objects = 0u64;
+        let mut live_bytes = 0u64;
+        let mut disk_bytes = 0u64;
+        for shard in &self.shards {
+            live_objects = live_objects.saturating_add(shard.live_objects());
+            live_bytes = live_bytes.saturating_add(shard.live_bytes());
+            if let Ok(meta) = std::fs::metadata(shard.path()) {
+                disk_bytes = disk_bytes.saturating_add(meta.len());
+            }
+        }
+        StoreUsage {
+            shard_count: self.shards.len(),
+            live_objects,
+            live_bytes,
+            disk_bytes,
+            free_disk_bytes: free_disk_bytes(&self.root),
+        }
+    }
+
+    fn check_write_capacity(&self, incoming_bytes: u64, adds_object: bool) -> Result<()> {
+        if let Some(max_objects) = self.max_total_objects {
+            let live_objects: u64 = self.shards.iter().map(Shard::live_objects).sum();
+            let projected = live_objects.saturating_add(u64::from(adds_object));
+            if projected > max_objects {
+                return Err(StoreError::StorageFull);
+            }
+        }
+        if let Some(max_bytes) = self.max_total_bytes {
+            let live_bytes: u64 = self.shards.iter().map(Shard::live_bytes).sum();
+            if live_bytes.saturating_add(incoming_bytes) > max_bytes {
+                return Err(StoreError::StorageFull);
+            }
+        }
+        if let Some(min_free) = self.min_free_disk_bytes
+            && let Some(free) = free_disk_bytes(&self.root)
+            && free.saturating_sub(incoming_bytes) < min_free
+        {
+            return Err(StoreError::StorageFull);
+        }
+        Ok(())
+    }
+
+    /// Creates a consistent, flushed backup of the store manifest and all shard files.
+    pub async fn backup(&self, destination: &Path) -> Result<()> {
+        self.flush().await?;
+        let root = self.root.clone();
+        let shard_paths: Vec<PathBuf> = self
+            .shards
+            .iter()
+            .map(|shard| shard.path().to_path_buf())
+            .collect();
+        let dest = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            std::fs::create_dir_all(&dest).map_err(|source| StoreError::Open {
+                path: dest.clone(),
+                source,
+            })?;
+            let manifest_src = root.join(MANIFEST_FILE);
+            if manifest_src.exists() {
+                std::fs::copy(&manifest_src, dest.join(MANIFEST_FILE)).map_err(|source| {
+                    StoreError::Open {
+                        path: dest.join(MANIFEST_FILE),
+                        source,
+                    }
+                })?;
+            }
+            for src in shard_paths {
+                let Some(name) = src.file_name() else {
+                    continue;
+                };
+                let dst = dest.join(name);
+                std::fs::copy(&src, &dst)
+                    .map_err(|source| StoreError::Open { path: dst, source })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| StoreError::WriterUnavailable)?
+    }
+
+    /// Compacts every shard database offline (must not be called while another
+    /// `fubixd` process has the store open).
+    pub fn compact_offline(config: &StoreConfig) -> Result<CompactReport> {
+        config.validate()?;
+        verify_or_init_manifest(&config.path, config.shards)?;
+        let mut report = CompactReport {
+            shards: config.shards,
+            ..CompactReport::default()
+        };
+        for index in 0..config.shards {
+            let path = shard_path(&config.path, index);
+            if !path.exists() {
+                continue;
+            }
+            let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            report.bytes_before = report.bytes_before.saturating_add(before);
+            let mut db = redb::Database::builder()
+                .set_cache_size(config.cache_bytes)
+                .open(&path)?;
+            while db.compact()? {}
+            drop(db);
+            let after = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            report.bytes_after = report.bytes_after.saturating_add(after);
+        }
+        Ok(report)
+    }
+
+    /// Restores a backed-up store directory into an empty target directory,
+    /// validating manifest integrity and shard file completeness.
+    pub fn restore_offline(backup_dir: &Path, destination: &Path) -> Result<usize> {
+        let manifest_path = backup_dir.join(MANIFEST_FILE);
+        let manifest_bytes = std::fs::read(&manifest_path).map_err(|source| StoreError::Open {
+            path: manifest_path.clone(),
+            source,
+        })?;
+        let manifest: StoreManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| StoreError::Config("backup store manifest is malformed"))?;
+        if manifest.schema_version != 10
+            || manifest.shards == 0
+            || !manifest.shards.is_power_of_two()
+            || manifest.shards > 1024
+        {
+            return Err(StoreError::Config(
+                "backup store manifest has unsupported schema or shard count",
+            ));
+        }
+        if destination.exists()
+            && std::fs::read_dir(destination)
+                .map_err(|source| StoreError::Open {
+                    path: destination.to_path_buf(),
+                    source,
+                })?
+                .next()
+                .is_some()
+        {
+            return Err(StoreError::Config(
+                "refusing to restore into a non-empty destination directory",
+            ));
+        }
+        std::fs::create_dir_all(destination).map_err(|source| StoreError::Open {
+            path: destination.to_path_buf(),
+            source,
+        })?;
+        for index in 0..manifest.shards {
+            let src = shard_path(backup_dir, index);
+            if !src.is_file() {
+                return Err(StoreError::Config(
+                    "backup directory is missing a shard file",
+                ));
+            }
+            let dst = shard_path(destination, index);
+            std::fs::copy(&src, &dst).map_err(|source| StoreError::Open { path: dst, source })?;
+        }
+        std::fs::copy(&manifest_path, destination.join(MANIFEST_FILE)).map_err(|source| {
+            StoreError::Open {
+                path: destination.join(MANIFEST_FILE),
+                source,
+            }
+        })?;
+        Ok(manifest.shards)
     }
 
     /// Number of shards.
@@ -250,6 +498,7 @@ impl Store {
     /// async runtime can rely on: a cold read is a page fault, and a page fault
     /// on a runtime worker stalls every task sharing it.
     pub async fn fetch(&self, locator: Locator, now: Timestamp) -> Result<Option<FetchedObject>> {
+        self.counters.fetches.fetch_add(1, Ordering::Relaxed);
         let found = self.fetch_raw(locator, now).await?;
         let Some(found) = found else { return Ok(None) };
         if let Some(anchor) = found.record.control_anchor {
@@ -263,19 +512,15 @@ impl Store {
                 return Ok(None);
             }
         }
+        self.counters.fetch_hits.fetch_add(1, Ordering::Relaxed);
         Ok(Some(found))
     }
 
     async fn fetch_raw(&self, locator: Locator, now: Timestamp) -> Result<Option<FetchedObject>> {
         let database = self.shard(locator).database();
-        let counters = Arc::clone(&self.counters);
         tokio::task::spawn_blocking(move || {
             let txn = database.begin_read()?;
             let found = crate::engine::fetch(&txn, locator, now)?;
-            counters.fetches.fetch_add(1, Ordering::Relaxed);
-            if found.is_some() {
-                counters.fetch_hits.fetch_add(1, Ordering::Relaxed);
-            }
             Ok(found.map(|(record, payload)| FetchedObject { record, payload }))
         })
         .await
@@ -288,6 +533,8 @@ impl Store {
         command: CreateCommand,
     ) -> Pin<Box<dyn Future<Output = Result<Outcome>> + Send + '_>> {
         Box::pin(async move {
+            let incoming = u64::try_from(command.payload.len()).unwrap_or(u64::MAX);
+            self.check_write_capacity(incoming, true)?;
             if let Some(anchor) = command.control_anchor {
                 let Some(permit) = self.shard(anchor).authorize_child(command.clone()).await?
                 else {
@@ -366,6 +613,8 @@ impl Store {
 
     /// Applies a compare-and-swap update.
     pub async fn compare_and_swap(&self, command: CasCommand) -> Result<Outcome> {
+        let incoming = u64::try_from(command.payload.len()).unwrap_or(u64::MAX);
+        self.check_write_capacity(incoming, false)?;
         self.shard(command.shard_key())
             .compare_and_swap(command)
             .await
@@ -667,8 +916,14 @@ impl Store {
         }
     }
 
-    /// Runs one bounded collection pass across every shard.
-    pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
+    /// Runs one bounded collection pass across every shard, returning both the
+    /// aggregate progress report and any deferred shard/operation fault so the
+    /// background collector can keep draining healthy shards while logging errors.
+    pub async fn collect_detailed(
+        &self,
+        now: Timestamp,
+        budget_per_shard: usize,
+    ) -> (CollectReport, Option<StoreError>) {
         let (resumed, had_destructive_work, mut deferred_error) =
             self.resume_pending_purges_pass(budget_per_shard).await;
         let mut report = CollectReport {
@@ -676,9 +931,6 @@ impl Store {
             more_work: had_destructive_work,
             ..CollectReport::default()
         };
-        // One conservative follow-up observes whether this pass drained the
-        // queue; partial target work and terminal-evidence fan-out therefore
-        // continue immediately without a global cleanup dependency.
 
         for shard in &self.shards {
             let mut partial = match shard.collect(now, budget_per_shard).await {
@@ -698,6 +950,30 @@ impl Store {
                 deferred_error = Some(StoreError::Corrupt {
                     context: "one or more destructive cleanup records are malformed",
                 });
+            }
+
+            // Promptly bury children of expired Heads across shards (batched
+            // per target shard & anchor) instead of holding up to 256 MiB for 180d.
+            let mut grouped_expired: std::collections::BTreeMap<
+                (usize, Locator, Timestamp),
+                Vec<Locator>,
+            > = std::collections::BTreeMap::new();
+            for fence in core::mem::take(&mut partial.expired_head_children) {
+                let target_shard = self.shard_index(fence.child);
+                grouped_expired
+                    .entry((target_shard, fence.anchor, fence.absolute_max_expiry))
+                    .or_default()
+                    .push(fence.child);
+            }
+            for ((target_shard, anchor, abs_expiry), targets) in grouped_expired {
+                if let Some(shard_ref) = self.shards.get(target_shard)
+                    && let Err(error) = shard_ref
+                        .purge_targets(anchor, targets, now, Burial::Expired, abs_expiry)
+                        .await
+                    && deferred_error.is_none()
+                {
+                    deferred_error = Some(error);
+                }
             }
 
             for fence in core::mem::take(&mut partial.expired_child_fences) {
@@ -754,6 +1030,12 @@ impl Store {
             }
             report.merge(partial);
         }
+        (report, deferred_error)
+    }
+
+    /// Runs one bounded collection pass across every shard.
+    pub async fn collect(&self, now: Timestamp, budget_per_shard: usize) -> Result<CollectReport> {
+        let (report, deferred_error) = self.collect_detailed(now, budget_per_shard).await;
         if let Some(error) = deferred_error {
             Err(error)
         } else {
@@ -796,6 +1078,88 @@ impl Store {
 
 fn shard_path(root: &Path, index: usize) -> PathBuf {
     root.join(format!("shard-{index:03}.redb"))
+}
+
+fn verify_or_init_manifest(root: &Path, expected_shards: usize) -> Result<()> {
+    let manifest_path = root.join(MANIFEST_FILE);
+    if manifest_path.exists() {
+        let raw = std::fs::read(&manifest_path).map_err(|source| StoreError::Open {
+            path: manifest_path.clone(),
+            source,
+        })?;
+        let manifest: StoreManifest = serde_json::from_slice(&raw)
+            .map_err(|_| StoreError::Config("store manifest is malformed"))?;
+        if manifest.schema_version != 10 {
+            return Err(StoreError::Config(
+                "store manifest schema version is not supported",
+            ));
+        }
+        if manifest.shards != expected_shards {
+            return Err(StoreError::Config(
+                "configured shard count does not match existing store manifest",
+            ));
+        }
+        return Ok(());
+    }
+
+    // Detect existing pre-manifest v10 shard files and verify their count matches
+    // before writing the manifest, preventing silent misrouting on resharding.
+    let mut existing_indices = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|source| StoreError::Open {
+        path: root.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| StoreError::Open {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        if let Some(text) = name.to_str()
+            && let Some(stem) = text
+                .strip_prefix("shard-")
+                .and_then(|s| s.strip_suffix(".redb"))
+            && let Ok(index) = stem.parse::<usize>()
+        {
+            existing_indices.push(index);
+        }
+    }
+    if !existing_indices.is_empty() {
+        existing_indices.sort_unstable();
+        let expected: Vec<usize> = (0..expected_shards).collect();
+        if existing_indices != expected {
+            return Err(StoreError::Config(
+                "configured shard count does not match existing shard files on disk",
+            ));
+        }
+    }
+
+    let manifest = StoreManifest {
+        schema_version: 10,
+        shards: expected_shards,
+    };
+    let encoded = serde_json::to_vec_pretty(&manifest)
+        .map_err(|_| StoreError::Config("failed to encode store manifest"))?;
+    let tmp = root.join(".store-manifest.json.tmp");
+    std::fs::write(&tmp, encoded).map_err(|source| StoreError::Open {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, &manifest_path).map_err(|source| StoreError::Open {
+        path: manifest_path,
+        source,
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_disk_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

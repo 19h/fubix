@@ -2068,20 +2068,13 @@ fn authorities_well_formed(
         || root.parent_grant_hash.is_some()
         || root.depth != MAX_DELEGATION_DEPTH
         || authorities.len() > fubix_proto::objects::grant::MAX_GRANTS
-        || attribution.is_some()
-            && (root.rights != Rights::CONTROLLER
-                || root.valid_from != Timestamp::EPOCH
-                || root.revoked)
         || authorities
             .windows(2)
             .any(|pair| pair[0].grant_id >= pair[1].grant_id)
         || authorities.iter().any(|authority| {
             authority.valid_from >= authority.valid_until
                 || authority.depth > MAX_DELEGATION_DEPTH
-                || match attribution {
-                    Some(AttributionMode::Audit) | None => authority.delegate_persona.is_none(),
-                    Some(_) => authority.delegate_persona.is_some(),
-                }
+                || authority.delegate_persona.is_none()
                 || (authority.grant_id != ROOT_GRANT_ID
                     && (authority.grant_hash == fubix_proto::crypto::Digest::default()
                         || authority.envelope.is_none()
@@ -2557,16 +2550,18 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
     // Immutable Drop children are never self-registering authorities. They use
     // `authorize_child` on the current Head shard followed by
     // `create_authorized_child` on their locator shard.
+    // Pre-authorization failures return `Unavailable` without writing nonce rows
+    // to redb, closing the unauthenticated 24-hour disk-fill DoS vector.
     if command.control_anchor.is_some()
         || !matches!(command.kind, ObjectKind::Head | ObjectKind::CatalogSlot)
     {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
 
     // A locator that is occupied, or that a tombstone still guards, is refused
     // with the same answer as one that is simply unavailable.
     if is_tombstoned(txn, command.locator, now)? || load(txn, command.locator)?.is_some() {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
 
     // The creator proves possession of the key it is registering by signing the
@@ -2607,7 +2602,7 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
         && header_matches
         && signer.is_some();
     if !well_formed {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
 
     let lifetime = if command.kind == ObjectKind::CatalogSlot {
@@ -2628,13 +2623,13 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
     };
     if command.kind == ObjectKind::Head {
         let Some(head_sealed) = sealed.as_ref() else {
-            return remember(txn, &idempotency, now, Outcome::Unavailable);
+            return Ok(Outcome::Unavailable);
         };
         let Some(manifest) = head_sealed.header.head_manifest else {
-            return remember(txn, &idempotency, now, Outcome::Unavailable);
+            return Ok(Outcome::Unavailable);
         };
         let Some(signer) = signer else {
-            return remember(txn, &idempotency, now, Outcome::Unavailable);
+            return Ok(Outcome::Unavailable);
         };
         if !manifest.verify()
             || manifest.change != fubix_proto::objects::HeadChange::Genesis
@@ -2653,7 +2648,7 @@ pub(crate) fn create(txn: &WriteTransaction, command: &CreateCommand) -> Result<
                 .first()
                 .is_none_or(|root| root.valid_until > lifetime.absolute_max_expiry())
         {
-            return remember(txn, &idempotency, now, Outcome::Unavailable);
+            return Ok(Outcome::Unavailable);
         }
     }
 
@@ -2977,7 +2972,6 @@ pub(crate) fn authorize_child(
         Replay::Miss => {}
     }
     let Some(anchor) = command.control_anchor else {
-        remember(txn, &idempotency, command.now, Outcome::Unavailable)?;
         return Ok(None);
     };
     let sealed_child = SealedObject::from_canonical(&command.payload)
@@ -3033,223 +3027,234 @@ pub(crate) fn authorize_child(
         && !command.kind.is_mutable()
         && child_header.is_some();
     let permit = if structurally_valid {
-        let usage = load_grant_usage(txn, anchor, context.grant_id)?;
-        let class_usage = grant_class_usage(txn, anchor, context.grant_id)?;
         let payload_len = u64::try_from(command.payload.len())
             .map_err(|_| StoreError::Config("payload length exceeds u64"))?;
         let anchor_record = load(txn, anchor)?;
-        let anchor_sealed = load_sealed(txn, anchor)?;
-        let budget_grant_id = anchor_record.as_ref().and_then(|record| {
-            let authority = authorize(
+        // Verify anchor presence and Ed25519 request signature ONCE before
+        // running any B-tree grant-class usage scans.
+        let signing_authority = anchor_record.as_ref().and_then(|record| {
+            authorize(
                 &record.authorities,
                 &command.request,
                 required.unwrap_or(Rights::NONE),
                 command.now,
-            )?;
-            subtree_budget_authority(&record.authorities, authority).map(|owner| owner.grant_id)
+            )
+            .copied()
         });
-        let budget_usage = match budget_grant_id {
-            Some(grant_id) if grant_id != context.grant_id => {
-                Some(load_grant_usage(txn, anchor, grant_id)?)
-            }
-            Some(_) => Some(usage),
-            None => None,
-        };
-        let budget_class_usage = match budget_grant_id {
-            Some(grant_id) if grant_id != context.grant_id => {
-                Some(grant_class_usage(txn, anchor, grant_id)?)
-            }
-            Some(_) => Some(class_usage),
-            None => None,
-        };
-        anchor_record
-            .zip(anchor_sealed)
-            .and_then(|(record, sealed)| {
-                let manifest = sealed.header.head_manifest?;
-                let cells = HeadCiphertexts::from_canonical(&sealed.ciphertext).ok()?;
-                let child = child_header?;
-                let child_semantic_digest = sealed_child.as_ref().and_then(|sealed| {
-                    child.semantic_digest(sealed.header.version, sealed.header.kind)
-                });
-                let signing_authority = authorize(
-                    &record.authorities,
-                    &command.request,
-                    required.unwrap_or(Rights::NONE),
-                    command.now,
-                );
-                let grant_valid = grant_envelope.as_ref().is_none_or(|grant| {
-                    let Some(signer) = signing_authority else {
-                        return false;
-                    };
-                    let Some(root) = record
-                        .authorities
-                        .iter()
-                        .find(|authority| authority.grant_id == ROOT_GRANT_ID)
-                    else {
-                        return false;
-                    };
-                    let expected_parent =
-                        (signer.grant_id != ROOT_GRANT_ID).then_some(signer.grant_hash);
-                    let parent = expected_parent.and_then(|hash| {
-                        record
+        if signing_authority.is_none() {
+            None
+        } else {
+            let usage = load_grant_usage(txn, anchor, context.grant_id)?;
+            let class_usage = grant_class_usage(txn, anchor, context.grant_id)?;
+            let anchor_sealed = load_sealed(txn, anchor)?;
+            let budget_grant_id = anchor_record.as_ref().and_then(|record| {
+                let authority = signing_authority.as_ref()?;
+                subtree_budget_authority(&record.authorities, authority).map(|owner| owner.grant_id)
+            });
+            let budget_usage = match budget_grant_id {
+                Some(grant_id) if grant_id != context.grant_id => {
+                    Some(load_grant_usage(txn, anchor, grant_id)?)
+                }
+                Some(_) => Some(usage),
+                None => None,
+            };
+            let budget_class_usage = match budget_grant_id {
+                Some(grant_id) if grant_id != context.grant_id => {
+                    Some(grant_class_usage(txn, anchor, grant_id)?)
+                }
+                Some(_) => Some(class_usage),
+                None => None,
+            };
+            anchor_record
+                .zip(anchor_sealed)
+                .and_then(|(record, sealed)| {
+                    let manifest = sealed.header.head_manifest?;
+                    let cells = HeadCiphertexts::from_canonical(&sealed.ciphertext).ok()?;
+                    let child = child_header?;
+                    let child_semantic_digest = sealed_child.as_ref().and_then(|sealed| {
+                        child.semantic_digest(sealed.header.version, sealed.header.kind)
+                    });
+                    let signing_authority = signing_authority.as_ref();
+                    let grant_valid = grant_envelope.as_ref().is_none_or(|grant| {
+                        let Some(signer) = signing_authority else {
+                            return false;
+                        };
+                        let Some(root) = record
                             .authorities
                             .iter()
-                            .find(|authority| authority.grant_hash == hash)
+                            .find(|authority| authority.grant_id == ROOT_GRANT_ID)
+                        else {
+                            return false;
+                        };
+                        let expected_parent =
+                            (signer.grant_id != ROOT_GRANT_ID).then_some(signer.grant_hash);
+                        let parent = expected_parent.and_then(|hash| {
+                            record
+                                .authorities
+                                .iter()
+                                .find(|authority| authority.grant_hash == hash)
+                        });
+                        sealed_child.as_ref().is_some_and(|sealed| {
+                            sealed.header.version == grant.offer.version
+                                && sealed.header.key_epoch == grant.offer.content_key_epoch
+                                && sealed.header.discriminator
+                                    == Discriminator::from_id(grant.offer.grant_id.to_bytes())
+                        }) && grant.offer.parent_grant_hash == expected_parent
+                            && grant.offer.content_key_epoch == manifest.key_epoch
+                            && grant.offer.grantor_api_public_key == signer.public_key
+                            && grant
+                                .verify_for_authority(
+                                    parent,
+                                    GrantAuthorityPolicy {
+                                        root_rights: root.rights,
+                                        version: manifest.version,
+                                        scope: manifest.scope,
+                                        attribution: manifest.attribution,
+                                        current_epoch: manifest.key_epoch,
+                                        now: command.now,
+                                    },
+                                )
+                                .is_ok()
+                            && grant.offer.target == TargetScope::Drop(manifest.scope)
                     });
-                    sealed_child.as_ref().is_some_and(|sealed| {
-                        sealed.header.version == grant.offer.version
-                            && sealed.header.key_epoch == grant.offer.content_key_epoch
-                            && sealed.header.discriminator
-                                == Discriminator::from_id(grant.offer.grant_id.to_bytes())
-                    }) && grant.offer.parent_grant_hash == expected_parent
-                        && grant.offer.content_key_epoch == manifest.key_epoch
-                        && grant.offer.grantor_api_public_key == signer.public_key
-                        && grant
-                            .verify_for_authority(
-                                parent,
-                                GrantAuthorityPolicy {
-                                    root_rights: root.rights,
-                                    version: manifest.version,
-                                    scope: manifest.scope,
-                                    attribution: manifest.attribution,
-                                    current_epoch: manifest.key_epoch,
-                                    now: command.now,
-                                },
-                            )
-                            .is_ok()
-                        && grant.offer.target == TargetScope::Drop(manifest.scope)
-                });
-                let authorizer_commitment = signing_authority.map(|authority| {
-                    GrantRecord::from_server_authority(authority).attribution_commitment()
-                });
-                let history_reserved =
-                    matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility);
-                let resource_budget = signing_authority.is_some_and(|authority| {
-                    let direct = quota_allows(
-                        &record,
-                        usage,
-                        class_usage,
-                        command.kind,
+                    let authorizer_commitment = signing_authority.map(|authority| {
+                        GrantRecord::from_server_authority(authority).attribution_commitment()
+                    });
+                    let history_reserved =
+                        matches!(command.kind, ObjectKind::Revision | ObjectKind::Visibility);
+                    let resource_budget = signing_authority.is_some_and(|authority| {
+                        let direct = quota_allows(
+                            &record,
+                            usage,
+                            class_usage,
+                            command.kind,
+                            payload_len,
+                            history_reserved,
+                            authority,
+                        );
+                        let subtree = subtree_budget_authority(&record.authorities, authority)
+                            .is_some_and(|owner| {
+                                owner.grant_id == authority.grant_id
+                                    || (budget_grant_id == Some(owner.grant_id)
+                                        && budget_usage.is_some_and(|usage| {
+                                            budget_class_usage.is_some_and(|classes| {
+                                                quota_allows(
+                                                    &record,
+                                                    usage,
+                                                    classes,
+                                                    command.kind,
+                                                    payload_len,
+                                                    history_reserved,
+                                                    owner,
+                                                )
+                                            })
+                                        }))
+                            });
+                        direct && subtree
+                    });
+                    let semantic_epoch_lineage_valid =
+                        child.semantic.as_ref().is_none_or(|semantic| {
+                            let current = semantic.key_epoch() == manifest.key_epoch
+                                && semantic.selection_lineage() == manifest.selection_lineage;
+                            let future_controller = signing_authority.is_some_and(|authority| {
+                                authority.rights.contains(Rights::CONTROLLER)
+                                    && semantic.selection_lineage()
+                                        == manifest.selection_lineage.saturating_add(1)
+                                    && (semantic.key_epoch() == manifest.key_epoch
+                                        || semantic.key_epoch()
+                                            == manifest.key_epoch.saturating_add(1))
+                            });
+                            sealed_child.as_ref().is_some_and(|sealed| {
+                                sealed.header.key_epoch == semantic.key_epoch()
+                            }) && (current || future_controller)
+                        });
+                    let authorization_valid =
+                        head_authorization.as_ref().is_none_or(|authorization| {
+                            let Some(reference) = authorization.successor.authorization else {
+                                return false;
+                            };
+                            reference.locator == command.locator
+                                && authorization.verify(reference)
+                                && authorization.predecessor == manifest
+                                && authorization.predecessor_authorities == record.authorities
+                                && authorization.intent.authorizer == context.grant_id
+                                && authorization.intent.authorized_at
+                                    <= command
+                                        .now
+                                        .saturating_add(fubix_proto::time::Duration::from_secs(300))
+                                && authorization.intent.predecessor_lineage
+                                    == manifest.selection_lineage
+                        });
+                    let authorization_budget = signing_authority.is_some_and(|authority| {
+                        authorization_proof_budget(
+                            command.kind,
+                            record.generation,
+                            authority.rights.contains(Rights::CONTROLLER),
+                        )
+                    });
+                    let live = record.kind == ObjectKind::Head
+                        && !record.deleting
+                        && !record.is_expired(command.now)
+                        && record.lifetime().is_some()
+                        && context.expected_generation == record.generation
+                        && context.expected_manifest == Some(manifest.commitment())
+                        && context.requested_expiry > command.now
+                        && context.requested_expiry <= record.expiry
+                        && manifest.generation == record.generation
+                        && manifest.effective_expiry == record.expiry
+                        && manifest.absolute_max_expiry == record.absolute_max_expiry
+                        && child.anchor == anchor
+                        && child.scope == manifest.scope
+                        && child.head_manifest == manifest.commitment()
+                        && child.head_generation == record.generation
+                        && child.grant_id == context.grant_id
+                        && authorizer_commitment == Some(child.grant_commitment)
+                        && semantic_epoch_lineage_valid
+                        && authorization_valid
+                        && authorization_budget
+                        && resource_budget
+                        && signing_authority.is_some()
+                        && (command.kind != ObjectKind::GrantEnvelope || grant_envelope.is_some())
+                        && grant_valid;
+                    live.then_some(ChildPermit {
+                        anchor,
+                        head_manifest: manifest.commitment(),
+                        head_generation: record.generation,
+                        selection_lineage: child
+                            .semantic
+                            .as_ref()
+                            .map_or(manifest.selection_lineage, ChildSemantic::selection_lineage),
+                        grant_id: context.grant_id,
+                        budget_grant_id: budget_grant_id?,
+                        required_right: required.unwrap_or(Rights::NONE),
+                        child_kind: command.kind,
+                        child_locator: command.locator,
+                        child_body_hash: body_hash(&command.payload),
+                        child_semantic: child.semantic.clone(),
+                        child_semantic_digest,
+                        grant_commitment: child.grant_commitment,
+                        observed_heads: cells.selected_heads,
+                        observed_visibility: cells.visibility_tip,
+                        observed_transition: manifest.transition,
+                        requested_expiry: context.requested_expiry,
+                        request_commitment: idempotency.request_commitment,
+                        created_at: record.created_at,
+                        effective_expiry: record.expiry,
+                        absolute_max_expiry: record.absolute_max_expiry,
+                        permit_expiry: command
+                            .now
+                            .saturating_add(CHILD_PERMIT_TTL)
+                            .min(record.expiry),
+                        state: ChildPersistence::Pending,
+                        consumed: false,
+                        transition: transition.clone(),
+                        authorization: head_authorization.clone(),
+                        grant_envelope: grant_envelope.clone(),
                         payload_len,
                         history_reserved,
-                        authority,
-                    );
-                    let subtree = subtree_budget_authority(&record.authorities, authority)
-                        .is_some_and(|owner| {
-                            owner.grant_id == authority.grant_id
-                                || (budget_grant_id == Some(owner.grant_id)
-                                    && budget_usage.is_some_and(|usage| {
-                                        budget_class_usage.is_some_and(|classes| {
-                                            quota_allows(
-                                                &record,
-                                                usage,
-                                                classes,
-                                                command.kind,
-                                                payload_len,
-                                                history_reserved,
-                                                owner,
-                                            )
-                                        })
-                                    }))
-                        });
-                    direct && subtree
-                });
-                let semantic_epoch_lineage_valid = child.semantic.as_ref().is_none_or(|semantic| {
-                    let current = semantic.key_epoch() == manifest.key_epoch
-                        && semantic.selection_lineage() == manifest.selection_lineage;
-                    let future_controller = signing_authority.is_some_and(|authority| {
-                        authority.rights.contains(Rights::CONTROLLER)
-                            && semantic.selection_lineage()
-                                == manifest.selection_lineage.saturating_add(1)
-                            && (semantic.key_epoch() == manifest.key_epoch
-                                || semantic.key_epoch() == manifest.key_epoch.saturating_add(1))
-                    });
-                    sealed_child
-                        .as_ref()
-                        .is_some_and(|sealed| sealed.header.key_epoch == semantic.key_epoch())
-                        && (current || future_controller)
-                });
-                let authorization_valid = head_authorization.as_ref().is_none_or(|authorization| {
-                    let Some(reference) = authorization.successor.authorization else {
-                        return false;
-                    };
-                    reference.locator == command.locator
-                        && authorization.verify(reference)
-                        && authorization.predecessor == manifest
-                        && authorization.predecessor_authorities == record.authorities
-                        && authorization.intent.authorizer == context.grant_id
-                        && authorization.intent.authorized_at <= command.now
-                        && authorization.intent.predecessor_lineage == manifest.selection_lineage
-                });
-                let authorization_budget = signing_authority.is_some_and(|authority| {
-                    authorization_proof_budget(
-                        command.kind,
-                        record.generation,
-                        authority.rights.contains(Rights::CONTROLLER),
-                    )
-                });
-                let live = record.kind == ObjectKind::Head
-                    && !record.deleting
-                    && !record.is_expired(command.now)
-                    && record.lifetime().is_some()
-                    && context.expected_generation == record.generation
-                    && context.expected_manifest == Some(manifest.commitment())
-                    && context.requested_expiry > command.now
-                    && context.requested_expiry <= record.expiry
-                    && manifest.generation == record.generation
-                    && manifest.effective_expiry == record.expiry
-                    && manifest.absolute_max_expiry == record.absolute_max_expiry
-                    && child.anchor == anchor
-                    && child.scope == manifest.scope
-                    && child.head_manifest == manifest.commitment()
-                    && child.head_generation == record.generation
-                    && child.grant_id == context.grant_id
-                    && authorizer_commitment == Some(child.grant_commitment)
-                    && semantic_epoch_lineage_valid
-                    && authorization_valid
-                    && authorization_budget
-                    && resource_budget
-                    && signing_authority.is_some()
-                    && (command.kind != ObjectKind::GrantEnvelope || grant_envelope.is_some())
-                    && grant_valid;
-                live.then_some(ChildPermit {
-                    anchor,
-                    head_manifest: manifest.commitment(),
-                    head_generation: record.generation,
-                    selection_lineage: child
-                        .semantic
-                        .as_ref()
-                        .map_or(manifest.selection_lineage, ChildSemantic::selection_lineage),
-                    grant_id: context.grant_id,
-                    budget_grant_id: budget_grant_id?,
-                    required_right: required.unwrap_or(Rights::NONE),
-                    child_kind: command.kind,
-                    child_locator: command.locator,
-                    child_body_hash: body_hash(&command.payload),
-                    child_semantic: child.semantic.clone(),
-                    child_semantic_digest,
-                    grant_commitment: child.grant_commitment,
-                    observed_heads: cells.selected_heads,
-                    observed_visibility: cells.visibility_tip,
-                    observed_transition: manifest.transition,
-                    requested_expiry: context.requested_expiry,
-                    request_commitment: idempotency.request_commitment,
-                    created_at: record.created_at,
-                    effective_expiry: record.expiry,
-                    absolute_max_expiry: record.absolute_max_expiry,
-                    permit_expiry: command
-                        .now
-                        .saturating_add(CHILD_PERMIT_TTL)
-                        .min(record.expiry),
-                    state: ChildPersistence::Pending,
-                    consumed: false,
-                    transition: transition.clone(),
-                    authorization: head_authorization.clone(),
-                    grant_envelope: grant_envelope.clone(),
-                    payload_len,
-                    history_reserved,
+                    })
                 })
-            })
+        }
     } else {
         None
     };
@@ -3323,8 +3328,8 @@ pub(crate) fn authorize_child(
         });
     if let Some(permit) = &permit {
         store_child_permit(txn, context.request_nonce, permit)?;
+        remember(txn, &idempotency, command.now, outcome)?;
     }
-    remember(txn, &idempotency, command.now, outcome)?;
     Ok(permit)
 }
 
@@ -3361,10 +3366,10 @@ pub(crate) fn create_authorized_child(
         || context.requested_expiry > permit.effective_expiry
         || !permit.matches(command, idempotency.request_commitment)
     {
-        return remember(txn, &idempotency, command.now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     let Some(sealed) = SealedObject::from_canonical(&command.payload).ok() else {
-        return remember(txn, &idempotency, command.now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     };
     if sealed.header.kind != command.kind
         || sealed.header.key_epoch != context.key_epoch
@@ -3376,7 +3381,7 @@ pub(crate) fn create_authorized_child(
                 || child.grant_id != context.grant_id
         })
     {
-        return remember(txn, &idempotency, command.now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     let payload_len = u32::try_from(command.payload.len())
         .map_err(|_| StoreError::Config("payload length exceeds u32"))?;
@@ -3401,7 +3406,7 @@ pub(crate) fn create_authorized_child(
         deleting: false,
     };
     if record.lifetime().is_none() {
-        return remember(txn, &idempotency, command.now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     write_object(txn, command.locator, &record, Some(&command.payload), None)?;
     remember(
@@ -3443,23 +3448,23 @@ fn compare_and_swap_inner(
     }
 
     let Some(mut record) = load(txn, command.locator)? else {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     };
     if record.is_expired(now) {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     if record.deleting {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     let Some(lifetime) = record.lifetime() else {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     };
     if context.locator != command.locator
         || context.object_kind != record.kind
         || !(context.operation.is_compare_and_swap()
             || (compaction && context.operation == Operation::CompactHistory))
     {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     }
     let Some(signer) = authorize(
         &record.authorities,
@@ -3467,7 +3472,7 @@ fn compare_and_swap_inner(
         context.operation.required_rights(),
         now,
     ) else {
-        return remember(txn, &idempotency, now, Outcome::Unavailable);
+        return Ok(Outcome::Unavailable);
     };
 
     // Past this point the caller is authorized, so specific rejections are safe.
@@ -4006,9 +4011,8 @@ pub(crate) fn authorize_purge(
         || !purge_shape
         || !delete_shape
     {
-        let outcome = remember(txn, &idempotency, now, Outcome::Unavailable)?;
         return Ok(AuthorizedPurge {
-            outcome,
+            outcome: Outcome::Unavailable,
             execution: None,
         });
     }
@@ -4179,10 +4183,12 @@ pub(crate) fn authorize_purge(
         Outcome::Unavailable
     };
 
-    let outcome = remember(txn, &idempotency, now, outcome)?;
-    if !outcome.is_accepted() {
+    let outcome = if outcome.is_accepted() {
+        remember(txn, &idempotency, now, outcome)?
+    } else {
         execution = None;
-    }
+        outcome
+    };
     Ok(AuthorizedPurge { outcome, execution })
 }
 
@@ -4678,7 +4684,8 @@ pub(crate) fn account_purged_children(
     Ok(true)
 }
 
-fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()> {
+fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<Vec<Locator>> {
+    let mut children = std::collections::BTreeSet::new();
     let mut first_permit = [0u8; 48];
     first_permit[..32].copy_from_slice(anchor.as_bytes());
     let mut last_permit = [0xff; 48];
@@ -4697,6 +4704,7 @@ fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()>
             .collect::<Result<Vec<_>>>()?
     };
     for (key, permit) in permits {
+        children.insert(permit.child_locator);
         let nonce =
             RequestNonce::from_bytes(key[32..].try_into().map_err(|_| StoreError::Corrupt {
                 context: "child permit nonce",
@@ -4732,6 +4740,9 @@ fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()>
             .collect::<core::result::Result<Vec<_>, _>>()?
     };
     for key in inventory_keys {
+        if let Some(child) = Locator::from_slice(&key[32..]) {
+            children.insert(child);
+        }
         txn.open_table(CHILD_INDEX)?.remove(&key)?;
     }
 
@@ -4749,7 +4760,7 @@ fn clear_anchor_auxiliary(txn: &WriteTransaction, anchor: Locator) -> Result<()>
     for key in usage_keys {
         txn.open_table(GRANT_USAGE)?.remove(&key)?;
     }
-    Ok(())
+    Ok(children.into_iter().collect())
 }
 
 /// Durable follow-up needed before an expired unconfirmed child reservation can
@@ -4796,6 +4807,9 @@ pub struct CollectReport {
     pub(crate) corrupt_purge_cleanup_entries: usize,
     /// Internal cross-shard fences. The facade drains these before returning.
     pub(crate) expired_child_fences: Vec<ExpiredChildFence>,
+    /// Children belonging to an expired Head that should be buried promptly
+    /// across shards instead of waiting up to 180 days.
+    pub(crate) expired_head_children: Vec<ExpiredChildFence>,
 }
 
 impl CollectReport {
@@ -4809,6 +4823,7 @@ impl CollectReport {
             && self.invitation_claims_reclaimed == 0
             && self.purge_batches_reclaimed == 0
             && self.expired_child_fences.is_empty()
+            && self.expired_head_children.is_empty()
     }
 
     /// Whether an immediate bounded follow-up can make additional progress.
@@ -4846,6 +4861,8 @@ impl CollectReport {
             .saturating_add(other.corrupt_purge_cleanup_entries);
         self.expired_child_fences
             .append(&mut other.expired_child_fences);
+        self.expired_head_children
+            .append(&mut other.expired_head_children);
         self.more_work |= other.more_work;
     }
 }
@@ -5136,7 +5153,14 @@ pub(crate) fn collect(
                 continue;
             }
             if record.kind == ObjectKind::Head {
-                clear_anchor_auxiliary(txn, locator)?;
+                let expired_children = clear_anchor_auxiliary(txn, locator)?;
+                for child in expired_children {
+                    report.expired_head_children.push(ExpiredChildFence {
+                        anchor: locator,
+                        child,
+                        absolute_max_expiry: record.absolute_max_expiry,
+                    });
+                }
             }
             bury(txn, locator, &record, now, Burial::Expired)?;
             report.objects_expired = report.objects_expired.saturating_add(1);
@@ -5176,9 +5200,26 @@ pub(crate) fn collect(
     report.more_work |= lapsed.len() == budget;
     for key in lapsed {
         let locator = locator_from_index_key(&key)?;
-        txn.open_table(TOMB)?.remove(locator.as_bytes())?;
+        let expected_boundary =
+            Timestamp::from_secs(u64::from_be_bytes(key[..8].try_into().map_err(|_| {
+                StoreError::Corrupt {
+                    context: "tombstone expiry key",
+                }
+            })?));
+        let should_remove = txn
+            .open_table(TOMB)?
+            .get(locator.as_bytes())?
+            .map(|stored| decode::<Tombstone>(stored.value(), "tombstone"))
+            .transpose()?
+            .is_some_and(|tomb| {
+                tomb.absolute_max_expiry == expected_boundary
+                    && now.is_at_or_after(tomb.absolute_max_expiry)
+            });
+        if should_remove {
+            txn.open_table(TOMB)?.remove(locator.as_bytes())?;
+            report.tombstones_released = report.tombstones_released.saturating_add(1);
+        }
         txn.open_table(TOMB_EXPIRY)?.remove(&key)?;
-        report.tombstones_released = report.tombstones_released.saturating_add(1);
     }
 
     // Anchor-specific child fences whose immutable lifetime boundary lapsed.
@@ -6114,6 +6155,124 @@ pub(crate) fn fetch(
         return Ok(None);
     };
     Ok(Some((record, payload.value().to_vec())))
+}
+
+/// Computes live object count and live payload bytes in one read transaction.
+pub(crate) fn live_usage(txn: &redb::ReadTransaction) -> Result<(u64, u64)> {
+    let meta = txn.open_table(META)?;
+    let mut objects = 0u64;
+    let mut bytes = 0u64;
+    for entry in meta.iter()? {
+        let (_, value) = entry?;
+        let record: ObjectRecord = decode(value.value(), "object record")?;
+        objects = objects.saturating_add(1);
+        bytes = bytes.saturating_add(u64::from(record.payload_len));
+    }
+    Ok((objects, bytes))
+}
+
+/// Fast read-only check for whether any pending destructive work exists.
+pub(crate) fn has_pending_purges(txn: &redb::ReadTransaction) -> Result<bool> {
+    let table = txn.open_table(PURGE_PENDING)?;
+    Ok(!table.is_empty()?)
+}
+
+/// Fast read-only check for whether `collect()` has any due expiry or cursor work.
+///
+/// Skipping write transactions when nothing is due eliminates idle fsync churn.
+pub(crate) fn has_due_work(txn: &redb::ReadTransaction, now: Timestamp) -> Result<bool> {
+    let horizon = expiry_key(now, Locator::from_bytes([0u8; 32]));
+    if txn
+        .open_table(EXPIRY)?
+        .range::<&[u8; 40]>(..&horizon)?
+        .next()
+        .is_some()
+        || txn
+            .open_table(TOMB_EXPIRY)?
+            .range::<&[u8; 40]>(..&horizon)?
+            .next()
+            .is_some()
+    {
+        return Ok(true);
+    }
+
+    let mut child_fence_horizon = [0u8; 72];
+    child_fence_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    if txn
+        .open_table(CHILD_FENCE_EXPIRY)?
+        .range::<&[u8; 72]>(..&child_fence_horizon)?
+        .next()
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    let mut nonce_horizon = [0u8; 57];
+    nonce_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    if txn
+        .open_table(NONCE_EXPIRY)?
+        .range::<&[u8; 57]>(..&nonce_horizon)?
+        .next()
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    let mut claim_horizon = [0u8; 24];
+    claim_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    if txn
+        .open_table(NONCE_CLAIM_EXPIRY)?
+        .range::<&[u8; 24]>(..&claim_horizon)?
+        .next()
+        .is_some()
+        || txn
+            .open_table(INVITATION_CLAIM_EXPIRY)?
+            .range::<&[u8; 24]>(..&claim_horizon)?
+            .next()
+            .is_some()
+    {
+        return Ok(true);
+    }
+
+    let mut permit_horizon = [0u8; 56];
+    permit_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    if txn
+        .open_table(CHILD_PERMIT_EXPIRY)?
+        .range::<&[u8; 56]>(..&permit_horizon)?
+        .next()
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    let mut purge_horizon = [0u8; 60];
+    purge_horizon[..8].copy_from_slice(&now.as_secs().to_be_bytes());
+    if txn
+        .open_table(PURGE_BATCH_EXPIRY)?
+        .range::<&[u8; 60]>(..&purge_horizon)?
+        .next()
+        .is_some()
+    {
+        return Ok(true);
+    }
+
+    if txn
+        .open_table(OBJECT_EXPIRY_CURSOR)?
+        .get(&COLLECT_CURSOR_KEY)?
+        .is_some()
+        || txn
+            .open_table(CHILD_PERMIT_EXPIRY_CURSOR)?
+            .get(&COLLECT_CURSOR_KEY)?
+            .is_some()
+        || txn
+            .open_table(PURGE_BATCH_EXPIRY_CURSOR)?
+            .get(&COLLECT_CURSOR_KEY)?
+            .is_some()
+    {
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 #[cfg(test)]

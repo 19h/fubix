@@ -14,6 +14,12 @@ redb.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 thiserror.workspace = true
 tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
