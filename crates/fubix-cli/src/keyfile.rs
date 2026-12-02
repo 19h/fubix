@@ -223,7 +223,77 @@ pub(crate) fn default_state_path() -> PathBuf {
         .join("state.redb")
 }
 
+/// The default CLI config-file location.
+pub(crate) fn default_config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("fubix")
+        .join("config.toml")
+}
+
+/// Reads a passphrase from a regular file (bounded to 4096 bytes), stripping one
+/// trailing newline (`\n` or `\r\n`).
+pub(crate) fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_KEYFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KEYFILE_BYTES {
+        return Err(CliError::Usage("passphrase file exceeds 4096 bytes".into()));
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *bytes))
+            .map_err(|_| CliError::Usage("passphrase file is not valid UTF-8".into()))?,
+    );
+    Ok(Zeroizing::new(
+        text.trim_end_matches(['\r', '\n']).to_owned(),
+    ))
+}
+
+/// Reads a passphrase from an already-open file descriptor (Unix only, via
+/// `/dev/fd/<fd>` without `unsafe`), stripping one trailing newline.
+#[cfg(unix)]
+pub(crate) fn read_passphrase_fd(fd: i32) -> Result<Zeroizing<String>> {
+    if fd < 0 {
+        return Err(CliError::Usage(
+            "passphrase file descriptor must be non-negative".into(),
+        ));
+    }
+    let dev_fd = PathBuf::from(format!("/dev/fd/{fd}"));
+    let mut file = match std::fs::File::open(&dev_fd) {
+        Ok(file) => file,
+        Err(_) => std::fs::File::open(format!("/proc/self/fd/{fd}"))?,
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_KEYFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KEYFILE_BYTES {
+        return Err(CliError::Usage(
+            "passphrase input exceeds 4096 bytes".into(),
+        ));
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *bytes))
+            .map_err(|_| CliError::Usage("passphrase input is not valid UTF-8".into()))?,
+    );
+    Ok(Zeroizing::new(
+        text.trim_end_matches(['\r', '\n']).to_owned(),
+    ))
+}
+
 fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(CliError::KeyFileSymlink(path.display().to_string()));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -239,8 +309,14 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::KeyFileMalformed);
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(CliError::KeyFilePermissions(format!(
+                "{} has mode {:04o}; expected 0600 (run `chmod 600 {}`)",
+                path.display(),
+                mode,
+                path.display()
+            )));
         }
     }
     let capacity = usize::try_from(metadata.len()).map_err(|_| CliError::KeyFileMalformed)?;
@@ -255,18 +331,37 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn secure_parent(parent: &Path) -> Result<()> {
-    let existed = parent.exists();
+    let existed = match std::fs::symlink_metadata(parent) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(CliError::KeyFileSymlink(parent.display().to_string()));
+            }
+            if !metadata.file_type().is_dir() {
+                return Err(CliError::KeyFileMalformed);
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(CliError::Io(error)),
+    };
     if !existed {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(parent)?;
     }
-    for component in parent.ancestors() {
-        if component.as_os_str().is_empty() {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(component)?;
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-            return Err(CliError::KeyFileMalformed);
-        }
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if metadata.file_type().is_symlink() {
+        return Err(CliError::KeyFileSymlink(parent.display().to_string()));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(CliError::KeyFileMalformed);
     }
     #[cfg(unix)]
     {
@@ -275,21 +370,27 @@ fn secure_parent(parent: &Path) -> Result<()> {
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
         let metadata = std::fs::symlink_metadata(parent)?;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::KeyFileMalformed);
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(CliError::KeyFilePermissions(format!(
+                "{} has mode {:04o}; expected 0700 (run `chmod 700 {}`)",
+                parent.display(),
+                mode,
+                parent.display()
+            )));
         }
     }
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     secure_parent(parent)?;
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(CliError::KeyFileMalformed);
+        return Err(CliError::KeyFileSymlink(path.display().to_string()));
     }
     let random = random::random_array::<16>()?;
     let mut suffix = String::with_capacity(32);
@@ -313,6 +414,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
         std::fs::rename(&temporary, path)?;
         #[cfg(unix)]
         std::fs::File::open(parent)?.sync_all()?;
@@ -496,7 +601,10 @@ mod tests {
         std::fs::write(&path, b"not relevant").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        assert!(matches!(read(&path, None), Err(CliError::KeyFileMalformed)));
+        assert!(matches!(
+            read(&path, None),
+            Err(CliError::KeyFilePermissions(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -512,7 +620,7 @@ mod tests {
 
         assert!(matches!(
             write(&path, &RecoveryKey::generate().unwrap(), None),
-            Err(CliError::KeyFileMalformed)
+            Err(CliError::KeyFilePermissions(_))
         ));
         assert_eq!(
             std::fs::metadata(parent).unwrap().permissions().mode() & 0o777,
@@ -539,8 +647,30 @@ mod tests {
                 &RecoveryKey::generate().unwrap(),
                 None,
             ),
-            Err(CliError::KeyFileMalformed)
+            Err(CliError::KeyFileSymlink(_))
         ));
         assert!(!real_parent.join("recovery.key").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_grandparent_ancestor_still_allows_private_leaf_dir() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let real_root = directory.path().join("private-var");
+        std::fs::create_dir(&real_root).unwrap();
+        let linked_root = directory.path().join("var");
+        symlink(&real_root, &linked_root).unwrap();
+
+        let key_path = linked_root.join("fubix").join("recovery.key");
+        let key = RecoveryKey::generate().unwrap();
+        write(&key_path, &key, None).unwrap();
+        assert_eq!(read(&key_path, None).unwrap().expose(), key.expose());
+        let dir_mode = std::fs::metadata(real_root.join("fubix"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
     }
 }

@@ -31,6 +31,14 @@ pub(crate) enum CliError {
     #[error("the key file is not readable; it may be from a different version")]
     KeyFileMalformed,
 
+    /// The key file or its containing directory has unsafe permissions.
+    #[error("unsafe permissions on key file or directory: {0}")]
+    KeyFilePermissions(String),
+
+    /// A symbolic link was encountered where a private regular file or directory was required.
+    #[error("refusing to follow symbolic link at {0}")]
+    KeyFileSymlink(String),
+
     /// The passphrase did not unwrap the key file.
     #[error("that passphrase does not unwrap this key file")]
     Passphrase,
@@ -52,6 +60,45 @@ pub(crate) enum CliError {
     /// The operating-system entropy source was unavailable.
     #[error("the operating-system entropy source is unavailable")]
     Random,
+}
+
+impl CliError {
+    /// Distinct semantic exit code for scripts and automation:
+    /// - `2`: usage, argument, confirmation, keyfile, or passphrase error
+    /// - `3`: Drop unavailable, unauthorized, or request refused
+    /// - `4`: concurrent write conflict (retryable)
+    /// - `5`: cryptographic verification, tampering, incomplete history, or corrupt Shelf
+    /// - `6`: network/transport error or admission budget exceeded
+    /// - `1`: local I/O or internal error
+    pub(crate) fn exit_code(&self) -> std::process::ExitCode {
+        let code: u8 = match self {
+            Self::Usage(_)
+            | Self::NotConfirmed(_)
+            | Self::Capability(_)
+            | Self::Recovery(_)
+            | Self::Document(_)
+            | Self::KeyFileMalformed
+            | Self::KeyFilePermissions(_)
+            | Self::KeyFileSymlink(_)
+            | Self::Passphrase
+            | Self::NoRecoveryKey => 2,
+            Self::Client(client) => match client {
+                ClientError::Unavailable | ClientError::Unauthorized | ClientError::Refused(_) => 3,
+                ClientError::Conflict => 4,
+                ClientError::Tampered
+                | ClientError::IncompleteHistory
+                | ClientError::Verification(_)
+                | ClientError::ShelfCorrupt => 5,
+                ClientError::Transport(_)
+                | ClientError::AdmissionTooExpensive
+                | ClientError::IncompleteRecovery { .. } => 6,
+                ClientError::Document(_) | ClientError::Capability(_) => 2,
+                ClientError::LocalState(_) | ClientError::Random => 1,
+            },
+            Self::Io(_) | Self::Random => 1,
+        };
+        std::process::ExitCode::from(code)
+    }
 }
 
 impl From<fubix_proto::crypto::RandomError> for CliError {

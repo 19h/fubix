@@ -31,7 +31,9 @@ pub(crate) struct Style {
 impl Style {
     /// Detects whether styling is appropriate.
     pub(crate) fn detect() -> Self {
-        let disabled = std::env::var_os("NO_COLOR").is_some()
+        use std::io::IsTerminal as _;
+        let disabled = !std::io::stdout().is_terminal()
+            || std::env::var_os("NO_COLOR").is_some()
             || std::env::var("TERM").is_ok_and(|term| term == "dumb");
         Self { enabled: !disabled }
     }
@@ -39,6 +41,11 @@ impl Style {
     /// Styling that emits nothing, for piped output and tests.
     pub(crate) const fn plain() -> Self {
         Self { enabled: false }
+    }
+
+    /// Whether ANSI styling is enabled (which also implies interactive stdout).
+    pub(crate) const fn is_enabled(self) -> bool {
+        self.enabled
     }
 
     fn wrap(self, code: &str, text: &str) -> String {
@@ -259,8 +266,57 @@ pub(crate) fn shelf(shelf: &Shelf, now: Timestamp, style: Style) -> String {
     out
 }
 
+/// Strips ANSI escape sequences and C0/C1 control characters from untrusted
+/// text before rendering to a terminal, preserving newlines and tabs.
+pub(crate) fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // Skip CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL/ST`) sequences.
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if ch.is_control() || matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        {
+            // Replace non-printable control / bidirectional override characters.
+            out.push('\u{FFFD}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn entry_line(entry: &CatalogDescriptor, now: Timestamp, style: Style) -> String {
-    let title = entry.title.as_deref().unwrap_or("untitled");
+    let title = sanitize_terminal_text(entry.title.as_deref().unwrap_or("untitled"));
     let authority = entry.best_authority();
     let tier = authority.map_or(fubix_proto::capability::Tier::Read, |authority| {
         fubix_proto::capability::Tier::of(authority.rights)

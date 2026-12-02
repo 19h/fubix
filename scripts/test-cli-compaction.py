@@ -108,9 +108,12 @@ def main() -> None:
                     link = re.search(re.escape(origin) + r"/#v10/\S+", created).group(0)
                     content.write_text("retained document\n", encoding="utf-8")
                     cli("edit", link, str(content))
-                    before = cli("history", link)
+                    def normalize_ages(text: str) -> str:
+                        return re.sub(r"\b\d+[smhd]\d*[smh]?\s+ago\b", "<age> ago", text)
+
+                    before = normalize_ages(cli("history", link))
                     cli("purge", link, accepted=False)
-                    assert cli("history", link) == before, "unconfirmed compaction changed history"
+                    assert normalize_ages(cli("history", link)) == before, "unconfirmed compaction changed history"
                     state["fail_next"] = True
                     cli("purge", link, "--yes", accepted=False)
                     after_loss = state["purge_requests"]

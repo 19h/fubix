@@ -11,8 +11,8 @@
 //! * the Recovery Key appears behind an unskippable loss-is-permanent gate;
 //! * `share` distinguishes a link that carries the key from one that does not,
 //!   and states the residual risk at the moment of copying;
-//! * `hide` states that it is cosmetic, while `purge` compacts retained history
-//!   with cutover and destructive intent in one durable transaction;
+//! * `hide` states that it is cosmetic, while `purge` performs atomic
+//!   content-history compaction retaining the current document;
 //! * removal is `remove`, described as removal *from the service*, never as an
 //!   unqualified delete;
 //! * `status` is always available and never reduces to one word.
@@ -25,7 +25,8 @@ mod error;
 mod keyfile;
 mod render;
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fubix_client::drop::DropOptions;
@@ -33,6 +34,7 @@ use fubix_client::grants::{Delegate, OfferTerms};
 use fubix_client::shelf::Shelf;
 use fubix_client::status::{ClientIntegrity, SecurityState, WitnessState};
 use fubix_client::{Drop, ShelfProfile};
+use fubix_proto::capability::Capability;
 use fubix_proto::crypto::Digest;
 use fubix_proto::ids::{GrantId, InvitationId};
 use fubix_proto::keys::RecoveryKey;
@@ -40,7 +42,9 @@ use fubix_proto::objects::{AttributionMode, Audience, Document, DocumentFile, Me
 use fubix_proto::recovery;
 use fubix_proto::rights::Rights;
 use fubix_proto::sigil::Sigil;
+use fubix_proto::suite::Version;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
+use serde_json::json;
 use zeroize::Zeroizing;
 
 use app::{Context, Options, SecretText};
@@ -50,7 +54,7 @@ use error::{CliError, Result};
 #[command(
     name = "fubix",
     version,
-    about = "Encrypted Drops. No account or server-mediated reset; Recovery Key required.",
+    about = "Encrypted Drops. No account or server-mediated reset; Recovery Key required.\nLicensed under GNU AGPL-3.0-or-later.",
     long_about = None,
     max_term_width = 96
 )]
@@ -63,16 +67,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate a Recovery Key and store it on this device.
+    /// Generate or import a Recovery Key and store it on this device.
     Init {
+        /// Import an existing Recovery Key (from --recovery-key, FUBIX_RECOVERY_KEY, or prompt).
+        #[arg(long)]
+        import: bool,
         /// Store the root in plaintext; unsafe and intended only for controlled automation.
         #[arg(long)]
         unsafe_plaintext: bool,
+        /// Explicitly allow an empty wrapping passphrase (disables offline brute-force cost).
+        #[arg(long)]
+        allow_empty_passphrase: bool,
         /// Overwrite an existing key file.
         #[arg(long)]
         force: bool,
     },
-    /// Show, split, or reassemble a Recovery Key.
+    /// Show, rewrap, split, or reassemble a Recovery Key.
     Key {
         #[command(subcommand)]
         action: KeyAction,
@@ -81,7 +91,7 @@ enum Command {
     New {
         /// Files to include. Reads standard input when none are given.
         files: Vec<PathBuf>,
-        /// A local title. Never leaves this device unencrypted.
+        /// A local title (at most 256 bytes). Never leaves this device unencrypted.
         #[arg(long)]
         title: Option<String>,
         /// How long the Drop should live, such as `7d` or `12h`. At most 180 days.
@@ -96,15 +106,30 @@ enum Command {
     },
     /// Read a Drop.
     Open {
-        /// A fubix link.
-        link: String,
-        /// Print only this file.
+        /// A fubix link, `@<scope-prefix>` from your Shelf, or `-` for stdin.
+        link: Option<String>,
+        /// Print or write only this file.
         #[arg(long)]
         file: Option<String>,
+        /// Read a specific historical revision hash (or unique prefix).
+        #[arg(long)]
+        revision: Option<String>,
+        /// Write exact raw bytes of the selected (or single) file to PATH.
+        #[arg(long, value_name = "PATH", conflicts_with = "extract")]
+        output: Option<PathBuf>,
+        /// Extract every file in the Drop as exact raw bytes into DIR.
+        #[arg(long, value_name = "DIR", conflicts_with = "output")]
+        extract: Option<PathBuf>,
+        /// Overwrite existing files when using --output or --extract.
+        #[arg(long)]
+        force: bool,
+        /// Write exact raw bytes to stdout without UTF-8 lossy decoding or ANSI sanitization.
+        #[arg(long)]
+        raw: bool,
     },
     /// Replace a Drop's content with a new revision.
     Edit {
-        /// A fubix link carrying edit authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying edit authority.
         link: String,
         /// Files to include. Reads standard input when none are given.
         files: Vec<PathBuf>,
@@ -114,12 +139,12 @@ enum Command {
     },
     /// Show the revision timeline.
     History {
-        /// A fubix link.
-        link: String,
+        /// A fubix link or `@<scope-prefix>`.
+        link: Option<String>,
     },
     /// Hide a revision from ordinary listings. Cosmetic; the ciphertext remains.
     Hide {
-        /// A fubix link carrying hide authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying hide authority.
         link: String,
         /// A revision hash, or a unique prefix of one.
         revision: String,
@@ -129,61 +154,96 @@ enum Command {
     },
     /// Restore a hidden revision.
     Restore {
-        /// A fubix link carrying hide authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying hide authority.
         link: String,
         /// A revision hash, or a unique prefix of one.
         revision: String,
     },
     /// Merge concurrent branches into one revision.
     Merge {
-        /// A fubix link carrying merge authority.
-        link: String,
+        /// A fubix link or `@<scope-prefix>` carrying merge authority.
+        link: Option<String>,
     },
     /// Rotate the content key, so later Grants cannot reach earlier revisions.
     Rotate {
-        /// A fubix link carrying rotate authority.
-        link: String,
+        /// A fubix link or `@<scope-prefix>` carrying rotate authority.
+        link: Option<String>,
     },
     /// Change how long a Drop lives, within its immutable maximum.
     Expiry {
-        /// A fubix link carrying expiry authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying expiry authority.
         link: String,
         /// The new lifetime from now, such as `7d`.
         ttl: String,
     },
-    /// Compact all history into the current document and remove prior content.
+    /// Atomically compact content history, retaining the current document snapshot.
     Purge {
-        /// A fubix controller link.
-        link: String,
+        /// A fubix controller link or `@<scope-prefix>`.
+        link: Option<String>,
         /// Confirm; this cannot be undone.
         #[arg(long)]
         yes: bool,
     },
     /// Remove a Drop and its history from the service.
     Remove {
-        /// A fubix link carrying delete authority.
-        link: String,
+        /// A fubix link or `@<scope-prefix>` carrying delete authority.
+        link: Option<String>,
         /// Confirm; this cannot be undone.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Controller repair: replace damaged history with a new quarantined snapshot.
+    Repair {
+        /// A fubix controller link or `@<scope-prefix>`.
+        link: String,
+        /// Files for the replacement snapshot. Reads standard input when none are given.
+        files: Vec<PathBuf>,
+        /// Optional title for the replacement snapshot.
+        #[arg(long)]
+        title: Option<String>,
+        /// Name to give content read from standard input.
+        #[arg(long, default_value = "paste.txt")]
+        name: String,
+        /// Acknowledge destructive unanchored recovery (provides no rollback safety).
+        #[arg(long)]
+        unanchored_destructive: bool,
+        /// Confirm; this quarantines prior history and cannot be undone.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Controller historical import: record a fresh parentless snapshot in the current lineage.
+    HistoricalImport {
+        /// A fubix controller link or `@<scope-prefix>`.
+        link: String,
+        /// Files for the imported snapshot. Reads standard input when none are given.
+        files: Vec<PathBuf>,
+        /// Optional title for the imported snapshot.
+        #[arg(long)]
+        title: Option<String>,
+        /// Name to give content read from standard input.
+        #[arg(long, default_value = "paste.txt")]
+        name: String,
+        /// Confirm the historical import.
         #[arg(long)]
         yes: bool,
     },
     /// Print a link at a chosen authority level.
     Share {
-        /// A fubix link.
-        link: String,
+        /// A fubix link or `@<scope-prefix>`.
+        link: Option<String>,
         /// How much authority the printed link should carry.
         #[arg(long, value_enum, default_value_t = ShareTier::Read)]
         tier: ShareTier,
     },
     /// Show what is and is not protected about this Drop.
     Status {
-        /// A fubix link.
-        link: String,
+        /// A fubix link or `@<scope-prefix>`.
+        link: Option<String>,
     },
     /// Show the Sigil this device writes under for a Drop.
     Sigil {
-        /// A fubix link.
-        link: String,
+        /// A fubix link or `@<scope-prefix>`.
+        link: Option<String>,
     },
     /// Work with the collection of Drops on this device.
     Shelf {
@@ -195,6 +255,9 @@ enum Command {
         /// What to ask for.
         #[arg(long, value_enum, default_value_t = GrantRights::Read)]
         rights: GrantRights,
+        /// Also request delegation authority so the resulting Grant may sub-delegate.
+        #[arg(long)]
+        can_delegate: bool,
         /// How long the invitation stays usable.
         #[arg(long, default_value = "1d")]
         ttl: String,
@@ -209,15 +272,71 @@ enum Command {
     },
     /// Accept a Grant offer, producing a link you can use.
     Countersign {
-        /// A grant-offer token.
-        offer: String,
+        /// A grant-offer token (or `-` to read from stdin).
+        offer: Option<String>,
+        /// Read the grant-offer token from a file instead of argv.
+        #[arg(long, value_name = "PATH")]
+        offer_file: Option<PathBuf>,
+        /// The grantor's installed parent Grant token, when countersigning a nested sub-grant.
+        #[arg(long)]
+        parent: Option<SecretText>,
+        /// Read the parent Grant token from a file instead of argv.
+        #[arg(long, value_name = "PATH")]
+        parent_file: Option<PathBuf>,
     },
     /// Revoke a Grant. Stops future writes; retracts nothing already read.
     Revoke {
-        /// A fubix link carrying revoke authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying revoke authority.
         link: String,
-        /// The Grant identifier, as shown by `fubix status`.
+        /// The Grant identifier (full Base32 or unique prefix), as shown by `fubix status`.
         grant: String,
+    },
+    /// Query, submit to, and verify independent Merkle consistency witnesses.
+    Witness {
+        #[command(subcommand)]
+        action: WitnessAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WitnessAction {
+    /// Fetch and cryptographically verify the latest SignedTreeHead from a witness.
+    Sth {
+        /// Witness origin URL (e.g. `https://witness.example`).
+        #[arg(long)]
+        url: String,
+        /// Expected hex-encoded Ed25519 verifying key to pin against.
+        #[arg(long)]
+        pubkey: Option<String>,
+    },
+    /// Submit a Drop's current Head manifest commitment to an independent witness.
+    Submit {
+        /// Witness origin URL (e.g. `https://witness.example`).
+        #[arg(long)]
+        url: String,
+        /// A fubix link (or `@<scope-prefix>`). Defaults to `--link-file` or `FUBIX_LINK`.
+        link: Option<String>,
+        /// Optional pinned witness Ed25519 verifying key (hex) to verify against.
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Optional prior tree size pinned by this client for consistency chaining.
+        #[arg(long)]
+        prior_size: Option<u64>,
+    },
+    /// Verify RFC 9162 append-only consistency between an earlier pinned root and current head.
+    Verify {
+        /// Witness origin URL (e.g. `https://witness.example`).
+        #[arg(long)]
+        url: String,
+        /// Pinned witness Ed25519 verifying key (64 hex characters).
+        #[arg(long)]
+        pubkey: String,
+        /// Earlier pinned tree size.
+        #[arg(long)]
+        old_size: u64,
+        /// Earlier pinned Merkle root (64 hex characters).
+        #[arg(long)]
+        old_root: String,
     },
 }
 
@@ -225,13 +344,16 @@ enum Command {
 enum GrantAction {
     /// Offer a Grant in answer to an Invitation.
     Offer {
-        /// A fubix link carrying delegate authority.
+        /// A fubix link (or `@<scope-prefix>`) carrying delegate authority.
         link: String,
-        /// An invitation token.
+        /// An invitation token (or `-` to read from stdin).
         invitation: String,
         /// What to grant.
         #[arg(long, value_enum, default_value_t = GrantRights::Read)]
         rights: GrantRights,
+        /// Include delegation authority so the recipient can issue sub-grants.
+        #[arg(long)]
+        can_delegate: bool,
         /// How long the Grant stays valid.
         #[arg(long, default_value = "30d")]
         ttl: String,
@@ -241,22 +363,31 @@ enum GrantAction {
         /// This grantor's installed countersigned Grant, for nested delegation.
         #[arg(long)]
         parent: Option<SecretText>,
+        /// Read the parent Grant token from a file instead of argv.
+        #[arg(long, value_name = "PATH")]
+        parent_file: Option<PathBuf>,
         /// Maximum immutable objects attributable to this Grant.
         #[arg(long, default_value_t = 512)]
         max_objects: u32,
         /// Maximum immutable ciphertext bytes attributable to this Grant.
         #[arg(long, default_value_t = 33_554_432)]
         max_bytes: u64,
+        /// Confirm after verifying the invitation's out-of-band fingerprint.
+        #[arg(long)]
+        yes: bool,
     },
     /// Verify and install a completed countersigned Grant.
     Install {
-        /// A control link for the Drop named by the Grant.
+        /// A control link (or `@<scope-prefix>`) for the Drop named by the Grant.
         link: String,
-        /// The completed countersigned Grant token.
+        /// The completed countersigned Grant token (or `-` to read from stdin).
         grant: SecretText,
         /// The installed immediate-parent Grant, when installing a nested Grant.
         #[arg(long)]
         parent: Option<SecretText>,
+        /// Read the parent Grant token from a file instead of argv.
+        #[arg(long, value_name = "PATH")]
+        parent_file: Option<PathBuf>,
     },
 }
 
@@ -264,6 +395,18 @@ enum GrantAction {
 enum KeyAction {
     /// Print the Recovery Key for this device.
     Show,
+    /// Change the wrapping passphrase on the key file (or rewrap a plaintext key file).
+    Rewrap {
+        /// Read the new passphrase from a file instead of prompting.
+        #[arg(long, value_name = "PATH")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Store the key in plaintext instead of passphrase-wrapping it (unsafe).
+        #[arg(long)]
+        unsafe_plaintext: bool,
+        /// Explicitly allow an empty wrapping passphrase.
+        #[arg(long)]
+        allow_empty_passphrase: bool,
+    },
     /// Split the Recovery Key into shares for offline trustees.
     Split {
         /// How many shares are needed to reassemble it.
@@ -273,9 +416,9 @@ enum KeyAction {
         #[arg(long)]
         shares: u8,
     },
-    /// Reassemble a Recovery Key from shares.
+    /// Reassemble a Recovery Key from shares (pass tokens or omit to read one per line from stdin).
     Combine {
-        /// Share tokens.
+        /// Share tokens. When omitted, reads one share per line from standard input.
         shares: Vec<String>,
     },
 }
@@ -284,16 +427,49 @@ enum KeyAction {
 enum ShelfAction {
     /// List the Drops this device knows about.
     List,
+    /// Show details (and optionally the capability link) for one Drop in the local Shelf.
+    Show {
+        /// Scope identifier or unique prefix, as shown by `fubix shelf list`.
+        scope: String,
+        /// Print the full capability link for this Drop.
+        #[arg(long)]
+        reveal_link: bool,
+    },
     /// Rebuild the Shelf from the Recovery Key alone.
     Recover,
     /// Forget Drops that can no longer exist.
     Prune,
-    /// Show operations that did not finish, and what they left behind.
-    Journal,
+    /// Compact the local state database file to reclaim unused pages.
+    Compact,
+    /// Export the encrypted local Shelf to a file (mode 0600 on Unix).
+    Export {
+        /// Where to write the encrypted Shelf export.
+        out: PathBuf,
+    },
+    /// Import an encrypted Shelf export file, preserving newer local checkpoints.
+    Import {
+        /// Path to the encrypted Shelf export file.
+        input: PathBuf,
+    },
+    /// Show all pending local journals (creation, Head mutations, and destructive operations).
+    Journal {
+        /// Explicitly discard a stuck pending entry matching this ID or scope prefix.
+        #[arg(long, value_name = "ID_OR_SCOPE")]
+        discard: Option<String>,
+        /// Confirm discarding a pending journal entry.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Write out local state that will not decrypt, before discarding it.
     Rescue {
         /// Where to write it.
         out: PathBuf,
+    },
+    /// Discard unreadable local Shelf state and journals after rescuing ciphertext.
+    DiscardCorrupt {
+        /// Confirm; this permanently clears unreadable local state on this device.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -364,36 +540,63 @@ async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     match Box::pin(run(cli)).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(CliError::Client(error)) => {
-            eprintln!("{}", app::explain(&error));
-            std::process::ExitCode::FAILURE
-        }
         Err(error) => {
-            eprintln!("{error}");
-            std::process::ExitCode::FAILURE
+            let code = error.exit_code();
+            match &error {
+                CliError::Client(client) => eprintln!("{}", app::explain(client)),
+                other => eprintln!("{other}"),
+            }
+            code
         }
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level command dispatch keeps every subcommand wiring in one auditable match"
+)]
 async fn run(cli: Cli) -> Result<()> {
-    // `init`, `key combine`, and `countersign` are the only commands that make
-    // sense before a service is configured, so they are handled before a context
-    // is built.
+    // `init` and `key combine` work before a service or local store exists.
     if let Command::Init {
+        import,
         unsafe_plaintext,
+        allow_empty_passphrase,
         force,
     } = cli.command
     {
-        return init(&cli.options, unsafe_plaintext, force);
+        return init(
+            &cli.options,
+            InitOptions {
+                origin: if import {
+                    InitKeyOrigin::Import
+                } else {
+                    InitKeyOrigin::Generate
+                },
+                storage: if unsafe_plaintext {
+                    InitKeyStorage::UnsafePlaintext
+                } else {
+                    InitKeyStorage::Wrapped {
+                        allow_empty_passphrase,
+                    }
+                },
+                force,
+            },
+        );
     }
     if let Command::Key {
         action: KeyAction::Combine { ref shares },
     } = cli.command
     {
-        return key_combine(shares, render::Style::detect());
+        let style = if cli.options.plain || cli.options.json {
+            render::Style::plain()
+        } else {
+            render::Style::detect()
+        };
+        return key_combine(shares, style, cli.options.json);
     }
 
-    let context = Context::open(&cli.options)?;
+    let options = cli.options;
+    let context = Context::open(&options)?;
     match cli.command {
         Command::Init { .. } => unreachable!("handled above"),
         Command::Key { action } => key(&context, action),
@@ -414,48 +617,188 @@ async fn run(cli: Cli) -> Result<()> {
             ))
             .await
         }
-        Command::Open { link, file } => open(&context, &link, file.as_deref()).await,
-        Command::Edit { link, files, name } => edit(&context, &link, &files, &name).await,
-        Command::History { link } => history(&context, &link).await,
+        Command::Open {
+            link,
+            file,
+            revision,
+            output,
+            extract,
+            force,
+            raw,
+        } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            open(
+                &context,
+                capability,
+                file.as_deref(),
+                revision.as_deref(),
+                output.as_deref(),
+                extract.as_deref(),
+                force,
+                raw,
+            )
+            .await
+        }
+        Command::Edit { link, files, name } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(edit(&context, capability, &files, &name)).await
+        }
+        Command::History { link } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            history(&context, capability).await
+        }
         Command::Hide {
             link,
             revision,
             from,
-        } => visibility(&context, &link, &revision, true, from.into()).await,
-        Command::Restore { link, revision } => {
-            visibility(&context, &link, &revision, false, Audience::Everyone).await
+        } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(visibility(
+                &context,
+                capability,
+                &revision,
+                true,
+                from.into(),
+            ))
+            .await
         }
-        Command::Merge { link } => merge(&context, &link).await,
-        Command::Rotate { link } => rotate(&context, &link).await,
-        Command::Expiry { link, ttl } => expiry(&context, &link, &ttl).await,
-        Command::Purge { link, yes } => purge(&context, &link, yes).await,
-        Command::Remove { link, yes } => remove(&context, &link, yes).await,
-        Command::Share { link, tier } => share(&context, &link, tier).await,
-        Command::Status { link } => status(&context, &link).await,
-        Command::Sigil { link } => sigil(&context, &link),
+        Command::Restore { link, revision } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(visibility(
+                &context,
+                capability,
+                &revision,
+                false,
+                Audience::Everyone,
+            ))
+            .await
+        }
+        Command::Merge { link } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            Box::pin(merge(&context, capability)).await
+        }
+        Command::Rotate { link } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            Box::pin(rotate(&context, capability)).await
+        }
+        Command::Expiry { link, ttl } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(expiry(&context, capability, &ttl)).await
+        }
+        Command::Purge { link, yes } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            Box::pin(purge(&context, capability, yes)).await
+        }
+        Command::Remove { link, yes } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            remove(&context, capability, yes).await
+        }
+        Command::Repair {
+            link,
+            files,
+            title,
+            name,
+            unanchored_destructive,
+            yes,
+        } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            repair(
+                &context,
+                capability,
+                &files,
+                title,
+                &name,
+                unanchored_destructive,
+                yes,
+            )
+            .await
+        }
+        Command::HistoricalImport {
+            link,
+            files,
+            title,
+            name,
+            yes,
+        } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(historical_import(
+                &context, capability, &files, title, &name, yes,
+            ))
+            .await
+        }
+        Command::Share { link, tier } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            share(&context, capability, tier).await
+        }
+        Command::Status { link } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            status(&context, capability).await
+        }
+        Command::Sigil { link } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            sigil(&context, &capability)
+        }
         Command::Shelf { action } => shelf(&context, action).await,
-        Command::Invite { rights, ttl, note } => invite(&context, rights.into(), &ttl, &note),
+        Command::Invite {
+            rights,
+            can_delegate,
+            ttl,
+            note,
+        } => {
+            let mut granted: Rights = rights.into();
+            if can_delegate {
+                granted = granted.union(Rights::DELEGATE);
+            }
+            invite(&context, granted, &ttl, &note)
+        }
         Command::Grant { action } => match action {
             GrantAction::Offer {
                 link,
                 invitation,
                 rights,
+                can_delegate,
                 ttl,
                 depth,
                 parent,
+                parent_file,
                 max_objects,
                 max_bytes,
+                yes,
             } => {
+                let capability =
+                    context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+                let mut granted: Rights = rights.into();
+                if can_delegate {
+                    granted = granted.union(Rights::DELEGATE);
+                }
+                let parent_token =
+                    resolve_optional_token(parent.as_deref(), parent_file.as_deref())?;
                 grant_offer(
                     &context,
-                    &link,
+                    capability,
                     &invitation,
-                    rights.into(),
+                    granted,
                     &ttl,
                     depth,
-                    parent.as_deref(),
+                    parent_token.as_deref().map(String::as_str),
                     max_objects,
                     max_bytes,
+                    yes,
                 )
                 .await
             }
@@ -463,10 +806,42 @@ async fn run(cli: Cli) -> Result<()> {
                 link,
                 grant,
                 parent,
-            } => Box::pin(grant_install(&context, &link, &grant, parent.as_deref())).await,
+                parent_file,
+            } => {
+                let capability =
+                    context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+                let parent_token =
+                    resolve_optional_token(parent.as_deref(), parent_file.as_deref())?;
+                Box::pin(grant_install(
+                    &context,
+                    capability,
+                    &grant,
+                    parent_token.as_deref().map(String::as_str),
+                ))
+                .await
+            }
         },
-        Command::Countersign { offer } => countersign(&context, &offer),
-        Command::Revoke { link, grant } => revoke(&context, &link, &grant).await,
+        Command::Countersign {
+            offer,
+            offer_file,
+            parent,
+            parent_file,
+        } => {
+            let offer_text =
+                resolve_required_token(offer.as_deref(), offer_file.as_deref(), "offer")?;
+            let parent_token = resolve_optional_token(parent.as_deref(), parent_file.as_deref())?;
+            countersign(
+                &context,
+                &offer_text,
+                parent_token.as_deref().map(String::as_str),
+            )
+        }
+        Command::Revoke { link, grant } => {
+            let capability =
+                context.resolve_capability(Some(&link), options.link_file.as_deref())?;
+            Box::pin(revoke(&context, capability, &grant)).await
+        }
+        Command::Witness { action } => Box::pin(witness(&context, &options, action)).await,
     }
 }
 
@@ -474,10 +849,39 @@ async fn run(cli: Cli) -> Result<()> {
 // Identity
 // ---------------------------------------------------------------------------
 
-fn init(options: &Options, unsafe_plaintext: bool, force: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum InitKeyOrigin {
+    Generate,
+    Import,
+}
+
+#[derive(Clone, Copy)]
+enum InitKeyStorage {
+    Wrapped { allow_empty_passphrase: bool },
+    UnsafePlaintext,
+}
+
+#[derive(Clone, Copy)]
+struct InitOptions {
+    origin: InitKeyOrigin,
+    storage: InitKeyStorage,
+    force: bool,
+}
+
+fn init(options: &Options, init_opts: InitOptions) -> Result<()> {
+    let import = matches!(init_opts.origin, InitKeyOrigin::Import);
+    let (unsafe_plaintext, allow_empty_passphrase) = match init_opts.storage {
+        InitKeyStorage::UnsafePlaintext => (true, false),
+        InitKeyStorage::Wrapped {
+            allow_empty_passphrase,
+        } => (false, allow_empty_passphrase),
+    };
+    let force = init_opts.force;
+    let cfg = app::CliConfigFile::load(options.config.as_deref())?;
     let path = options
         .key_file
         .clone()
+        .or(cfg.key_file)
         .unwrap_or_else(keyfile::default_path);
     if path.exists() && !force {
         return Err(CliError::NotConfirmed(
@@ -495,11 +899,36 @@ fn init(options: &Options, unsafe_plaintext: bool, force: bool) -> Result<()> {
         );
     }
 
-    let key = RecoveryKey::generate()?;
+    let key = if import {
+        if let Some(raw) = &options.recovery_key {
+            recovery::decode(raw)?
+        } else if let Ok(raw) = std::env::var("FUBIX_RECOVERY_KEY") {
+            let raw = Zeroizing::new(raw);
+            recovery::decode(&raw)?
+        } else {
+            let raw = Zeroizing::new(rpassword::prompt_password("Recovery Key to import: ")?);
+            recovery::decode(&raw)?
+        }
+    } else {
+        RecoveryKey::generate()?
+    };
+
     let passphrase = if unsafe_plaintext {
         None
+    } else if let Some(supplied) = app::resolve_passphrase(options)? {
+        if supplied.is_empty() && !allow_empty_passphrase {
+            return Err(CliError::Usage(
+                "passphrase cannot be empty (pass --allow-empty-passphrase or --unsafe-plaintext if intentional)".into(),
+            ));
+        }
+        Some(supplied)
     } else {
         let first = Zeroizing::new(rpassword::prompt_password("Passphrase for the key file: ")?);
+        if first.is_empty() && !allow_empty_passphrase {
+            return Err(CliError::Usage(
+                "passphrase cannot be empty (pass --allow-empty-passphrase or --unsafe-plaintext if intentional)".into(),
+            ));
+        }
         let second = Zeroizing::new(rpassword::prompt_password("Again: ")?);
         if first != second {
             return Err(CliError::Usage("those passphrases do not match".into()));
@@ -507,6 +936,20 @@ fn init(options: &Options, unsafe_plaintext: bool, force: bool) -> Result<()> {
         Some(first)
     };
     keyfile::write(&path, &key, passphrase.as_deref().map(String::as_str))?;
+
+    if options.json {
+        println!(
+            "{}",
+            json!({
+                "path": path.display().to_string(),
+                "wrapped": !unsafe_plaintext,
+                "imported": import,
+                "check_word": recovery::fingerprint(&key),
+                "recovery_key": recovery::encode(&key),
+            })
+        );
+        return Ok(());
+    }
 
     let style = if options.plain {
         render::Style::plain()
@@ -531,14 +974,70 @@ fn init(options: &Options, unsafe_plaintext: bool, force: bool) -> Result<()> {
 fn key(context: &Context, action: KeyAction) -> Result<()> {
     match action {
         KeyAction::Show => {
-            print!(
-                "{}",
-                render::recovery_key(context.recovery_key()?, context.style)
-            );
+            let key = context.recovery_key()?;
+            if context.json {
+                println!(
+                    "{}",
+                    json!({
+                        "check_word": recovery::fingerprint(key),
+                        "recovery_key": recovery::encode(key),
+                    })
+                );
+            } else {
+                print!("{}", render::recovery_key(key, context.style));
+            }
+            Ok(())
+        }
+        KeyAction::Rewrap {
+            new_passphrase_file,
+            unsafe_plaintext,
+            allow_empty_passphrase,
+        } => {
+            let key = context.recovery_key()?;
+            let passphrase = if unsafe_plaintext {
+                None
+            } else if let Some(path) = new_passphrase_file {
+                let supplied = keyfile::read_passphrase_file(&path)?;
+                if supplied.is_empty() && !allow_empty_passphrase {
+                    return Err(CliError::Usage(
+                        "new passphrase cannot be empty (pass --allow-empty-passphrase if intentional)".into(),
+                    ));
+                }
+                Some(supplied)
+            } else {
+                let first = Zeroizing::new(rpassword::prompt_password("New passphrase: ")?);
+                if first.is_empty() && !allow_empty_passphrase {
+                    return Err(CliError::Usage(
+                        "new passphrase cannot be empty (pass --allow-empty-passphrase if intentional)".into(),
+                    ));
+                }
+                let second = Zeroizing::new(rpassword::prompt_password("Again: ")?);
+                if first != second {
+                    return Err(CliError::Usage("those passphrases do not match".into()));
+                }
+                Some(first)
+            };
+            keyfile::write(
+                &context.key_file_path,
+                key,
+                passphrase.as_deref().map(String::as_str),
+            )?;
+            println!("Rewrapped key file at {}.", context.key_file_path.display());
             Ok(())
         }
         KeyAction::Split { threshold, shares } => {
             let parts = recovery::split(context.recovery_key()?, threshold, shares)?;
+            if context.json {
+                let encoded: Vec<String> = parts.iter().map(recovery::Share::encode).collect();
+                println!(
+                    "{}",
+                    json!({
+                        "threshold": threshold,
+                        "shares": encoded,
+                    })
+                );
+                return Ok(());
+            }
             println!(
                 "{}",
                 context.style.strong(&format!(
@@ -559,16 +1058,41 @@ fn key(context: &Context, action: KeyAction) -> Result<()> {
             );
             Ok(())
         }
-        KeyAction::Combine { shares } => key_combine(&shares, context.style),
+        KeyAction::Combine { shares } => key_combine(&shares, context.style, context.json),
     }
 }
 
-fn key_combine(shares: &[String], style: render::Style) -> Result<()> {
-    let parsed = shares
+fn key_combine(shares: &[String], style: render::Style, json_mode: bool) -> Result<()> {
+    let inputs: Vec<Zeroizing<String>> = if shares.is_empty() {
+        let raw = app::read_secret_text_stdin()?;
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| Zeroizing::new(line.to_owned()))
+            .collect()
+    } else {
+        shares.iter().map(|s| Zeroizing::new(s.clone())).collect()
+    };
+    if inputs.is_empty() {
+        return Err(CliError::Usage(
+            "provide share tokens as arguments or one per line on standard input".into(),
+        ));
+    }
+    let parsed = inputs
         .iter()
         .map(|text| recovery::Share::decode(text))
         .collect::<core::result::Result<Vec<_>, _>>()?;
     let key = recovery::combine(&parsed)?;
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "check_word": recovery::fingerprint(&key),
+                "recovery_key": recovery::encode(&key),
+            })
+        );
+        return Ok(());
+    }
     print!("{}", render::recovery_key(&key, style));
     println!();
     println!(
@@ -594,6 +1118,15 @@ async fn new(
     stdin_name: &str,
     attribution: AttributionMode,
 ) -> Result<()> {
+    if let Some(ref title_text) = title
+        && title_text.len() > fubix_proto::objects::catalog::MAX_TITLE_LEN
+    {
+        return Err(CliError::Usage(format!(
+            "title exceeds the {} byte Shelf limit ({} bytes given)",
+            fubix_proto::objects::catalog::MAX_TITLE_LEN,
+            title_text.len()
+        )));
+    }
     let document = read_document(files, title, stdin_name).await?;
     let lifetime = parse_ttl(ttl)?;
     let secrets = fubix_proto::keys::DropSecrets::generate()?;
@@ -601,15 +1134,12 @@ async fn new(
     let persona = context.persona(scope)?;
 
     let options = DropOptions {
+        version: Version::with_suite(context.suite),
         attribution,
         lifetime,
         ..DropOptions::default()
     };
 
-    // Local state is opened exactly once. The store takes an exclusive file
-    // lock, so a second handle in the same process fails — and a failure that is
-    // merely logged would silently drop the Shelf entry, which is precisely the
-    // orphan the journal exists to prevent.
     let journal = context.mutation_journal()?;
     let local = context.local()?;
 
@@ -617,7 +1147,7 @@ async fn new(
     // leaves something the user can still reach rather than an invisible orphan.
     let mut entry = local.begin("create drop", context.now())?;
     entry.capability = Some(
-        fubix_proto::capability::Capability::owner(
+        Capability::owner(
             options.version,
             secrets.scope,
             secrets.root.clone(),
@@ -651,6 +1181,21 @@ async fn new(
     std::mem::drop(local);
     context.finish_mutations().await?;
 
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "scope": scope.to_base32(),
+                "link": capability.to_link(&context.origin),
+                "tier": capability.tier().name(),
+                "generation": drop.head().generation,
+                "expiry_unix": drop.head().expiry.as_secs(),
+                "absolute_max_expiry_unix": drop.head().absolute_max_expiry.as_secs(),
+            })
+        );
+        return Ok(());
+    }
+
     print!(
         "{}",
         render::share(&capability, &context.origin, context.style)
@@ -666,9 +1211,131 @@ async fn new(
     Ok(())
 }
 
-async fn open(context: &Context, link: &str, file: Option<&str>) -> Result<()> {
-    let drop = open_drop(context, link).await?;
-    let document = drop.document()?;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open supports file selection, historical revision, raw stdout, and safe binary extraction"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "open handles extract, output file, JSON, and sanitized TTY stdout paths together"
+)]
+async fn open(
+    context: &Context,
+    capability: Capability,
+    file: Option<&str>,
+    revision: Option<&str>,
+    output: Option<&Path>,
+    extract: Option<&Path>,
+    force: bool,
+    raw: bool,
+) -> Result<()> {
+    let drop = open_drop(context, capability).await?;
+    let document = match revision {
+        Some(prefix) => {
+            let target = resolve_revision(&drop, prefix)?;
+            drop.document_at(target)?
+        }
+        None => drop.document()?,
+    };
+
+    if let Some(dir) = extract {
+        extract_document(&document, dir, force)?;
+        if context.json {
+            let names: Vec<&str> = document.files.iter().map(|f| f.name.as_str()).collect();
+            println!(
+                "{}",
+                json!({
+                    "extracted_to": dir.display().to_string(),
+                    "files": names,
+                })
+            );
+        } else {
+            println!(
+                "Extracted {} file(s) to {}.",
+                document.files.len(),
+                dir.display()
+            );
+        }
+        warn_if_forked(context, &drop);
+        return Ok(());
+    }
+
+    if let Some(out_path) = output {
+        let selected = match file {
+            Some(name) => document
+                .files
+                .iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| CliError::Usage(format!("this Drop has no file named `{name}`")))?,
+            None => match document.files.as_slice() {
+                [single] => single,
+                [] => return Err(CliError::Usage("this Drop contains no files".into())),
+                _ => {
+                    return Err(CliError::Usage(
+                        "this Drop contains multiple files; specify --file <name> with --output or use --extract <dir>"
+                            .into(),
+                    ));
+                }
+            },
+        };
+        write_exact_file(out_path, &selected.content, force)?;
+        if context.json {
+            println!(
+                "{}",
+                json!({
+                    "file": selected.name,
+                    "bytes": selected.content.len(),
+                    "output": out_path.display().to_string(),
+                })
+            );
+        } else {
+            println!(
+                "Wrote {} ({} bytes) to {}.",
+                selected.name,
+                selected.content.len(),
+                out_path.display()
+            );
+        }
+        warn_if_forked(context, &drop);
+        return Ok(());
+    }
+
+    if context.json {
+        let files_json: Vec<_> = document
+            .files
+            .iter()
+            .filter(|entry| file.is_none_or(|name| entry.name == name))
+            .map(|entry| {
+                let text = core::str::from_utf8(&entry.content).ok();
+                json!({
+                    "name": entry.name,
+                    "bytes": entry.content.len(),
+                    "utf8": text,
+                    "base64": text.is_none().then(|| data_encoding::BASE64.encode(&entry.content)),
+                })
+            })
+            .collect();
+        if file.is_some() && files_json.is_empty() {
+            return Err(CliError::Usage(format!(
+                "this Drop has no file named `{}`",
+                file.unwrap_or_default()
+            )));
+        }
+        println!(
+            "{}",
+            json!({
+                "scope": drop.capability().scope.to_base32(),
+                "generation": drop.head().generation,
+                "forked": drop.is_forked(),
+                "title": document.title,
+                "files": files_json,
+            })
+        );
+        return Ok(());
+    }
+
+    let sanitize_tty = !raw && context.style.is_enabled();
+    let mut stdout = std::io::stdout().lock();
     match file {
         Some(name) => {
             let found = document
@@ -676,23 +1343,54 @@ async fn open(context: &Context, link: &str, file: Option<&str>) -> Result<()> {
                 .iter()
                 .find(|entry| entry.name == name)
                 .ok_or_else(|| CliError::Usage(format!("this Drop has no file named `{name}`")))?;
-            print!("{}", String::from_utf8_lossy(&found.content));
+            write_content_to_stdout(&mut stdout, &found.content, raw, sanitize_tty)?;
         }
         None => {
             for (index, entry) in document.files.iter().enumerate() {
                 if document.files.len() > 1 {
                     if index > 0 {
-                        println!();
+                        writeln!(stdout)?;
                     }
-                    println!(
+                    let safe_name = if sanitize_tty {
+                        render::sanitize_terminal_text(&entry.name)
+                    } else {
+                        entry.name.clone()
+                    };
+                    writeln!(
+                        stdout,
                         "{}",
-                        context.style.strong(&format!("--- {} ---", entry.name))
-                    );
+                        context.style.strong(&format!("--- {safe_name} ---"))
+                    )?;
                 }
-                print!("{}", String::from_utf8_lossy(&entry.content));
+                write_content_to_stdout(&mut stdout, &entry.content, raw, sanitize_tty)?;
             }
         }
     }
+    stdout.flush()?;
+    warn_if_forked(context, &drop);
+    Ok(())
+}
+
+fn write_content_to_stdout(
+    stdout: &mut impl std::io::Write,
+    content: &[u8],
+    raw: bool,
+    sanitize_tty: bool,
+) -> Result<()> {
+    if raw {
+        stdout.write_all(content)?;
+    } else {
+        let text = String::from_utf8_lossy(content);
+        if sanitize_tty {
+            stdout.write_all(render::sanitize_terminal_text(&text).as_bytes())?;
+        } else {
+            stdout.write_all(text.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn warn_if_forked(context: &Context, drop: &Drop<'_>) {
     if drop.is_forked() {
         eprintln!();
         eprintln!(
@@ -703,11 +1401,84 @@ async fn open(context: &Context, link: &str, file: Option<&str>) -> Result<()> {
             )
         );
     }
+}
+
+fn write_exact_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(CliError::KeyFileSymlink(path.display().to_string()));
+    }
+    if path.exists() && !force {
+        return Err(CliError::NotConfirmed(
+            "output file already exists; pass --force to overwrite it",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    if force {
+        options.create(true);
+    } else {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     Ok(())
 }
 
-async fn edit(context: &Context, link: &str, files: &[PathBuf], stdin_name: &str) -> Result<()> {
-    let mut drop = open_mutating_drop(context, link).await?;
+fn safe_extract_filename(raw: &str) -> Result<String> {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| CliError::Usage(format!("refusing unsafe file name `{raw}`")))?;
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains('/')
+        || base.contains('\\')
+        || base.contains('\0')
+    {
+        return Err(CliError::Usage(format!(
+            "refusing unsafe file name `{raw}`"
+        )));
+    }
+    Ok(base.to_owned())
+}
+
+fn extract_document(document: &Document, dir: &Path, force: bool) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(CliError::KeyFileSymlink(dir.display().to_string()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &document.files {
+        let name = safe_extract_filename(&entry.name)?;
+        if !seen.insert(name.clone()) {
+            return Err(CliError::Usage(format!(
+                "conflicting extracted file name `{name}`"
+            )));
+        }
+        write_exact_file(&dir.join(&name), &entry.content, force)?;
+    }
+    Ok(())
+}
+
+async fn edit(
+    context: &Context,
+    capability: Capability,
+    files: &[PathBuf],
+    stdin_name: &str,
+) -> Result<()> {
+    let mut drop = open_mutating_drop(context, capability).await?;
     let existing = drop.document().ok();
     let document = read_document(
         files,
@@ -717,6 +1488,16 @@ async fn edit(context: &Context, link: &str, files: &[PathBuf], stdin_name: &str
     .await?;
     let hash = drop.edit(&document).await?;
     context.finish_mutations().await?;
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "revision": hash.to_hex(),
+                "generation": drop.head().generation,
+            })
+        );
+        return Ok(());
+    }
     println!(
         "{}  {}",
         context
@@ -729,23 +1510,39 @@ async fn edit(context: &Context, link: &str, files: &[PathBuf], stdin_name: &str
     Ok(())
 }
 
-async fn history(context: &Context, link: &str) -> Result<()> {
-    let drop = open_drop(context, link).await?;
-    print!(
-        "{}",
-        render::history(&drop.history(), context.now(), context.style)
-    );
+async fn history(context: &Context, capability: Capability) -> Result<()> {
+    let drop = open_drop(context, capability).await?;
+    let views = drop.history();
+    if context.json {
+        let items: Vec<_> = views
+            .iter()
+            .map(|view| {
+                json!({
+                    "hash": view.hash.to_hex(),
+                    "is_head": view.is_head,
+                    "is_merge": view.is_merge(),
+                    "attested": view.attested,
+                    "client_time_unix": view.client_time().as_secs(),
+                    "sigil": view.sigil.label(),
+                    "hidden": view.hidden.map(|a| format!("{a:?}")),
+                })
+            })
+            .collect();
+        println!("{}", json!({ "revisions": items }));
+        return Ok(());
+    }
+    print!("{}", render::history(&views, context.now(), context.style));
     Ok(())
 }
 
 async fn visibility(
     context: &Context,
-    link: &str,
+    capability: Capability,
     revision: &str,
     hide: bool,
     audience: Audience,
 ) -> Result<()> {
-    let mut drop = open_mutating_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, capability).await?;
     let target = resolve_revision(&drop, revision)?;
     if hide {
         drop.hide(target, audience).await?;
@@ -754,8 +1551,8 @@ async fn visibility(
             "{}",
             context.style.warn(
                 "Hidden from ordinary listings. The ciphertext is still on the service and \
-                 anyone with the key can still read it. `fubix purge` compacts all prior \
-                 content history; `fubix remove` removes the whole Drop from this service."
+                 anyone with the key can still read it. Use `fubix purge --yes` for atomic \
+                 full-history compaction or `fubix remove --yes` to remove the whole Drop."
             )
         );
     } else {
@@ -766,8 +1563,8 @@ async fn visibility(
     Ok(())
 }
 
-async fn merge(context: &Context, link: &str) -> Result<()> {
-    let mut drop = open_mutating_drop(context, link).await?;
+async fn merge(context: &Context, capability: Capability) -> Result<()> {
+    let mut drop = open_mutating_drop(context, capability).await?;
     if !drop.is_forked() {
         println!("Nothing to merge: this Drop has one current version.");
         return Ok(());
@@ -784,8 +1581,8 @@ async fn merge(context: &Context, link: &str) -> Result<()> {
     Ok(())
 }
 
-async fn rotate(context: &Context, link: &str) -> Result<()> {
-    let mut drop = open_mutating_drop(context, link).await?;
+async fn rotate(context: &Context, capability: Capability) -> Result<()> {
+    let mut drop = open_mutating_drop(context, capability).await?;
     let epoch = drop.rotate().await?;
     context.finish_mutations().await?;
     println!("Rotated to content epoch {epoch}.");
@@ -799,8 +1596,8 @@ async fn rotate(context: &Context, link: &str) -> Result<()> {
     Ok(())
 }
 
-async fn expiry(context: &Context, link: &str, ttl: &str) -> Result<()> {
-    let mut drop = open_mutating_drop(context, link).await?;
+async fn expiry(context: &Context, capability: Capability, ttl: &str) -> Result<()> {
+    let mut drop = open_mutating_drop(context, capability).await?;
     let requested = context.now().saturating_add(parse_ttl(ttl)?);
     let granted = drop.set_expiry(requested).await?;
     context.finish_mutations().await?;
@@ -819,7 +1616,7 @@ async fn expiry(context: &Context, link: &str, ttl: &str) -> Result<()> {
     Ok(())
 }
 
-async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
+async fn purge(context: &Context, capability: Capability, yes: bool) -> Result<()> {
     if !yes {
         return Err(CliError::NotConfirmed(
             "this retains the current document and removes prior content history from the service; \
@@ -827,7 +1624,7 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
         ));
     }
     context.mutation_journal()?;
-    let scope = app::capability(link)?.scope;
+    let scope = capability.scope;
     let recovering = context
         .local()?
         .pending_destructive()?
@@ -836,7 +1633,7 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
             operation.scope == scope
                 && operation.operation == fubix_proto::wire::Operation::CompactHistory
         });
-    let mut drop = open_mutating_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, capability).await?;
     if !recovering {
         drop.purge_history().await?;
     }
@@ -856,7 +1653,7 @@ async fn purge(context: &Context, link: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
+async fn remove(context: &Context, capability: Capability, yes: bool) -> Result<()> {
     if !yes {
         return Err(CliError::NotConfirmed(
             "this removes the Drop and its history from the service and cannot be undone; \
@@ -864,7 +1661,6 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
         ));
     }
     context.mutation_journal()?;
-    let capability = app::capability(link)?;
     let scope = capability.scope;
     let mut local = context.local()?;
     let shelf = context.load_shelf(&mut local)?;
@@ -953,26 +1749,94 @@ async fn remove(context: &Context, link: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
+async fn repair(
+    context: &Context,
+    capability: Capability,
+    files: &[PathBuf],
+    title: Option<String>,
+    stdin_name: &str,
+    unanchored_destructive: bool,
+    yes: bool,
+) -> Result<()> {
+    if !unanchored_destructive || !yes {
+        return Err(CliError::NotConfirmed(
+            "unanchored repair quarantines damaged history without cryptographic rollback safety; \
+             pass both --unanchored-destructive and --yes to proceed",
+        ));
+    }
+    let journal = context.mutation_journal()?;
+    let document = read_document(files, title, stdin_name).await?;
+    let persona = context.persona(capability.scope)?;
+    let handle =
+        Drop::open_for_unanchored_destructive_recovery(&context.session, capability, persona)
+            .await?;
+    let mut repaired = handle.repair_unanchored_destructive(&document).await?;
+    repaired.set_mutation_journal(journal);
+    let mut local = context.local()?;
+    let mut shelf = context.load_shelf(&mut local)?;
+    shelf.observe_authenticated(&repaired, context.now())?;
+    context.save_shelf(&mut local, &mut shelf).await?;
+    println!(
+        "Repaired at generation {} (prior history quarantined).",
+        repaired.head().generation
+    );
+    Ok(())
+}
+
+async fn historical_import(
+    context: &Context,
+    capability: Capability,
+    files: &[PathBuf],
+    title: Option<String>,
+    stdin_name: &str,
+    yes: bool,
+) -> Result<()> {
+    if !yes {
+        return Err(CliError::NotConfirmed(
+            "historical import writes a fresh parentless snapshot into the current lineage; pass --yes",
+        ));
+    }
+    let mut drop = open_mutating_drop(context, capability).await?;
+    let document = read_document(files, title, stdin_name).await?;
+    let hash = drop.historical_import(&document).await?;
+    context.finish_mutations().await?;
+    println!(
+        "Imported snapshot {} at generation {}.",
+        hash.to_hex().chars().take(10).collect::<String>(),
+        drop.head().generation
+    );
+    Ok(())
+}
+
 const fn residual_removal_statement() -> &'static str {
     "This removes bytes from this service. It does not reach anything a reader already \
      downloaded, screenshotted, or copied, and it cannot reach backups the operator may still \
      hold. The address stays reserved until the original 180-day boundary."
 }
 
-async fn share(context: &Context, link: &str, tier: ShareTier) -> Result<()> {
-    let capability = app::capability(link)?;
+async fn share(context: &Context, capability: Capability, tier: ShareTier) -> Result<()> {
     let derived = match tier {
         ShareTier::Read => {
-            let drop = open_drop(context, link).await?;
+            let drop = open_drop(context, capability).await?;
             drop.capability().to_read_only(drop.head().key_epoch)?
         }
         ShareTier::Control => {
-            // An editor key cannot be relabelled as control. Scoped edit access
-            // is issued only through the countersigned Grant workflow.
             capability.require(Rights::CONTROLLER)?;
             capability
         }
     };
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "tier": derived.tier().name(),
+                "rights": derived.rights.to_string(),
+                "link": derived.to_link(&context.origin),
+                "complete_key": derived.content.is_complete(),
+            })
+        );
+        return Ok(());
+    }
     print!(
         "{}",
         render::share(&derived, &context.origin, context.style)
@@ -980,14 +1844,15 @@ async fn share(context: &Context, link: &str, tier: ShareTier) -> Result<()> {
     Ok(())
 }
 
-async fn status(context: &Context, link: &str) -> Result<()> {
-    let drop = open_drop(context, link).await?;
-    // A cryptographically valid receipt is not enough to claim an independent
-    // witness deployment. This client has a local checkpoint but no configured
-    // out-of-band witness operator/pin.
-    let witness = WitnessState::LocalCheckpoint {
-        generation: drop.head().generation,
-        observed_at: context.now(),
+async fn status(context: &Context, capability: Capability) -> Result<()> {
+    let drop = open_drop(context, capability).await?;
+    let witness = if context.profile() == ShelfProfile::Ephemeral {
+        WitnessState::None
+    } else {
+        WitnessState::LocalCheckpoint {
+            generation: drop.head().generation,
+            observed_at: context.now(),
+        }
     };
     let state = SecurityState::of(
         drop.capability(),
@@ -997,6 +1862,45 @@ async fn status(context: &Context, link: &str) -> Result<()> {
         ClientIntegrity::NativeUnverified,
         witness,
     );
+
+    if context.json {
+        let rows: Vec<_> = state
+            .rows()
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "label": row.label,
+                    "value": row.value,
+                    "detail": row.detail,
+                })
+            })
+            .collect();
+        let grants: Vec<_> = drop
+            .head()
+            .grants
+            .iter()
+            .map(|record| {
+                json!({
+                    "grant_id": record.grant_id.to_base32(),
+                    "rights": record.rights.to_string(),
+                    "revoked": record.revoked,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "scope": drop.capability().scope.to_base32(),
+                "generation": drop.head().generation,
+                "key_epoch": drop.head().key_epoch,
+                "rows": rows,
+                "honesty_statement": state.honesty_statement(),
+                "grants": grants,
+            })
+        );
+        return Ok(());
+    }
+
     print!("{}", render::security(&state, context.style));
 
     if !drop.head().grants.is_empty() {
@@ -1005,7 +1909,7 @@ async fn status(context: &Context, link: &str) -> Result<()> {
         for record in &drop.head().grants {
             println!(
                 "  {}  {}  {}",
-                context.style.dim(&record.grant_id.short()),
+                context.style.dim(&record.grant_id.to_base32()),
                 context
                     .style
                     .accent(&format!("{:<24}", record.rights.to_string())),
@@ -1020,13 +1924,21 @@ async fn status(context: &Context, link: &str) -> Result<()> {
     Ok(())
 }
 
-fn sigil(context: &Context, link: &str) -> Result<()> {
-    let capability = app::capability(link)?;
+fn sigil(context: &Context, capability: &Capability) -> Result<()> {
     let persona = context.persona(capability.scope)?;
-    print!(
-        "{}",
-        render::sigil(&Sigil::from_persona(persona.public()), context.style)
-    );
+    let sigil = Sigil::from_persona(persona.public());
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "alias": sigil.alias(),
+                "short_fingerprint": sigil.short_fingerprint(),
+                "fingerprint": sigil.fingerprint(),
+            })
+        );
+        return Ok(());
+    }
+    print!("{}", render::sigil(&sigil, context.style));
     Ok(())
 }
 
@@ -1034,12 +1946,143 @@ fn sigil(context: &Context, link: &str) -> Result<()> {
 // Shelf
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Shelf subcommands share read-only/writable local state and journal formatting"
+)]
 async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
     match action {
         ShelfAction::List => {
-            let mut local = context.local()?;
-            let shelf = context.load_shelf(&mut local)?;
+            let shelf = context.load_shelf_readonly()?;
+            if context.json {
+                let entries: Vec<_> = shelf
+                    .entries()
+                    .map(|entry| {
+                        let tier = entry.best_authority().map_or("read", |a| {
+                            fubix_proto::capability::Tier::of(a.rights).name()
+                        });
+                        json!({
+                            "scope": entry.scope.to_base32(),
+                            "short_scope": entry.scope.short(),
+                            "title": entry.title,
+                            "tier": tier,
+                            "expiry_unix": entry.expiry.as_secs(),
+                            "absolute_max_expiry_unix": entry.absolute_max_expiry.as_secs(),
+                            "generation": entry.checkpoint.as_ref().map(|c| c.generation),
+                            "freshness": entry.freshness.statement(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    json!({
+                        "profile": format!("{:?}", shelf.profile()),
+                        "entries": entries,
+                    })
+                );
+                return Ok(());
+            }
             print!("{}", render::shelf(&shelf, context.now(), context.style));
+            Ok(())
+        }
+        ShelfAction::Show { scope, reveal_link } => {
+            let shelf = context.load_shelf_readonly()?;
+            let needle = scope.trim().to_ascii_lowercase();
+            let matches: Vec<_> = shelf
+                .entries()
+                .filter(|entry| {
+                    let full = entry.scope.to_base32().to_ascii_lowercase();
+                    let short = entry.scope.short().to_ascii_lowercase();
+                    full.starts_with(&needle) || short.starts_with(&needle)
+                })
+                .collect();
+            let entry = match matches.as_slice() {
+                [single] => *single,
+                [] => {
+                    return Err(CliError::Usage(format!(
+                        "no Drop in the local Shelf matches `{scope}`"
+                    )));
+                }
+                many => {
+                    return Err(CliError::Usage(format!(
+                        "`{scope}` matches {} Drops in the local Shelf; give more characters",
+                        many.len()
+                    )));
+                }
+            };
+            let best = entry.best_authority();
+            let link = best
+                .and_then(|authority| Capability::parse(&authority.capability).ok())
+                .map(|cap| cap.to_link(&context.origin));
+            if context.json {
+                println!(
+                    "{}",
+                    json!({
+                        "scope": entry.scope.to_base32(),
+                        "title": entry.title,
+                        "tier": best.map_or("read", |a| fubix_proto::capability::Tier::of(a.rights).name()),
+                        "generation": entry.checkpoint.as_ref().map(|c| c.generation),
+                        "expiry_unix": entry.expiry.as_secs(),
+                        "absolute_max_expiry_unix": entry.absolute_max_expiry.as_secs(),
+                        "freshness": entry.freshness.statement(),
+                        "link": reveal_link.then_some(link).flatten(),
+                    })
+                );
+                return Ok(());
+            }
+            println!(
+                "{}  {}",
+                context.style.strong("scope"),
+                entry.scope.to_base32()
+            );
+            if let Some(title) = &entry.title {
+                println!(
+                    "{}  {}",
+                    context.style.strong("title"),
+                    render::sanitize_terminal_text(title)
+                );
+            }
+            if let Some(authority) = best {
+                println!(
+                    "{}  {} ({})",
+                    context.style.strong("authority"),
+                    fubix_proto::capability::Tier::of(authority.rights).name(),
+                    authority.rights
+                );
+            }
+            if let Some(checkpoint) = &entry.checkpoint {
+                println!(
+                    "{}  generation {}",
+                    context.style.strong("checkpoint"),
+                    checkpoint.generation
+                );
+            }
+            println!(
+                "{}  {} left (at most {})",
+                context.style.strong("expiry"),
+                render::humanize(entry.time_remaining(context.now())),
+                render::humanize(entry.maximum_remaining(context.now()))
+            );
+            println!(
+                "{}  {}",
+                context.style.strong("freshness"),
+                entry.freshness.statement()
+            );
+            if reveal_link {
+                if let Some(full_link) = link {
+                    println!();
+                    println!("{}", context.style.accent(&full_link));
+                }
+            } else {
+                println!();
+                println!(
+                    "{}",
+                    context.style.dim(&format!(
+                        "Pass `--reveal-link` to print the secret capability link, or use `@{}` directly in Drop commands.",
+                        entry.scope.short()
+                    ))
+                );
+            }
             Ok(())
         }
         ShelfAction::Recover => {
@@ -1053,6 +2096,7 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
                 ))
             );
             let report = Shelf::recover(&context.session, recovery, context.now()).await?;
+            let skipped = report.skipped_unavailable;
             let recovered = report.into_complete()?;
             let mut local = context.local()?;
             let mut shelf = context.load_shelf(&mut local)?;
@@ -1060,6 +2104,14 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
                 .merge_recovered(&context.session, &recovered, recovery, context.now())
                 .await?;
             context.save_shelf(&mut local, &mut shelf).await?;
+            if skipped > 0 {
+                eprintln!(
+                    "{}",
+                    context.style.dim(&format!(
+                        "Skipped {skipped} expired, deleted, or revoked catalog entry(ies)."
+                    ))
+                );
+            }
             print!("{}", render::shelf(&shelf, context.now(), context.style));
             Ok(())
         }
@@ -1071,16 +2123,79 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
             println!("Forgot {removed} Drop(s) that can no longer exist.");
             Ok(())
         }
-        ShelfAction::Journal => {
-            let local = context.local()?;
-            let pending = local.pending()?;
-            if pending.is_empty() {
+        ShelfAction::Compact => {
+            let mut local = context.local()?;
+            let compacted = local.compact()?;
+            println!(
+                "{}",
+                if compacted {
+                    "Compacted local state database."
+                } else {
+                    "Local state database is already compact."
+                }
+            );
+            Ok(())
+        }
+        ShelfAction::Export { out } => {
+            let shelf = context.load_shelf_readonly()?;
+            let key = context.state_key()?;
+            let sealed = fubix_client::shelf::export(&shelf, &key)?;
+            keyfile::atomic_write(&out, &sealed)?;
+            println!(
+                "Exported encrypted Shelf ({} Drop(s), {} bytes) to {}.",
+                shelf.len(),
+                sealed.len(),
+                out.display()
+            );
+            Ok(())
+        }
+        ShelfAction::Import { input } => {
+            let bytes = std::fs::read(&input)?;
+            let key = context.state_key()?;
+            let roots = context.roots()?;
+            let imported =
+                fubix_client::shelf::import(&bytes, &key, context.profile(), Some(roots))?;
+            let mut local = context.local()?;
+            let mut shelf = context.load_shelf(&mut local)?;
+            let mut merged_count = 0usize;
+            for entry in imported.entries() {
+                shelf.merge_entry(entry.clone())?;
+                merged_count = merged_count.saturating_add(1);
+            }
+            context.save_shelf(&mut local, &mut shelf).await?;
+            println!(
+                "Imported {merged_count} Drop descriptor(s) into local Shelf (now {} total).",
+                shelf.len()
+            );
+            Ok(())
+        }
+        ShelfAction::Journal { discard, yes } => {
+            if let Some(target) = discard {
+                if !yes {
+                    return Err(CliError::NotConfirmed(
+                        "discarding a pending local journal entry removes crash-recovery evidence; pass --yes",
+                    ));
+                }
+                return discard_journal_entry(context, &target);
+            }
+            let Some(ro) = context.local_readonly()? else {
+                println!("Nothing unfinished.");
+                return Ok(());
+            };
+            let pending_create = ro.pending()?;
+            let pending_mutations = ro.pending_mutations()?;
+            let pending_destructive = ro.pending_destructive()?;
+            if pending_create.is_empty()
+                && pending_mutations.is_empty()
+                && pending_destructive.is_empty()
+            {
                 println!("Nothing unfinished.");
                 return Ok(());
             }
-            for entry in pending {
+            for entry in pending_create {
                 println!(
-                    "{}  {}",
+                    "[create] {}  {}  {}",
+                    context.style.dim(&entry.id.short()),
                     context.style.strong(&entry.operation),
                     context.style.dim(entry.phase.recovery())
                 );
@@ -1091,6 +2206,24 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
                     );
                 }
             }
+            for mutation in pending_mutations {
+                println!(
+                    "[mutation] {}  scope {}  gen {}  phase {:?}",
+                    context.style.dim(&mutation.request_nonce.short()),
+                    context.style.accent(&mutation.scope.short()),
+                    mutation.successor.generation,
+                    mutation.phase
+                );
+            }
+            for operation in pending_destructive {
+                println!(
+                    "[destructive] {}  scope {}  op {:?}  phase {:?}",
+                    context.style.dim(&operation.operation_id.short()),
+                    context.style.accent(&operation.scope.short()),
+                    operation.operation,
+                    operation.phase
+                );
+            }
             Ok(())
         }
         ShelfAction::Rescue { out } => {
@@ -1098,18 +2231,92 @@ async fn shelf(context: &Context, action: ShelfAction) -> Result<()> {
             let bytes = local
                 .unreadable_shelf()?
                 .ok_or_else(|| CliError::Usage("there is no stored Shelf to rescue".into()))?;
-            std::fs::write(&out, bytes)?;
+            keyfile::atomic_write(&out, &bytes)?;
             println!("Wrote the stored ciphertext to {}.", out.display());
             println!(
                 "{}",
                 context.style.dim(
                     "Nothing was discarded. If you recover the key that opens it, this file can \
-                     still be read."
+                     still be read. To clear local state afterwards, run `fubix shelf discard-corrupt --yes`."
                 )
             );
             Ok(())
         }
+        ShelfAction::DiscardCorrupt { yes } => {
+            if !yes {
+                return Err(CliError::NotConfirmed(
+                    "this permanently discards unreadable local Shelf ciphertext and journals; \
+                     run `fubix shelf rescue <file>` first and pass --yes",
+                ));
+            }
+            let mut local = context.local()?;
+            local.discard_unreadable_shelf()?;
+            println!("Cleared unreadable local Shelf state and pending journals.");
+            Ok(())
+        }
     }
+}
+
+fn discard_journal_entry(context: &Context, prefix: &str) -> Result<()> {
+    let needle = prefix.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Err(CliError::Usage(
+            "provide a journal ID or scope prefix".into(),
+        ));
+    }
+    let local = context.local()?;
+    let mut removed = 0usize;
+    for entry in local.pending()? {
+        if (entry
+            .id
+            .to_base32()
+            .to_ascii_lowercase()
+            .starts_with(&needle)
+            || entry.id.short().to_ascii_lowercase().starts_with(&needle))
+            && local.discard_pending_journal(entry.id)?
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    for mutation in local.pending_mutations()? {
+        if (mutation
+            .request_nonce
+            .to_base32()
+            .to_ascii_lowercase()
+            .starts_with(&needle)
+            || mutation
+                .scope
+                .to_base32()
+                .to_ascii_lowercase()
+                .starts_with(&needle))
+            && local.discard_pending_mutation(mutation.request_nonce)?
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    for operation in local.pending_destructive()? {
+        if (operation
+            .operation_id
+            .to_base32()
+            .to_ascii_lowercase()
+            .starts_with(&needle)
+            || operation
+                .scope
+                .to_base32()
+                .to_ascii_lowercase()
+                .starts_with(&needle))
+            && local.discard_pending_destructive(operation.operation_id)?
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    if removed == 0 {
+        return Err(CliError::Usage(format!(
+            "no pending journal entry matches `{prefix}`"
+        )));
+    }
+    println!("Discarded {removed} pending journal entry(ies).");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,21 +2329,28 @@ fn invite(context: &Context, rights: Rights, ttl: &str, note: &str) -> Result<()
     let delegate = Delegate::invite(
         &roots.device_root,
         invitation_id,
-        Context::SUITE,
+        context.suite,
         rights,
         context.now().saturating_add(parse_ttl(ttl)?),
         note,
     );
+    let token = envelope::encode(envelope::INVITATION, &delegate.invitation);
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "invitation": token,
+                "fingerprint": delegate.fingerprint().label(),
+                "long_fingerprint": delegate.fingerprint().fingerprint(),
+                "requested_rights": rights.to_string(),
+            })
+        );
+        return Ok(());
+    }
 
     println!("{}", context.style.strong("Invitation"));
     println!();
-    println!(
-        "  {}",
-        context.style.accent(&envelope::encode(
-            envelope::INVITATION,
-            &delegate.invitation
-        ))
-    );
+    println!("  {}", context.style.accent(&token));
     println!();
     println!(
         "  fingerprint  {}",
@@ -1160,18 +2374,44 @@ fn invite(context: &Context, rights: Rights, ttl: &str, note: &str) -> Result<()
 )]
 async fn grant_offer(
     context: &Context,
-    link: &str,
-    invitation: &str,
+    capability: Capability,
+    invitation_raw: &str,
     rights: Rights,
     ttl: &str,
     depth: u8,
     parent: Option<&str>,
     max_objects: u32,
     max_bytes: u64,
+    yes: bool,
 ) -> Result<()> {
+    let invitation_text = if invitation_raw.trim() == "-" {
+        app::read_secret_text_stdin()?
+    } else {
+        Zeroizing::new(invitation_raw.trim().to_owned())
+    };
     let invitation: fubix_proto::objects::Invitation =
-        envelope::decode(envelope::INVITATION, invitation)?;
-    let drop = open_drop(context, link).await?;
+        envelope::decode(envelope::INVITATION, &invitation_text)?;
+
+    let fingerprint = Sigil::from_seed_bytes(&invitation.api_public_key.to_bytes());
+    eprintln!(
+        "Invitation fingerprint: {} ({})",
+        fingerprint.label(),
+        fingerprint.fingerprint()
+    );
+    eprintln!("Requested rights:       {}", invitation.requested_rights);
+    if !invitation.note.is_empty() {
+        eprintln!(
+            "Invitation note:        {}",
+            render::sanitize_terminal_text(&invitation.note)
+        );
+    }
+    if !yes {
+        return Err(CliError::NotConfirmed(
+            "compare the invitation fingerprint out of band with the recipient, then re-run with --yes",
+        ));
+    }
+
+    let drop = open_drop(context, capability).await?;
 
     let quota = fubix_proto::objects::GrantQuota {
         child_objects: max_objects,
@@ -1212,15 +2452,23 @@ async fn grant_offer(
         None => drop.offer_grant(&invitation, &terms, grant_id)?,
     };
     let signed = envelope::SignedOffer { offer, signature };
+    let encoded = envelope::encode(envelope::OFFER, &signed);
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "grant_id": grant_id.to_base32(),
+                "invitation_fingerprint": fingerprint.label(),
+                "rights": rights.to_string(),
+                "offer": encoded,
+            })
+        );
+        return Ok(());
+    }
 
     println!("{}", context.style.strong("Grant offer"));
     println!();
-    println!(
-        "  {}",
-        context
-            .style
-            .accent(&envelope::encode(envelope::OFFER, &signed))
-    );
+    println!("  {}", context.style.accent(&encoded));
     println!();
     println!(
         "{}",
@@ -1234,30 +2482,49 @@ async fn grant_offer(
 
 async fn grant_install(
     context: &Context,
-    link: &str,
-    token: &str,
+    capability: Capability,
+    token_raw: &str,
     parent: Option<&str>,
 ) -> Result<()> {
-    let grant: fubix_proto::objects::Grant = envelope::decode(envelope::GRANT, token)?;
+    let token_text = if token_raw.trim() == "-" {
+        app::read_secret_text_stdin()?
+    } else {
+        Zeroizing::new(token_raw.trim().to_owned())
+    };
+    let grant: fubix_proto::objects::Grant = envelope::decode(envelope::GRANT, &token_text)?;
     let parent: Option<fubix_proto::objects::Grant> = parent
         .map(|token| envelope::decode(envelope::GRANT, token))
         .transpose()?;
-    let mut drop = open_mutating_drop(context, link).await?;
+    let mut drop = open_mutating_drop(context, capability).await?;
     match parent.as_ref() {
         Some(parent) => drop.install_subgrant(&grant, parent).await?,
         None => drop.install_grant(&grant).await?,
     }
     context.finish_mutations().await?;
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "grant_id": grant.offer.grant_id.to_base32(),
+                "rights": grant.offer.rights.to_string(),
+                "generation": drop.head().generation,
+            })
+        );
+        return Ok(());
+    }
     println!(
         "Installed Grant {} with {}.",
-        grant.offer.grant_id.short(),
+        grant.offer.grant_id.to_base32(),
         grant.offer.rights
     );
     Ok(())
 }
 
-fn countersign(context: &Context, offer: &str) -> Result<()> {
+fn countersign(context: &Context, offer: &str, parent_token: Option<&str>) -> Result<()> {
     let signed: envelope::SignedOffer = envelope::decode(envelope::OFFER, offer)?;
+    let parent: Option<fubix_proto::objects::Grant> = parent_token
+        .map(|token| envelope::decode(envelope::GRANT, token))
+        .transpose()?;
     let roots = context.roots()?;
     let invitation = signed.offer.invitation.clone();
     let delegate = Delegate::invite(
@@ -1269,18 +2536,37 @@ fn countersign(context: &Context, offer: &str) -> Result<()> {
         invitation.note,
     );
 
-    // The Persona is per-Drop, so it can only be derived once the offer's scope
-    // is known (§12).
     let scope = delegate.inspect(&signed.offer)?.scope;
     let persona = context.persona(scope)?;
 
-    let (grant, capability) = delegate.countersign(
-        signed.offer,
-        signed.signature,
-        Rights::CONTROLLER,
-        context.now(),
-        &persona,
-    )?;
+    let (grant, capability) = match parent.as_ref() {
+        Some(parent_grant) => delegate.countersign_subgrant(
+            signed.offer,
+            signed.signature,
+            parent_grant,
+            context.now(),
+            &persona,
+        )?,
+        None => delegate.countersign(
+            signed.offer,
+            signed.signature,
+            Rights::CONTROLLER,
+            context.now(),
+            &persona,
+        )?,
+    };
+    let grant_encoded = envelope::encode(envelope::GRANT, &grant);
+    if context.json {
+        println!(
+            "{}",
+            json!({
+                "grant_id": grant.offer.grant_id.to_base32(),
+                "link": capability.to_link(&context.origin),
+                "grant": grant_encoded,
+            })
+        );
+        return Ok(());
+    }
 
     println!("{}", context.style.strong("Countersigned"));
     println!();
@@ -1291,22 +2577,16 @@ fn countersign(context: &Context, offer: &str) -> Result<()> {
     println!();
     println!("Send this back so the grantor can install it:");
     println!();
-    println!(
-        "  {}",
-        context
-            .style
-            .accent(&envelope::encode(envelope::GRANT, &grant))
-    );
+    println!("  {}", context.style.accent(&grant_encoded));
     Ok(())
 }
 
-async fn revoke(context: &Context, link: &str, grant: &str) -> Result<()> {
-    let grant_id = GrantId::from_base32(grant)
-        .ok_or_else(|| CliError::Usage("that is not a grant identifier".into()))?;
-    let mut drop = open_mutating_drop(context, link).await?;
+async fn revoke(context: &Context, capability: Capability, grant_query: &str) -> Result<()> {
+    let mut drop = open_mutating_drop(context, capability).await?;
+    let grant_id = resolve_grant_id(&drop, grant_query)?;
     drop.revoke_grant(grant_id).await?;
     context.finish_mutations().await?;
-    println!("Revoked.");
+    println!("Revoked Grant {}.", grant_id.to_base32());
     println!(
         "{}",
         context.style.warn(
@@ -1318,20 +2598,275 @@ async fn revoke(context: &Context, link: &str, grant: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "witness subcommand handles sth, submit, and consistency verification together"
+)]
+async fn witness(context: &Context, options: &Options, action: WitnessAction) -> Result<()> {
+    use fubix_client::transport::Transport as _;
+    use fubix_proto::codec::{Decode as _, Encode as _};
+    use fubix_proto::crypto::{Digest, VerifyingKey};
+    use fubix_proto::objects::WitnessCheckpoint;
+    use fubix_proto::witness::{SignedTreeHead, verify_consistency};
+    use fubix_witness::wire::{
+        ConsistencyRequest, ConsistencyResponse, ENDPOINT_CONSISTENCY, ENDPOINT_STH,
+        ENDPOINT_SUBMIT, SubmitRequest,
+    };
+
+    fn parse_hex32(raw: &str, label: &str) -> Result<[u8; 32]> {
+        let decoded = data_encoding::HEXLOWER_PERMISSIVE
+            .decode(raw.trim().as_bytes())
+            .map_err(|_| CliError::Usage(format!("{label} must be 64 hexadecimal characters")))?;
+        decoded.as_slice().try_into().map_err(|_| {
+            CliError::Usage(format!("{label} must be exactly 32 bytes (64 hex chars)"))
+        })
+    }
+
+    match action {
+        WitnessAction::Sth { url, pubkey } => {
+            let http = context.http_transport_for(&url)?;
+            let raw = http
+                .get(ENDPOINT_STH)
+                .await
+                .map_err(fubix_client::ClientError::from)?;
+            let sth = SignedTreeHead::from_canonical(&raw).map_err(|_| {
+                CliError::Client(fubix_client::ClientError::Verification(
+                    "witness returned malformed SignedTreeHead".into(),
+                ))
+            })?;
+            if !sth.verify() {
+                return Err(CliError::Client(fubix_client::ClientError::Verification(
+                    "witness SignedTreeHead signature failed verification".into(),
+                )));
+            }
+            if let Some(expected_hex) = pubkey {
+                let expected = VerifyingKey::from_bytes(&parse_hex32(&expected_hex, "pubkey")?)
+                    .map_err(|_| CliError::Usage("invalid Ed25519 verifying key".into()))?;
+                if sth.witness != expected {
+                    return Err(CliError::Client(fubix_client::ClientError::Verification(
+                        "witness public key does not match pinned --pubkey".into(),
+                    )));
+                }
+            }
+            let witness_hex = data_encoding::HEXLOWER.encode(&sth.witness.to_bytes());
+            let root_hex = sth.root.to_hex();
+            if context.json {
+                println!(
+                    "{}",
+                    json!({
+                        "witness_key": witness_hex,
+                        "tree_size": sth.tree_size,
+                        "root": root_hex,
+                        "signed_at": sth.signed_at.as_secs(),
+                        "verified": true,
+                    })
+                );
+            } else {
+                println!("witness_key  {witness_hex}");
+                println!("tree_size    {}", sth.tree_size);
+                println!("root         {root_hex}");
+                println!("signed_at    {}", sth.signed_at.as_secs());
+            }
+            Ok(())
+        }
+        WitnessAction::Submit {
+            url,
+            link,
+            pubkey,
+            prior_size,
+        } => {
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            let drop = open_drop(context, capability).await?;
+            let generation = drop.head().generation;
+            let manifest = drop.head_manifest()?;
+            let request = SubmitRequest {
+                manifest_generation: generation,
+                manifest_digest: manifest,
+                prior_tree_size: prior_size,
+            };
+            let http = context.http_transport_for(&url)?;
+            let raw = http
+                .send(ENDPOINT_SUBMIT, request.to_canonical())
+                .await
+                .map_err(fubix_client::ClientError::from)?;
+            let checkpoint = WitnessCheckpoint::from_canonical(&raw).map_err(|_| {
+                CliError::Client(fubix_client::ClientError::Verification(
+                    "witness returned malformed WitnessCheckpoint".into(),
+                ))
+            })?;
+            let pinned = match pubkey {
+                Some(hex) => VerifyingKey::from_bytes(&parse_hex32(&hex, "pubkey")?)
+                    .map_err(|_| CliError::Usage("invalid Ed25519 verifying key".into()))?,
+                None => checkpoint.tree_head.witness,
+            };
+            if prior_size.is_none() && !checkpoint.verify_for(generation, manifest, pinned, None) {
+                return Err(CliError::Client(fubix_client::ClientError::Verification(
+                    "witness receipt failed inclusion or signature verification".into(),
+                )));
+            }
+            if checkpoint.tree_head.witness != pinned || !checkpoint.tree_head.verify() {
+                return Err(CliError::Client(fubix_client::ClientError::Verification(
+                    "witness receipt key or tree-head signature failed verification".into(),
+                )));
+            }
+            let witness_hex =
+                data_encoding::HEXLOWER.encode(&checkpoint.tree_head.witness.to_bytes());
+            if context.json {
+                println!(
+                    "{}",
+                    json!({
+                        "witness_key": witness_hex,
+                        "manifest_generation": checkpoint.manifest_generation,
+                        "manifest_digest": checkpoint.manifest_digest.to_hex(),
+                        "leaf_index": checkpoint.leaf_index,
+                        "tree_size": checkpoint.tree_head.tree_size,
+                        "root": checkpoint.tree_head.root.to_hex(),
+                        "signed_at": checkpoint.tree_head.signed_at.as_secs(),
+                        "inclusion_proof_len": checkpoint.inclusion_proof.len(),
+                        "consistency_proof_len": checkpoint.consistency_proof.len(),
+                    })
+                );
+            } else {
+                println!(
+                    "Committed generation {} to witness {} at leaf {} (tree_size={}, root={}).",
+                    checkpoint.manifest_generation,
+                    witness_hex,
+                    checkpoint.leaf_index,
+                    checkpoint.tree_head.tree_size,
+                    checkpoint.tree_head.root.to_hex(),
+                );
+            }
+            Ok(())
+        }
+        WitnessAction::Verify {
+            url,
+            pubkey,
+            old_size,
+            old_root,
+        } => {
+            let pinned = VerifyingKey::from_bytes(&parse_hex32(&pubkey, "pubkey")?)
+                .map_err(|_| CliError::Usage("invalid Ed25519 verifying key".into()))?;
+            let old_digest = Digest::from_bytes(parse_hex32(&old_root, "old_root")?);
+            let http = context.http_transport_for(&url)?;
+            let raw = http
+                .send(
+                    ENDPOINT_CONSISTENCY,
+                    ConsistencyRequest { old_size }.to_canonical(),
+                )
+                .await
+                .map_err(fubix_client::ClientError::from)?;
+            let response = ConsistencyResponse::from_canonical(&raw).map_err(|_| {
+                CliError::Client(fubix_client::ClientError::Verification(
+                    "witness returned malformed ConsistencyResponse".into(),
+                ))
+            })?;
+            if response.tree_head.witness != pinned || !response.tree_head.verify() {
+                return Err(CliError::Client(fubix_client::ClientError::Verification(
+                    "witness tree head signature or pinned key failed verification".into(),
+                )));
+            }
+            if !verify_consistency(
+                old_size,
+                old_digest,
+                response.tree_head.tree_size,
+                response.tree_head.root,
+                &response.proof,
+            ) {
+                return Err(CliError::Client(fubix_client::ClientError::Verification(
+                    "witness consistency proof failed — possible log equivocation".into(),
+                )));
+            }
+            if context.json {
+                println!(
+                    "{}",
+                    json!({
+                        "consistent": true,
+                        "old_size": old_size,
+                        "new_size": response.tree_head.tree_size,
+                        "new_root": response.tree_head.root.to_hex(),
+                        "proof_nodes": response.proof.len(),
+                    })
+                );
+            } else {
+                println!(
+                    "Consistent: tree grew cleanly from size {old_size} to {} (root {}).",
+                    response.tree_head.tree_size,
+                    response.tree_head.root.to_hex()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_grant_id(drop: &Drop<'_>, query: &str) -> Result<GrantId> {
+    let trimmed = query.trim();
+    if let Some(exact) = GrantId::from_base32(trimmed) {
+        return Ok(exact);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    if needle.is_empty() {
+        return Err(CliError::Usage("that is not a grant identifier".into()));
+    }
+    let matches: Vec<GrantId> = drop
+        .head()
+        .grants
+        .iter()
+        .map(|record| record.grant_id)
+        .filter(|id| id.to_base32().to_ascii_lowercase().starts_with(&needle))
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(CliError::Usage(format!(
+            "no Grant in this Drop matches `{query}`"
+        ))),
+        many => Err(CliError::Usage(format!(
+            "`{query}` matches {} Grants; give more characters",
+            many.len()
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Refuses before any network request when the command may mutate service
-/// state. This keeps an ephemeral invocation from committing a CAS and only
-/// afterwards discovering that it cannot durably anchor the successor.
-async fn open_mutating_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
-    context.mutation_journal()?;
-    open_drop(context, link).await
+fn resolve_optional_token(
+    arg: Option<&str>,
+    file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>> {
+    if let Some(path) = file {
+        return app::read_secret_text_file(path).map(Some);
+    }
+    if let Some(raw) = arg {
+        let trimmed = raw.trim();
+        if trimmed == "-" {
+            return app::read_secret_text_stdin().map(Some);
+        }
+        return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+    }
+    Ok(None)
 }
 
-async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
-    let capability = app::capability(link)?;
+fn resolve_required_token(
+    arg: Option<&str>,
+    file: Option<&Path>,
+    name: &str,
+) -> Result<Zeroizing<String>> {
+    resolve_optional_token(arg, file)?.ok_or_else(|| {
+        CliError::Usage(format!(
+            "provide a {name} token, `-` for stdin, or `--{name}-file <path>`"
+        ))
+    })
+}
+
+async fn open_mutating_drop(context: &Context, capability: Capability) -> Result<Drop<'_>> {
+    context.mutation_journal()?;
+    open_drop(context, capability).await
+}
+
+async fn open_drop(context: &Context, capability: Capability) -> Result<Drop<'_>> {
     let persona = context.persona(capability.scope)?;
     if context.profile() == ShelfProfile::Ephemeral {
         return Drop::open(&context.session, capability, persona)
@@ -1419,14 +2954,10 @@ async fn open_drop<'a>(context: &'a Context, link: &str) -> Result<Drop<'a>> {
     .map_err(CliError::from)?;
     let mut local = context.local()?;
     shelf = context.load_shelf(&mut local)?;
-    // The old checkpoint was enforced before `open_checked` traversed history;
-    // record and persist the new one before exposing the Drop to the command.
     shelf.record_authenticated(&drop.authenticated_observation()?, context.now())?;
     local.save_shelf(&shelf)?;
     std::mem::drop(local);
     if has_pending {
-        // Crash reconciliation is not complete until the exact proved
-        // successor is recoverably published and its intent is cleared.
         context.finish_mutations().await?;
     }
     drop.set_mutation_journal(context.mutation_journal()?);
@@ -1458,22 +2989,51 @@ async fn read_document(
     title: Option<String>,
     stdin_name: &str,
 ) -> Result<Document> {
+    let max_bytes = fubix_proto::objects::document::MAX_FILE_LEN;
     let mut document = Document {
         title,
         files: Vec::new(),
     };
+    let mut total_bytes = 0usize;
     if files.is_empty() {
         use tokio::io::AsyncReadExt as _;
         let mut content = Vec::new();
-        tokio::io::stdin().read_to_end(&mut content).await?;
+        tokio::io::stdin()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut content)
+            .await?;
+        if content.len() > max_bytes {
+            return Err(CliError::Usage(format!(
+                "standard input exceeds the {max_bytes} byte document limit"
+            )));
+        }
         document.files.push(DocumentFile {
             name: stdin_name.to_owned(),
             kind: media_kind(stdin_name),
             content,
         });
     } else {
+        use tokio::io::AsyncReadExt as _;
         for path in files {
-            let content = tokio::fs::read(path).await?;
+            let meta = tokio::fs::metadata(path).await?;
+            if meta.len() > max_bytes as u64 {
+                return Err(CliError::Usage(format!(
+                    "`{}` exceeds the {max_bytes} byte document limit",
+                    path.display()
+                )));
+            }
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            let file = tokio::fs::File::open(path).await?;
+            let mut content = Vec::new();
+            file.take((remaining as u64).saturating_add(1))
+                .read_to_end(&mut content)
+                .await?;
+            total_bytes = total_bytes.saturating_add(content.len());
+            if total_bytes > max_bytes {
+                return Err(CliError::Usage(format!(
+                    "combined file content exceeds the {max_bytes} byte document limit"
+                )));
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1491,10 +3051,6 @@ async fn read_document(
 }
 
 /// The media kind for a file name.
-///
-/// An allowlist of extensions this client is willing to render inline; anything
-/// else is treated as opaque bytes and is never rendered in a way that could
-/// execute (§19.3).
 fn media_kind(name: &str) -> MediaKind {
     let extension = name
         .rsplit_once('.')
@@ -1601,5 +3157,13 @@ mod tests {
             AttributionMode::Audit
         );
         assert_eq!(Audience::from(HideFrom::Readers), Audience::Readers);
+    }
+
+    #[test]
+    fn safe_extract_filename_rejects_traversal() {
+        assert_eq!(safe_extract_filename("notes.txt").unwrap(), "notes.txt");
+        assert!(safe_extract_filename("..").is_err());
+        assert!(safe_extract_filename("").is_err());
+        assert!(safe_extract_filename("foo\0bar").is_err());
     }
 }
