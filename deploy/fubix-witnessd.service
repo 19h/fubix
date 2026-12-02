@@ -1,0 +1,52 @@
+[Unit]
+Description=fubix protocol v10 independent Merkle consistency witness daemon
+Documentation=https://github.com/19h/fubix
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fubix-witnessd --config /etc/fubix-witness/witness.toml run
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+
+# Operate under a completely separate account and host/trust domain from fubixd.
+DynamicUser=yes
+StateDirectory=fubix-witness
+StateDirectoryMode=0700
+ConfigurationDirectory=fubix-witness
+ConfigurationDirectoryMode=0750
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @clock @module @raw-io @obsolete
+
+LimitNOFILE=4096
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

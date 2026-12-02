@@ -1,0 +1,84 @@
+# Prometheus alerting rules for fubixd (/metrics bound to loopback [ops]).
+groups:
+  - name: fubixd.availability
+    interval: 30s
+    rules:
+      - alert: FubixStoreUnhealthy
+        expr: fubix_store_healthy == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "fubixd storage engine reports unhealthy"
+          description: "One or more redb shards failed health checks; /readyz is returning 503."
+
+      - alert: FubixLowFreeDiskSpace
+        expr: fubix_store_free_disk_bytes < 5368709120
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fubixd data filesystem has less than 5 GiB free"
+          description: "CoW redb commits require free headroom for deletes and collection. Expand disk or lower max_total_bytes."
+
+      - alert: FubixStorageFullRejections
+        expr: increase(fubix_api_storage_full_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fubixd is rejecting writes due to storage/waterline capacity"
+          description: "Live payload bytes, object count, or free disk headroom hit configured thresholds."
+
+  - name: fubixd.abuse_and_saturation
+    interval: 30s
+    rules:
+      - alert: FubixConnectionSaturation
+        expr: increase(fubix_rejected_connections_total[5m]) > 25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fubixd is rejecting TCP connections at max_connections"
+          description: "Connection concurrency cap reached; inspect limits.max_connections and network load."
+
+      - alert: FubixEgressThrottled
+        expr: increase(fubix_egress_throttled_total[5m]) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fubixd global egress token bucket is throttling responses"
+          description: "Sustained outbound bandwidth exceeded admission.max_egress_bytes_per_sec."
+
+      - alert: FubixHighAdmissionRefusalRate
+        expr: |
+          rate(fubix_admission_refused_total[5m]) > 5
+          and (rate(fubix_admission_refused_total[5m]) / clamp_min(rate(fubix_admission_challenges_total[5m]), 1)) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated PoW admission refusals"
+          description: "Possible replay flood or clock skew between clients and fubixd."
+
+  - name: fubixd.collector
+    interval: 60s
+    rules:
+      - alert: FubixCollectorStalled
+        expr: increase(fubix_collector_passes_total[15m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "fubixd expiry/tombstone collector has not completed a pass in 15 minutes"
+          description: "Expired Drops and destructive tombstones are not being reclaimed."
+
+      - alert: FubixCollectorErrors
+        expr: increase(fubix_collector_errors_total[15m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fubixd collector reported shard/cleanup errors"
+          description: "Inspect structured logs for poisoned expiry rows or I/O errors; terminal destructive cleanup remains isolated."

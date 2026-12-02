@@ -1,0 +1,84 @@
+# Production configuration template for fubixd (protocol v10).
+#
+# Copy to /etc/fubix/fubixd.toml, review every budget and TLS setting, and
+# verify with:
+#   fubixd --config /etc/fubix/fubixd.toml config
+
+# Bind strictly to loopback behind Caddy/nginx, or bind 0.0.0.0:443 with native
+# TLS certificates configured in [tls] below.
+listen = "127.0.0.1:8788"
+
+[storage]
+path = "/var/lib/fubix/data"
+# Power of two between 1 and 1024; 16 is a balanced default for NVMe/SSD hosts.
+shards = 16
+max_batch = 64
+queue_depth = 256
+# Per-shard redb page cache (bytes). Total cache ≈ shards * cache_bytes.
+cache_bytes = 16777216
+# NEVER disable durability in production.
+durable = true
+repair_on_open = true
+# Required when binding non-loopback: global live payload cap (e.g. 50 GiB).
+max_total_bytes = 53687091200
+# Global live object count cap.
+max_total_objects = 2000000
+# Reserve free filesystem headroom (e.g. 2 GiB) so CoW deletes and reaper
+# commits cannot deadlock on ENOSPC.
+min_free_disk_bytes = 2147483648
+
+[admission]
+require_admission = true
+# Leading zero bits on size-weighted BLAKE3 proof-of-work challenges.
+proof_of_work_difficulty = 20
+challenge_window_secs = 600
+max_spent_pow_entries = 65536
+# Global sustained egress cap (e.g. 50 MiB/s) and burst allowance (100 MiB).
+max_egress_bytes_per_sec = 52428800
+egress_burst_bytes = 104857600
+
+[limits]
+# 5 MiB accommodates the maximum 4 MiB padded object plus canonical framing.
+max_body_bytes = 5242880
+request_timeout_secs = 30
+header_read_timeout_secs = 10
+idle_timeout_secs = 60
+shutdown_timeout_secs = 15
+max_concurrent_requests = 128
+max_connections = 1024
+http2_max_concurrent_streams = 64
+# Uniform pre-authorization failure timing floor + random jitter (ms).
+failure_latency_floor_ms = 25
+failure_latency_jitter_ms = 10
+
+[collection]
+interval_secs = 60
+budget_per_shard = 4096
+
+[shell]
+# Optional static browser shell. Omit this section for an API-only service.
+directory = "/usr/share/fubix/web"
+
+[tls]
+# Option A: TLS terminated by Caddy/nginx in front of loopback fubixd:
+terminated_by_proxy = true
+enable_hsts = true
+onion_service = false
+#
+# Option B: Native rustls TLS directly in fubixd (comment Option A and uncomment):
+# cert_path = "/etc/fubix/tls/fullchain.pem"
+# key_path = "/etc/fubix/tls/privkey.pem"
+#
+# Option C: Tor v3 .onion service (HTTP over Tor; omits CSP upgrade-insecure-requests):
+# terminated_by_proxy = false
+# enable_hsts = false
+# onion_service = true
+
+[ops]
+# Loopback-only internal listener for /livez, /readyz, and /metrics.
+# NEVER expose this port to public clients.
+listen = "127.0.0.1:9091"
+
+[logging]
+# Emit structured JSON logs without client IPs, locators, or Drop identifiers.
+format = "json"

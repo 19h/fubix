@@ -1,0 +1,25 @@
+# Example Tor v3 Onion Service configuration for fubixd.
+#
+# In /etc/fubix/fubixd.toml:
+#   listen = "127.0.0.1:8788"
+#   [tls]
+#   onion_service = true
+#   terminated_by_proxy = false
+#   enable_hsts = false
+#
+# Setting `onion_service = true` omits `upgrade-insecure-requests` from the
+# shell CSP and disables HSTS so Tor Browser loads HTTP `.onion` assets cleanly.
+
+SocksPort 0
+ControlPort 0
+Log notice syslog
+
+HiddenServiceDir /var/lib/tor/fubix-v10/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:8788
+
+# Optional DoS mitigation built into modern Tor daemons:
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServiceEnableIntroDoSRatePerSec 25
+HiddenServiceEnableIntroDoSBurstPerSec 200
+HiddenServicePoWDefensesEnabled 1

@@ -1,0 +1,57 @@
+# Example nginx virtual host for terminating TLS in front of loopback fubixd.
+#
+# Security requirements:
+#   - `access_log off;` prevents retaining client IPs and request timestamps.
+#   - `gzip off;` prevents BREACH/padding-oracle distortion on padded /v10/*
+#     ciphertexts (fubixd already pre-compresses static public shell assets).
+#   - Do NOT forward client IP headers to fubixd; fubixd is IP-blind by design.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name drop.example;
+    access_log off;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name drop.example;
+
+    ssl_certificate     /etc/letsencrypt/live/drop.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/drop.example/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+
+    # Never log client IPs, query paths, or request timestamps.
+    access_log off;
+    error_log /var/log/nginx/fubix-error.log crit;
+
+    # Disable proxy-side compression so padded ciphertext lengths are untouched.
+    gzip off;
+    server_tokens off;
+
+    # Accommodate maximum 4 MiB padded Drop payloads plus framing overhead.
+    client_max_body_size 6m;
+    client_header_timeout 10s;
+    client_body_timeout 30s;
+    keepalive_timeout 60s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8788;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 35s;
+        proxy_send_timeout 35s;
+
+        # Strip identifying client metadata; fubixd never inspects client IPs.
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header Connection "";
+    }
+}

@@ -1,0 +1,40 @@
+# Example Caddyfile for terminating TLS in front of loopback fubixd.
+#
+# Security requirements:
+#   - Disable access logs so client IP addresses and request timings are not
+#     retained on disk alongside encrypted Drop traffic.
+#   - Do NOT enable HTTP response compression for /v10/* API endpoints (fubixd
+#     pads ciphertexts to length classes and sends Cache-Control: no-store).
+#   - Preserve fubixd's CSP, COEP, COOP, CORP, Referrer-Policy, and HSTS headers.
+
+{
+	auto_https on
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 30s
+			write 30s
+			idle 60s
+		}
+	}
+}
+
+drop.example {
+	# Explicitly suppress per-request access logs.
+	log {
+		output discard
+	}
+
+	request_body {
+		max_size 6MB
+	}
+
+	# Reverse proxy directly to loopback fubixd without mutating security headers
+	# or compressing ciphertext payloads.
+	reverse_proxy 127.0.0.1:8788 {
+		flush_interval -1
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+	}
+}
