@@ -52,6 +52,7 @@ fn config(directory: &tempfile::TempDir) -> Config {
             // not the cost of the puzzle.
             proof_of_work_difficulty: 4,
             challenge_window_secs: 600,
+            ..AdmissionConfig::default()
         },
         ..Config::default()
     }

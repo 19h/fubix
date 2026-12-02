@@ -15,17 +15,24 @@ use fubix_proto::wire::{
     self, CasRequest, CreateRequest, FetchRequest, Operation, PurgeRequest, QuotaRequest,
     RejectionCode, ResponseKind, body_hash, endpoint,
 };
-use fubix_store::{CasCommand, CreateCommand, PurgeCommand};
+use fubix_store::{CasCommand, CreateCommand, PurgeCommand, StoreError};
 use http::StatusCode;
 
 use crate::admission::Verdict;
+use crate::ops::ServerMetrics;
 use crate::state::AppState;
 
 /// The padding profile used for transport frames.
-///
-/// Fixed rather than negotiated: a per-request choice would itself be a
-/// distinguisher, and §20.3 requires that frames be padded as well as objects.
 const FRAME_PROFILE: Profile = Profile::PowerOfTwo;
+
+/// Headroom reserved inside `padding::MAX_PAYLOAD` for `StoredObject` metadata
+/// and up to 256 `ServerAuthority` records so an accepted object can never
+/// silently become unfetchable on `POST /v10/object/fetch`.
+const STORED_RESPONSE_HEADROOM: usize = 128 * 1024;
+
+/// Maximum canonical `SealedObject` byte length guaranteed to round-trip
+/// through `ResponseKind::Object(StoredObject)` inside `padding::MAX_PAYLOAD`.
+pub const MAX_STORED_PAYLOAD_BYTES: usize = padding::MAX_PAYLOAD - STORED_RESPONSE_HEADROOM;
 
 /// Builds the API router.
 pub fn router(state: AppState) -> Router {
@@ -46,9 +53,14 @@ struct Answer {
 
 impl Answer {
     fn ok<T: Encode>(value: &T) -> Self {
-        Self {
-            body: frame(value),
-            uniform: false,
+        if let Some(body) = try_frame(value) {
+            Self {
+                body,
+                uniform: false,
+            }
+        } else {
+            tracing::error!("protocol response exceeded maximum padding class");
+            Self::uniform(&ResponseKind::Unavailable)
         }
     }
 
@@ -60,10 +72,13 @@ impl Answer {
     }
 }
 
+fn try_frame<T: Encode>(value: &T) -> Option<Vec<u8>> {
+    padding::pad(FRAME_PROFILE, &value.to_canonical()).ok()
+}
+
 fn frame<T: Encode>(value: &T) -> Vec<u8> {
-    padding::pad(FRAME_PROFILE, &value.to_canonical()).unwrap_or_else(|_| {
-        // A protocol response cannot exceed the maximum padding class; if one
-        // ever did, an empty frame is still a well-formed refusal.
+    try_frame(value).unwrap_or_else(|| {
+        tracing::error!("fallback response framing failed");
         padding::pad(FRAME_PROFILE, &ResponseKind::Unavailable.to_canonical()).unwrap_or_default()
     })
 }
@@ -75,13 +90,11 @@ fn parse<T: Decode>(body: &Bytes) -> Option<T> {
 
 /// Renders an answer, holding failures to the configured latency floor.
 ///
-/// §16.3 requires coarse-timing indistinguishability between missing, expired,
-/// deleted, and unauthorized. Those four paths differ in how much work they do —
-/// one is a B-tree miss, another is a signature verification — so without a floor
-/// a stopwatch separates them. Waiting to a fixed floor plus jitter removes the
-/// signal at the cost of latency on paths that were going to fail anyway.
+/// Crucially, callers drop their `work_permits` semaphore guard **before**
+/// awaiting `respond`, so failure-floor sleeping never starves worker slots.
 async fn respond(state: &AppState, started: Instant, answer: Answer) -> Response {
     if answer.uniform {
+        ServerMetrics::inc(&state.metrics().api_unavailable);
         let limits = &state.config().limits;
         let jitter =
             random::random_below(limits.failure_latency_jitter_ms.saturating_add(1)).unwrap_or(0);
@@ -92,6 +105,7 @@ async fn respond(state: &AppState, started: Instant, answer: Answer) -> Response
             tokio::time::sleep(remaining).await;
         }
     }
+    ServerMetrics::add(&state.metrics().egress_bytes, answer.body.len() as u64);
     let mut response = (StatusCode::OK, answer.body).into_response();
     let headers = response.headers_mut();
     for (name, value) in crate::security::api_headers() {
@@ -100,12 +114,8 @@ async fn respond(state: &AppState, started: Instant, answer: Answer) -> Response
     response
 }
 
-/// A frame that could not be parsed at all.
-///
-/// This is a transport fault, not an answer about an object, so it is safe — and
-/// useful — to distinguish. It reveals nothing: the same status comes back
-/// whether or not any object exists.
-fn malformed() -> Response {
+fn malformed(state: &AppState) -> Response {
+    ServerMetrics::inc(&state.metrics().api_malformed);
     let mut response = (
         StatusCode::BAD_REQUEST,
         frame(&ResponseKind::Rejected(RejectionCode::Malformed)),
@@ -118,15 +128,41 @@ fn malformed() -> Response {
     response
 }
 
+fn overloaded() -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        frame(&ResponseKind::Rejected(RejectionCode::RateLimited)),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    for (name, value) in crate::security::api_headers() {
+        headers.insert(name, value);
+    }
+    response
+}
+
 async fn fetch(State(state): State<AppState>, body: Bytes) -> Response {
+    ServerMetrics::inc(&state.metrics().api_requests);
     let started = Instant::now();
+    let Ok(permit) = state.work_permits().try_acquire() else {
+        return overloaded();
+    };
     let Some(request) = parse::<FetchRequest>(&body) else {
-        return malformed();
+        drop(permit);
+        return malformed(&state);
     };
 
     let answer = match state.store().fetch(request.locator, state.now()).await {
         Ok(Some(found)) => match found.into_wire() {
-            Ok(object) => Answer::ok(&ResponseKind::Object(Box::new(object))),
+            Ok(object) => {
+                let candidate = Answer::ok(&ResponseKind::Object(Box::new(object)));
+                if state.egress().try_consume(candidate.body.len()) {
+                    candidate
+                } else {
+                    ServerMetrics::inc(&state.metrics().egress_throttled);
+                    Answer::ok(&ResponseKind::Rejected(RejectionCode::RateLimited))
+                }
+            }
             Err(error) => {
                 tracing::error!(error = %error, "stored object could not be rendered");
                 Answer::uniform(&ResponseKind::Unavailable)
@@ -138,13 +174,19 @@ async fn fetch(State(state): State<AppState>, body: Bytes) -> Response {
             Answer::uniform(&ResponseKind::Unavailable)
         }
     };
+    drop(permit);
     respond(&state, started, answer).await
 }
 
 async fn create(State(state): State<AppState>, body: Bytes) -> Response {
+    ServerMetrics::inc(&state.metrics().api_requests);
     let started = Instant::now();
+    let Ok(permit) = state.work_permits().try_acquire() else {
+        return overloaded();
+    };
     let Some(request) = parse::<CreateRequest>(&body) else {
-        return malformed();
+        drop(permit);
+        return malformed(&state);
     };
     let now = state.now();
 
@@ -156,11 +198,18 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
         || !is_creatable(request.kind)
         || !create_header_valid
     {
+        drop(permit);
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
     let payload = request.payload.to_canonical();
-    if payload.len() > state.config().limits.max_body_bytes {
+    let max_stored = state
+        .config()
+        .limits
+        .max_body_bytes
+        .min(MAX_STORED_PAYLOAD_BYTES);
+    if payload.len() > max_stored {
+        drop(permit);
         return respond(
             &state,
             started,
@@ -169,11 +218,10 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
         .await;
     }
     if request.request.context.body_hash != body_hash(&payload) {
+        drop(permit);
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
-    // Admission is evaluated before any storage work, so an unadmitted request
-    // costs the server one MAC and one bounded BLAKE3 verification at most (§16.4).
     match state.admission().evaluate_for_size(
         &request.admission,
         request.request.context.locator,
@@ -181,8 +229,12 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
         payload.len(),
         now,
     ) {
-        Verdict::Admitted => {}
+        Verdict::Admitted => {
+            ServerMetrics::inc(&state.metrics().admission_accepted);
+        }
         Verdict::Challenge(challenge) => {
+            ServerMetrics::inc(&state.metrics().admission_challenges);
+            drop(permit);
             return respond(
                 &state,
                 started,
@@ -191,6 +243,8 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
             .await;
         }
         Verdict::Refused(code) => {
+            ServerMetrics::inc(&state.metrics().admission_refused);
+            drop(permit);
             return respond(&state, started, Answer::ok(&ResponseKind::Rejected(code))).await;
         }
     }
@@ -206,35 +260,52 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Response {
     };
     let answer = match state.store().create(command).await {
         Ok(outcome) => outcome_answer(outcome),
+        Err(StoreError::StorageFull) => {
+            ServerMetrics::inc(&state.metrics().api_storage_full);
+            tracing::warn!("create rejected: global storage capacity or disk waterline reached");
+            Answer::ok(&ResponseKind::Rejected(RejectionCode::RateLimited))
+        }
         Err(error) => {
             tracing::error!(error = %error, "create failed");
             Answer::uniform(&ResponseKind::Unavailable)
         }
     };
+    drop(permit);
     respond(&state, started, answer).await
 }
 
 async fn compare_and_swap(State(state): State<AppState>, body: Bytes) -> Response {
+    ServerMetrics::inc(&state.metrics().api_requests);
     let started = Instant::now();
+    let Ok(permit) = state.work_permits().try_acquire() else {
+        return overloaded();
+    };
     let Some(request) = parse::<CasRequest>(&body) else {
-        return malformed();
+        drop(permit);
+        return malformed(&state);
     };
     let now = state.now();
 
-    let next_generation = request
-        .request
-        .context
-        .expected_generation
-        .saturating_add(1);
+    let Some(next_generation) = request.request.context.expected_generation.checked_add(1) else {
+        drop(permit);
+        return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
+    };
     let cas_header_valid = request.payload.header.kind.is_mutable()
         && request.request.context.key_epoch == request.payload.header.key_epoch
         && request.payload.header.discriminator == Discriminator::from_generation(next_generation);
     if !request.request.context.operation.is_compare_and_swap() || !cas_header_valid {
+        drop(permit);
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
     let payload = request.payload.to_canonical();
-    if payload.len() > state.config().limits.max_body_bytes {
+    let max_stored = state
+        .config()
+        .limits
+        .max_body_bytes
+        .min(MAX_STORED_PAYLOAD_BYTES);
+    if payload.len() > max_stored {
+        drop(permit);
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
@@ -247,18 +318,29 @@ async fn compare_and_swap(State(state): State<AppState>, body: Bytes) -> Respons
     };
     let answer = match state.store().compare_and_swap(command).await {
         Ok(outcome) => outcome_answer(outcome),
+        Err(StoreError::StorageFull) => {
+            ServerMetrics::inc(&state.metrics().api_storage_full);
+            tracing::warn!("compare-and-swap rejected: storage capacity or disk waterline reached");
+            Answer::uniform(&ResponseKind::Unavailable)
+        }
         Err(error) => {
             tracing::error!(error = %error, "compare-and-swap failed");
             Answer::uniform(&ResponseKind::Unavailable)
         }
     };
+    drop(permit);
     respond(&state, started, answer).await
 }
 
 async fn purge(State(state): State<AppState>, body: Bytes) -> Response {
+    ServerMetrics::inc(&state.metrics().api_requests);
     let started = Instant::now();
+    let Ok(permit) = state.work_permits().try_acquire() else {
+        return overloaded();
+    };
     let Some(request) = parse::<PurgeRequest>(&body) else {
-        return malformed();
+        drop(permit);
+        return malformed(&state);
     };
     let now = state.now();
 
@@ -266,6 +348,7 @@ async fn purge(State(state): State<AppState>, body: Bytes) -> Response {
         request.request.context.operation,
         Operation::Purge | Operation::Delete | Operation::CompactHistory
     ) {
+        drop(permit);
         return respond(&state, started, Answer::uniform(&ResponseKind::Unavailable)).await;
     }
 
@@ -286,18 +369,25 @@ async fn purge(State(state): State<AppState>, body: Bytes) -> Response {
             Answer::uniform(&ResponseKind::Unavailable)
         }
     };
+    drop(permit);
     respond(&state, started, answer).await
 }
 
 async fn quota(State(state): State<AppState>, body: Bytes) -> Response {
+    ServerMetrics::inc(&state.metrics().api_requests);
     let started = Instant::now();
+    let Ok(permit) = state.work_permits().try_acquire() else {
+        return overloaded();
+    };
     let Some(request) = parse::<QuotaRequest>(&body) else {
-        return malformed();
+        drop(permit);
+        return malformed(&state);
     };
 
     let answer = match request {
         QuotaRequest::Quote => Answer::ok(&state.admission().quote()),
     };
+    drop(permit);
     respond(&state, started, answer).await
 }
 
@@ -311,9 +401,6 @@ fn outcome_answer(outcome: fubix_store::Outcome) -> Answer {
 }
 
 /// Whether a kind may be created through the public API.
-///
-/// Written as an explicit allowlist so that a kind added to the protocol later
-/// is *not* publicly creatable until someone decides that it should be.
 const fn is_creatable(kind: ObjectKind) -> bool {
     matches!(
         kind,

@@ -1,50 +1,162 @@
-//! Anonymous admission control (§21, `R-QUOTA-01`).
+//! Anonymous admission control (§21, `R-QUOTA-01`) and global egress budgets.
 //!
 //! A content-blind write service that anyone may write to is a free storage and
-//! bandwidth primitive. §5.1.5 and conflict `C9` both conclude that the only
-//! controls available to such a service are structural, because it cannot look at
-//! what it is storing. This module implements the one that needs no issuer at
-//! all — a bounded BLAKE3 CPU puzzle — in a form that is *stateless* and *bound to the
-//! specific object being created*. Verification has fixed cost: one BLAKE3
-//! digest after exact comparison with a server-issued challenge.
+//! bandwidth primitive. This module enforces:
 //!
-//! # Stateless, unforgeable, non-transferable
-//!
-//! ```text
-//! seed = HMAC-SHA-256(server_secret,
-//!            "fubix/pow-challenge-v10" || u64be(time_bucket) || locator || body_hash)
-//! ```
-//!
-//! Three properties follow, and each closes a specific hole:
-//!
-//! * **Stateless.** The server stores nothing per challenge, so an attacker
-//!   cannot exhaust memory by requesting challenges. Two buckets are accepted at
-//!   any moment, so a puzzle solved just before a boundary is still valid.
-//! * **Unforgeable.** The seed depends on a secret the client never sees, so a
-//!   client cannot mint itself a zero-difficulty puzzle.
-//! * **Non-transferable.** The seed depends on the locator and the body hash, so
-//!   a solution admits exactly one creation of exactly one object. Solving once
-//!   and replaying across thousands of creations — the obvious attack on a
-//!   naive puzzle — does not work.
-//!
-//! # What it does not do
-//!
-//! Proof of work taxes an honest phone more than it taxes a botnet. This v10
-//! implementation deliberately exposes only the admission mechanism it can
-//! verify end to end; anonymous prepaid capacity is not a supported feature.
+//! 1. **Size-weighted, object-bound, one-use BLAKE3 proof of work**:
+//!    each challenge is MAC-bound to `(time_bucket, locator, body_hash, stored_bytes)`,
+//!    verified in one hash, and recorded in a bounded rotating two-bucket spent set
+//!    so a solved puzzle cannot be replayed across its 2-bucket validity window.
+//! 2. **Global egress bandwidth budget**: a process-wide token bucket bounding
+//!    sustained and burst outbound bytes on `/fetch` and static shell delivery
+//!    without tracking client addresses.
 
-use fubix_proto::crypto::{Digest, SymmetricKey, kdf, pow};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use fubix_proto::crypto::{Digest, SymmetricKey, hash, kdf, pow};
 use fubix_proto::ids::Locator;
 use fubix_proto::time::Timestamp;
 use fubix_proto::wire::{Admission, QuotaResponse, RejectionCode};
 
 use crate::config::AdmissionConfig;
 
+/// Bounded rotating two-bucket set enforcing one-use proof-of-work solutions.
+#[derive(Debug)]
+struct SpentSolutions {
+    current_bucket: u64,
+    current: BTreeSet<[u8; 32]>,
+    previous: BTreeSet<[u8; 32]>,
+    max_entries_per_bucket: usize,
+}
+
+impl SpentSolutions {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            current_bucket: 0,
+            current: BTreeSet::new(),
+            previous: BTreeSet::new(),
+            max_entries_per_bucket: max_entries.max(1024),
+        }
+    }
+
+    /// Atomically marks `(bucket, challenge.seed, solution.nonce)` as spent.
+    ///
+    /// Returns `false` if already spent (replay) or if the current bucket's
+    /// spent-tracking table has reached its bounded memory ceiling (fail closed).
+    fn spend(&mut self, bucket: u64, challenge: &pow::Challenge, solution: pow::Solution) -> bool {
+        if bucket > self.current_bucket {
+            if bucket == self.current_bucket.saturating_add(1) {
+                self.previous = core::mem::take(&mut self.current);
+            } else {
+                self.previous.clear();
+                self.current.clear();
+            }
+            self.current_bucket = bucket;
+        }
+        let token = hash::tagged(
+            fubix_proto::labels::POW_CHALLENGE,
+            &[
+                &bucket.to_be_bytes(),
+                &challenge.seed,
+                &[challenge.difficulty],
+                &solution.nonce.to_be_bytes(),
+            ],
+        )
+        .to_bytes();
+
+        if self.current.contains(&token) || self.previous.contains(&token) {
+            return false;
+        }
+        if bucket == self.current_bucket {
+            if self.current.len() >= self.max_entries_per_bucket {
+                return false;
+            }
+            self.current.insert(token)
+        } else if bucket.saturating_add(1) == self.current_bucket {
+            if self.previous.len() >= self.max_entries_per_bucket {
+                return false;
+            }
+            self.previous.insert(token)
+        } else {
+            false
+        }
+    }
+}
+
+/// Process-wide egress token bucket (zero per-IP state).
+#[derive(Debug)]
+pub struct EgressBudget {
+    inner: Option<Mutex<TokenBucket>>,
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    rate_bytes_per_sec: u64,
+    burst_bytes: u64,
+    available_bytes: f64,
+    last_refill: Instant,
+}
+
+impl EgressBudget {
+    /// Builds an egress budget from optional sustained rate and burst bytes.
+    pub fn new(bytes_per_sec: Option<u64>, burst_bytes: Option<u64>) -> Self {
+        let Some(rate) = bytes_per_sec.filter(|&r| r > 0) else {
+            return Self { inner: None };
+        };
+        let burst = burst_bytes
+            .unwrap_or_else(|| rate.saturating_mul(2))
+            .max(rate)
+            .max(4 << 20);
+        #[expect(clippy::cast_precision_loss, reason = "token bucket capacity")]
+        let initial = burst as f64;
+        Self {
+            inner: Some(Mutex::new(TokenBucket {
+                rate_bytes_per_sec: rate,
+                burst_bytes: burst,
+                available_bytes: initial,
+                last_refill: Instant::now(),
+            })),
+        }
+    }
+
+    /// Attempts to consume `bytes` from the global egress budget.
+    pub fn try_consume(&self, bytes: usize) -> bool {
+        let Some(lock) = &self.inner else {
+            return true;
+        };
+        let Ok(mut bucket) = lock.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.last_refill = now;
+        #[expect(clippy::cast_precision_loss, reason = "token bucket refill arithmetic")]
+        let refilled = bucket.available_bytes + elapsed * (bucket.rate_bytes_per_sec as f64);
+        #[expect(clippy::cast_precision_loss, reason = "token bucket cap")]
+        let cap = bucket.burst_bytes as f64;
+        bucket.available_bytes = refilled.min(cap);
+
+        #[expect(clippy::cast_precision_loss, reason = "byte cost comparison")]
+        let cost = bytes as f64;
+        if bucket.available_bytes >= cost {
+            bucket.available_bytes -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The server's admission policy.
 #[derive(Debug)]
 pub struct AdmissionPolicy {
     secret: SymmetricKey,
     config: AdmissionConfig,
+    spent: Mutex<SpentSolutions>,
 }
 
 /// The verdict on a create request's admission material.
@@ -60,21 +172,23 @@ pub enum Verdict {
 
 impl AdmissionPolicy {
     /// Builds a policy with a freshly generated server secret.
-    ///
-    /// The secret is per-process and never persisted. Losing it on restart
-    /// invalidates outstanding puzzles, which costs a client one extra round
-    /// trip; persisting it would create a long-lived value whose seizure lets an
-    /// adversary mint free admissions.
     pub fn new(config: AdmissionConfig) -> Result<Self, fubix_proto::crypto::RandomError> {
+        let max_spent = config.max_spent_pow_entries;
         Ok(Self {
             secret: SymmetricKey::random()?,
             config,
+            spent: Mutex::new(SpentSolutions::new(max_spent)),
         })
     }
 
     /// Builds a policy with a caller-supplied secret, for deterministic tests.
     pub fn with_secret(config: AdmissionConfig, secret: SymmetricKey) -> Self {
-        Self { secret, config }
+        let max_spent = config.max_spent_pow_entries;
+        Self {
+            secret,
+            config,
+            spent: Mutex::new(SpentSolutions::new(max_spent)),
+        }
     }
 
     /// The policy's configuration.
@@ -156,7 +270,8 @@ impl AdmissionPolicy {
         self.evaluate_for_size(admission, locator, body, 1, now)
     }
 
-    /// Evaluates admission at the calibrated cost for the payload size.
+    /// Evaluates admission at the calibrated cost for the payload size,
+    /// enforcing strict one-use spending within the active challenge buckets.
     pub fn evaluate_for_size(
         &self,
         admission: &Admission,
@@ -182,24 +297,30 @@ impl AdmissionPolicy {
                 // Exact equality is checked before proof verification. No field
                 // controlled by the requester can select a verification cost.
                 let current = self.bucket(now);
-                let issued = [current, current.saturating_sub(1)]
-                    .into_iter()
-                    .any(|bucket| {
-                        self.challenge_at(bucket, locator, body, stored_bytes) == *challenge
-                    });
-                if !issued {
+                let matched_bucket =
+                    [current, current.saturating_sub(1)]
+                        .into_iter()
+                        .find(|&bucket| {
+                            self.challenge_at(bucket, locator, body, stored_bytes) == *challenge
+                        });
+                let Some(bucket) = matched_bucket else {
                     return Verdict::Challenge(Box::new(self.challenge_for_size(
                         locator,
                         body,
                         stored_bytes,
                         now,
                     )));
+                };
+                if !pow::verify(challenge, solution) {
+                    return Verdict::Refused(RejectionCode::Admission);
                 }
-                if pow::verify(challenge, solution) {
-                    Verdict::Admitted
-                } else {
-                    Verdict::Refused(RejectionCode::Admission)
+                let Ok(mut spent) = self.spent.lock() else {
+                    return Verdict::Refused(RejectionCode::Admission);
+                };
+                if !spent.spend(bucket, challenge, *solution) {
+                    return Verdict::Refused(RejectionCode::Admission);
                 }
+                Verdict::Admitted
             }
         }
     }
@@ -214,6 +335,7 @@ mod tests {
             require_admission: true,
             proof_of_work_difficulty: difficulty,
             challenge_window_secs: 600,
+            ..AdmissionConfig::default()
         };
         AdmissionPolicy::with_secret(config, SymmetricKey::new([9; 32]))
     }
@@ -236,26 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn a_solved_challenge_is_admitted() {
+    fn a_solved_challenge_is_admitted_once_and_replay_is_refused() {
         let policy = policy(4);
         let locator = Locator::from_bytes([1; 32]);
         let challenge = policy.challenge(locator, body("a"), NOW);
         let solution = pow::solve(&challenge, 4096).expect("solvable at this difficulty");
+        let admission = Admission::ProofOfWork {
+            challenge,
+            solution,
+        };
         assert_eq!(
-            policy.evaluate(
-                &Admission::ProofOfWork {
-                    challenge,
-                    solution
-                },
-                locator,
-                body("a"),
-                NOW
-            ),
+            policy.evaluate(&admission, locator, body("a"), NOW),
             Verdict::Admitted
+        );
+        assert_eq!(
+            policy.evaluate(&admission, locator, body("a"), NOW),
+            Verdict::Refused(RejectionCode::Admission)
         );
     }
 
-    /// The binding is the point: a solution admits one object, not a flood.
     #[test]
     fn a_solution_does_not_transfer_to_another_object() {
         let policy = policy(4);
@@ -267,17 +388,14 @@ mod tests {
             solution,
         };
 
-        // A different locator...
         assert!(matches!(
             policy.evaluate(&admission, Locator::from_bytes([2; 32]), body("a"), NOW),
             Verdict::Challenge(_)
         ));
-        // ...or a different body...
         assert!(matches!(
             policy.evaluate(&admission, locator, body("b"), NOW),
             Verdict::Challenge(_)
         ));
-        // ...gets a fresh puzzle.
     }
 
     #[test]
@@ -436,5 +554,12 @@ mod tests {
             ),
             Verdict::Admitted
         );
+    }
+
+    #[test]
+    fn egress_budget_throttles_once_burst_is_exhausted() {
+        let budget = EgressBudget::new(Some(1024), Some(4 << 20));
+        assert!(budget.try_consume(4 << 20));
+        assert!(!budget.try_consume(1024));
     }
 }

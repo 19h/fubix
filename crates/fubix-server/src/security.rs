@@ -1,36 +1,14 @@
 //! Response headers and the content security policy (§19.1).
-//!
-//! The controls here reduce injection and accidental supply-chain failures. They
-//! do **not** make a hostile top-level origin trustworthy: §5.1.3 is explicit
-//! that an origin able to serve code can serve code that exfiltrates fragments
-//! and keys, and no header prevents that. What they do buy is that a *non*-hostile
-//! origin cannot be turned into one by an injected script, a third-party asset,
-//! or a referrer leak.
-//!
-//! Two decisions here look like omissions and are not:
-//!
-//! * **No `'unsafe-inline'`, anywhere.** §6.2.27 records a deployment whose CSP
-//!   forbade inline styles while its interface emitted twenty-one of them; the
-//!   interface was broken in every conforming browser. The fix is to remove
-//!   inline styles, never to relax the policy.
-//! * **`'wasm-unsafe-eval'`, and nothing broader.** Browsers gate WebAssembly
-//!   compilation on `script-src`, so a policy without it silently refuses to
-//!   start the engine — which is exactly the §6.2.27 failure in a new costume.
-//!   This token permits compiling WebAssembly and nothing else; `'unsafe-eval'`
-//!   would additionally re-enable `eval` for JavaScript, which §19.1 forbids.
-//! * **No HTTP compression on API responses.** Objects are padded to a length
-//!   class before encryption precisely so that their length reveals only that
-//!   class. Compressing the response at the transport layer would undo the
-//!   padding and reintroduce a length oracle over ciphertext an attacker can
-//!   partially influence.
 
+use axum::extract::Request;
+use axum::middleware::Next;
+use axum::response::Response;
 use http::HeaderValue;
 use http::header::{HeaderName, HeaderValue as Value};
 
-/// The content security policy for the application shell.
-///
-/// `default-src 'none'` means every resource class must be named explicitly, so
-/// a class nobody thought about is denied rather than inherited.
+use crate::config::TlsConfig;
+
+/// The content security policy for the application shell over HTTPS / loopback.
 pub const SHELL_CSP: &str = "default-src 'none'; \
      script-src 'self' 'wasm-unsafe-eval'; \
      style-src 'self'; \
@@ -46,14 +24,30 @@ pub const SHELL_CSP: &str = "default-src 'none'; \
      upgrade-insecure-requests; \
      require-trusted-types-for 'script'";
 
+/// Shell CSP for HTTP Tor v3 `.onion` services (omits `upgrade-insecure-requests`).
+pub const SHELL_CSP_ONION: &str = "default-src 'none'; \
+     script-src 'self' 'wasm-unsafe-eval'; \
+     style-src 'self'; \
+     img-src 'self' data:; \
+     font-src 'self'; \
+     connect-src 'self'; \
+     manifest-src 'self'; \
+     base-uri 'none'; \
+     form-action 'none'; \
+     frame-ancestors 'none'; \
+     object-src 'none'; \
+     worker-src 'self'; \
+     require-trusted-types-for 'script'";
+
 /// The content security policy for API responses, which must render nothing.
 pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/// Two-year HSTS value emitted when native or proxy-terminated TLS enables HSTS.
+pub const HSTS_VALUE: &str = "max-age=63072000; includeSubDomains";
 
 /// Headers applied to every response.
 pub fn common_headers() -> Vec<(HeaderName, HeaderValue)> {
     vec![
-        // No referrer, to anything, ever. A referrer is a URL, and a URL in this
-        // system is a capability (§10).
         (
             http::header::REFERRER_POLICY,
             Value::from_static("no-referrer"),
@@ -75,8 +69,6 @@ pub fn common_headers() -> Vec<(HeaderName, HeaderValue)> {
             HeaderName::from_static("cross-origin-resource-policy"),
             Value::from_static("same-origin"),
         ),
-        // The shell needs none of these, so none of them are available to an
-        // injected script either.
         (
             HeaderName::from_static("permissions-policy"),
             Value::from_static(
@@ -94,9 +86,6 @@ pub fn api_headers() -> Vec<(HeaderName, HeaderValue)> {
         http::header::CONTENT_SECURITY_POLICY,
         Value::from_static(API_CSP),
     ));
-    // An API response is a one-time answer about opaque bytes. Caching it
-    // anywhere — browser, proxy, CDN — creates a copy of ciphertext at an
-    // address, which is exactly the retention this design spends effort avoiding.
     headers.push((
         http::header::CACHE_CONTROL,
         Value::from_static("no-store, no-cache, must-revalidate, private"),
@@ -108,7 +97,7 @@ pub fn api_headers() -> Vec<(HeaderName, HeaderValue)> {
     headers
 }
 
-/// Headers applied to shell responses.
+/// Headers applied to shell responses (default HTTPS/loopback policy).
 pub fn shell_headers() -> Vec<(HeaderName, HeaderValue)> {
     let mut headers = common_headers();
     headers.push((
@@ -118,17 +107,57 @@ pub fn shell_headers() -> Vec<(HeaderName, HeaderValue)> {
     headers
 }
 
+/// Shell headers adjusted for the active TLS / Tor onion configuration.
+pub fn shell_headers_for(tls: &TlsConfig) -> Vec<(HeaderName, HeaderValue)> {
+    let mut headers = common_headers();
+    headers.push((
+        http::header::CONTENT_SECURITY_POLICY,
+        Value::from_static(if tls.onion_service {
+            SHELL_CSP_ONION
+        } else {
+            SHELL_CSP
+        }),
+    ));
+    if tls.should_send_hsts() {
+        headers.push((
+            http::header::STRICT_TRANSPORT_SECURITY,
+            Value::from_static(HSTS_VALUE),
+        ));
+    }
+    headers
+}
+
+/// Outer middleware guaranteeing security headers even on framework/layer errors
+/// (`405`, `408`, `413`, `500`, `503`) that never reach a route handler.
+pub async fn ensure_security_headers(tls: TlsConfig, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in common_headers() {
+        headers.entry(name).or_insert(value);
+    }
+    headers
+        .entry(http::header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| Value::from_static(API_CSP));
+    headers
+        .entry(http::header::CACHE_CONTROL)
+        .or_insert_with(|| Value::from_static("no-store, no-cache, must-revalidate, private"));
+    if tls.should_send_hsts() {
+        headers
+            .entry(http::header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| Value::from_static(HSTS_VALUE));
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn no_policy_permits_inline_code_or_javascript_eval() {
-        for policy in [SHELL_CSP, API_CSP] {
+        for policy in [SHELL_CSP, SHELL_CSP_ONION, API_CSP] {
             assert!(!policy.contains("unsafe-inline"), "{policy}");
             assert!(!policy.contains('*'), "{policy}");
-            // `'wasm-unsafe-eval'` is permitted and `'unsafe-eval'` is not, so
-            // the check has to distinguish them rather than reject the substring.
             for token in policy.split_whitespace() {
                 assert_ne!(token.trim_end_matches(';'), "'unsafe-eval'", "{policy}");
             }
@@ -138,7 +167,8 @@ mod tests {
     #[test]
     fn the_shell_may_compile_webassembly_and_nothing_more() {
         assert!(SHELL_CSP.contains("script-src 'self' 'wasm-unsafe-eval'"));
-        // The API responses render nothing at all, so they need neither.
+        assert!(SHELL_CSP_ONION.contains("script-src 'self' 'wasm-unsafe-eval'"));
+        assert!(!SHELL_CSP_ONION.contains("upgrade-insecure-requests"));
         assert!(!API_CSP.contains("wasm-unsafe-eval"));
         assert!(API_CSP.contains("sandbox"));
     }
@@ -153,7 +183,6 @@ mod tests {
         ] {
             assert!(SHELL_CSP.contains(directive), "missing {directive}");
         }
-        // No third-party origin may appear: every source is 'self', 'none', or data:.
         assert!(!SHELL_CSP.contains("http"));
     }
 

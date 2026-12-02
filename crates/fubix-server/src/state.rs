@@ -5,15 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fubix_proto::time::Timestamp;
 use fubix_store::Store;
+use tokio::sync::Semaphore;
 
-use crate::admission::AdmissionPolicy;
+use crate::admission::{AdmissionPolicy, EgressBudget};
 use crate::config::Config;
+use crate::ops::ServerMetrics;
 
 /// Where the server's notion of "now" comes from.
-///
-/// Injectable so that lifetime and expiry behaviour can be tested across months
-/// without waiting for them, and so that a test's assertions about coarsening are
-/// exact rather than approximate.
 #[derive(Debug, Clone)]
 pub enum Clock {
     /// The system clock.
@@ -46,6 +44,9 @@ pub struct AppState {
 struct Inner {
     store: Arc<Store>,
     admission: AdmissionPolicy,
+    egress: EgressBudget,
+    metrics: Arc<ServerMetrics>,
+    work_permits: Arc<Semaphore>,
     config: Config,
     clock: Clock,
 }
@@ -58,10 +59,18 @@ impl AppState {
         config: Config,
         clock: Clock,
     ) -> Self {
+        let egress = EgressBudget::new(
+            config.admission.max_egress_bytes_per_sec,
+            config.admission.egress_burst_bytes,
+        );
+        let work_permits = Arc::new(Semaphore::new(config.limits.max_concurrent_requests.max(1)));
         Self {
             inner: Arc::new(Inner {
                 store,
                 admission,
+                egress,
+                metrics: Arc::new(ServerMetrics::default()),
+                work_permits,
                 config,
                 clock,
             }),
@@ -83,9 +92,35 @@ impl AppState {
         &self.inner.admission
     }
 
+    /// The global egress budget.
+    pub fn egress(&self) -> &EgressBudget {
+        &self.inner.egress
+    }
+
+    /// Aggregate server metrics.
+    pub fn metrics(&self) -> &ServerMetrics {
+        &self.inner.metrics
+    }
+
+    /// A cloneable handle to the aggregate server metrics.
+    pub fn metrics_handle(&self) -> Arc<ServerMetrics> {
+        Arc::clone(&self.inner.metrics)
+    }
+
+    /// Concurrency permits bounding active crypto/storage work independently
+    /// of uniform failure-latency sleep padding.
+    pub fn work_permits(&self) -> &Arc<Semaphore> {
+        &self.inner.work_permits
+    }
+
     /// The server configuration.
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// A clone of the configured clock.
+    pub fn clock(&self) -> Clock {
+        self.inner.clock.clone()
     }
 
     /// The current time.
