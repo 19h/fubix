@@ -29,10 +29,20 @@ pub(crate) const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8788";
 /// Maximum bytes read when loading a link or token from a file or stdin.
 const MAX_LINK_FILE_BYTES: u64 = 16 * 1024;
 
+/// Out-of-band operator endpoint and Ed25519 pin.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WitnessEndpoint {
+    pub url: String,
+    pub pubkey: String,
+}
+
 /// Optional user configuration loaded from `~/.config/fubix/config.toml` or `--config`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CliConfigFile {
+    #[serde(default)]
+    pub witnesses: Vec<WitnessEndpoint>,
     pub origin: Option<String>,
     pub socks: Option<String>,
     pub local_only: Option<bool>,
@@ -44,6 +54,36 @@ pub(crate) struct CliConfigFile {
 }
 
 impl CliConfigFile {
+    fn witness_policy(&self) -> Result<Option<fubix_proto::witness::WitnessPolicy>> {
+        if !self.witnesses.is_empty() && self.witnesses.len() != 2 {
+            return Err(CliError::Usage(
+                "configure two independent witnesses".into(),
+            ));
+        }
+        let mut pins = Vec::new();
+        for endpoint in &self.witnesses {
+            let bytes = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(endpoint.pubkey.as_bytes())
+                .map_err(|_| CliError::Usage("invalid witness public key hex".into()))?;
+            let key = fubix_proto::VerifyingKey::from_bytes(
+                &bytes
+                    .try_into()
+                    .map_err(|_| CliError::Usage("invalid witness key length".into()))?,
+            )
+            .map_err(|_| CliError::Usage("invalid witness public key".into()))?;
+            pins.push(key);
+        }
+        Ok(if pins.is_empty() {
+            None
+        } else {
+            Some(
+                fubix_proto::witness::WitnessPolicy::hardened(pins, 2).map_err(|_| {
+                    CliError::Usage("configure at least two distinct witness pins".into())
+                })?,
+            )
+        })
+    }
+
     pub(crate) fn load(explicit: Option<&Path>) -> Result<Self> {
         let path = match explicit {
             Some(path) => {
@@ -83,6 +123,8 @@ impl From<SuiteArg> for Suite {
 
 /// Everything a command needs.
 pub(crate) struct Context {
+    pub(crate) witnesses: Vec<WitnessEndpoint>,
+    pub(crate) witness_policy: Option<fubix_proto::witness::WitnessPolicy>,
     /// The connection to the service.
     pub session: fubix_client::Session,
     /// The service origin, for rendering links.
@@ -117,6 +159,7 @@ impl Context {
     pub(crate) fn open(options: &Options) -> Result<Self> {
         let cfg = CliConfigFile::load(options.config.as_deref())?;
 
+        let witness_policy = cfg.witness_policy()?;
         let origin = options
             .origin
             .clone()
@@ -127,8 +170,8 @@ impl Context {
         let ca_cert_path = options.ca_cert.clone().or(cfg.ca_cert);
 
         let timeout = if let Some(raw) = &options.timeout {
-            humantime::parse_duration(raw)
-                .map_err(|_| CliError::Usage(format!("`{raw}` is not a valid timeout duration")))?
+            crate::duration::parse(raw)
+                .map_err(|()| CliError::Usage(format!("`{raw}` is not a valid timeout duration")))?
         } else if let Some(secs) = cfg.timeout_secs {
             core::time::Duration::from_secs(secs.max(1))
         } else {
@@ -190,7 +233,9 @@ impl Context {
             ShelfProfile::Ephemeral
         };
 
-        Ok(Self {
+        let mut context = Self {
+            witnesses: cfg.witnesses,
+            witness_policy,
             session,
             origin: normalized_origin,
             style: if options.plain || options.json {
@@ -208,7 +253,28 @@ impl Context {
             recovery,
             profile,
             journal: std::sync::Mutex::new(None),
-        })
+        };
+        context.configure_witness_transports()?;
+        Ok(context)
+    }
+
+    fn configure_witness_transports(&mut self) -> Result<()> {
+        if let Some(policy) = &self.witness_policy {
+            for pin in policy.pinned() {
+                let key = data_encoding::HEXLOWER.encode(&pin.to_bytes());
+                let operator = self
+                    .witnesses
+                    .iter()
+                    .find(|operator| operator.pubkey.eq_ignore_ascii_case(&key))
+                    .ok_or_else(|| CliError::Usage("missing witness endpoint".into()))?;
+                self.session.add_witness_endpoint(
+                    *pin,
+                    Arc::new(self.http_transport_for(&operator.url)?),
+                    fubix_proto::witness::RANGE_ENDPOINT.into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Builds an [`HttpTransport`] for an independent origin (e.g. a witness

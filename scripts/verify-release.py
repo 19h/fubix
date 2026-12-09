@@ -88,6 +88,17 @@ if type(epoch) is not int or epoch < 0:
     raise SystemExit("release manifest has an invalid source epoch")
 
 current = parse_version(manifest.get("package_version"))
+if current[:3] >= (0, 10, 1):
+    required.update({
+        "fubix-witnessd",
+        "web/source.zip",
+        "fubix-cli-sbom.json",
+        "fubix-server-sbom.json",
+        "fubix-witness-sbom.json",
+        "fubix-web-sbom.json",
+        "fubix-firefox.zip",
+        "fubix-chrome.zip",
+    })
 if len(sys.argv) == 3 and current < parse_version(sys.argv[2]):
     raise SystemExit("release downgrade rejected")
 

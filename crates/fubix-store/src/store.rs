@@ -220,8 +220,6 @@ pub struct Store {
     mask: usize,
     counters: Arc<Counters>,
     startup_report: ConsistencyReport,
-    max_total_bytes: Option<u64>,
-    max_total_objects: Option<u64>,
     min_free_disk_bytes: Option<u64>,
 }
 
@@ -237,6 +235,8 @@ impl Store {
 
         let counters = Arc::new(Counters::default());
         let shard_config = ShardConfig {
+            max_bytes: config.max_total_bytes,
+            max_objects: config.max_total_objects,
             queue_depth: config.queue_depth,
             max_batch: config.max_batch,
             durable: config.durable,
@@ -268,8 +268,6 @@ impl Store {
             mask: config.shards.saturating_sub(1),
             counters,
             startup_report,
-            max_total_bytes: config.max_total_bytes,
-            max_total_objects: config.max_total_objects,
             min_free_disk_bytes: config.min_free_disk_bytes,
         };
         Ok(store)
@@ -325,20 +323,7 @@ impl Store {
         }
     }
 
-    fn check_write_capacity(&self, incoming_bytes: u64, adds_object: bool) -> Result<()> {
-        if let Some(max_objects) = self.max_total_objects {
-            let live_objects: u64 = self.shards.iter().map(Shard::live_objects).sum();
-            let projected = live_objects.saturating_add(u64::from(adds_object));
-            if projected > max_objects {
-                return Err(StoreError::StorageFull);
-            }
-        }
-        if let Some(max_bytes) = self.max_total_bytes {
-            let live_bytes: u64 = self.shards.iter().map(Shard::live_bytes).sum();
-            if live_bytes.saturating_add(incoming_bytes) > max_bytes {
-                return Err(StoreError::StorageFull);
-            }
-        }
+    fn check_write_capacity(&self, incoming_bytes: u64) -> Result<()> {
         if let Some(min_free) = self.min_free_disk_bytes
             && let Some(free) = free_disk_bytes(&self.root)
             && free.saturating_sub(incoming_bytes) < min_free
@@ -534,7 +519,7 @@ impl Store {
     ) -> Pin<Box<dyn Future<Output = Result<Outcome>> + Send + '_>> {
         Box::pin(async move {
             let incoming = u64::try_from(command.payload.len()).unwrap_or(u64::MAX);
-            self.check_write_capacity(incoming, true)?;
+            self.check_write_capacity(incoming)?;
             if let Some(anchor) = command.control_anchor {
                 let Some(permit) = self.shard(anchor).authorize_child(command.clone()).await?
                 else {
@@ -582,7 +567,16 @@ impl Store {
                 let outcome = self
                     .shard(command.shard_key())
                     .create_authorized_child(command, permit)
-                    .await?;
+                    .await;
+                let outcome = match outcome {
+                    Err(StoreError::StorageFull) => {
+                        self.shard(anchor)
+                            .cancel_child_authorization(cleanup_permit)
+                            .await?;
+                        return Err(StoreError::StorageFull);
+                    }
+                    result => result?,
+                };
                 let confirmed = if outcome.is_accepted() {
                     self.shard(anchor)
                         .confirm_child(anchor, child, body, now)
@@ -614,7 +608,7 @@ impl Store {
     /// Applies a compare-and-swap update.
     pub async fn compare_and_swap(&self, command: CasCommand) -> Result<Outcome> {
         let incoming = u64::try_from(command.payload.len()).unwrap_or(u64::MAX);
-        self.check_write_capacity(incoming, false)?;
+        self.check_write_capacity(incoming)?;
         self.shard(command.shard_key())
             .compare_and_swap(command)
             .await

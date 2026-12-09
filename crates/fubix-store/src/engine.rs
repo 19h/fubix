@@ -2482,6 +2482,27 @@ fn authorize<'a>(
     None
 }
 
+const USAGE: TableDefinition<'_, u8, u64> = TableDefinition::new("live_payload_usage");
+
+pub(crate) fn set_live_bytes(txn: &WriteTransaction, bytes: u64) -> Result<()> {
+    txn.open_table(USAGE)?.insert(0, bytes)?;
+    Ok(())
+}
+
+pub(crate) fn live_bytes(txn: &WriteTransaction) -> Result<u64> {
+    Ok(txn.open_table(USAGE)?.get(0)?.map_or(0, |row| row.value()))
+}
+
+fn replace_size(txn: &WriteTransaction, previous: u64, next: u64) -> Result<()> {
+    let bytes = live_bytes(txn)?
+        .saturating_sub(previous)
+        .checked_add(next)
+        .ok_or(StoreError::Corrupt {
+            context: "live payload accounting overflow",
+        })?;
+    set_live_bytes(txn, bytes)
+}
+
 /// Inserts or replaces an object's metadata, payload, and expiry-index entry.
 fn write_object(
     txn: &WriteTransaction,
@@ -2497,7 +2518,11 @@ fn write_object(
     txn.open_table(META)?
         .insert(locator.as_bytes(), record.to_canonical().as_slice())?;
     if let Some(payload) = payload {
-        txn.open_table(DATA)?.insert(locator.as_bytes(), payload)?;
+        let previous = txn
+            .open_table(DATA)?
+            .insert(locator.as_bytes(), payload)?
+            .map_or(0, |value| value.value().len() as u64);
+        replace_size(txn, previous, payload.len() as u64)?;
     }
     txn.open_table(EXPIRY)?
         .insert(&expiry_key(record.expiry, locator), ())?;
@@ -2514,7 +2539,11 @@ fn bury(
     cause: Burial,
 ) -> Result<()> {
     txn.open_table(META)?.remove(locator.as_bytes())?;
-    txn.open_table(DATA)?.remove(locator.as_bytes())?;
+    let previous = txn
+        .open_table(DATA)?
+        .remove(locator.as_bytes())?
+        .map_or(0, |value| value.value().len() as u64);
+    replace_size(txn, previous, 0)?;
     txn.open_table(EXPIRY)?
         .remove(&expiry_key(record.expiry, locator))?;
 
@@ -5977,7 +6006,11 @@ pub(crate) fn check(txn: &WriteTransaction, repair: bool) -> Result<ConsistencyR
             bury(txn, locator, &record, record.updated_at, Burial::Corrupt)?;
         }
         for locator in orphan_payloads {
-            txn.open_table(DATA)?.remove(&locator)?;
+            let previous = txn
+                .open_table(DATA)?
+                .remove(&locator)?
+                .map_or(0, |value| value.value().len() as u64);
+            replace_size(txn, previous, 0)?;
         }
         for key in orphan_index {
             txn.open_table(EXPIRY)?.remove(&key)?;

@@ -13,6 +13,7 @@ use fubix_proto::witness::{MerkleLog, SignedTreeHead, leaf_hash};
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use zeroize::Zeroizing;
 
+use crate::index;
 use crate::wire::ConsistencyResponse;
 
 const LEAVES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("leaves");
@@ -41,6 +42,9 @@ pub enum WitnessError {
         /// Current append-only log size.
         current: u64,
     },
+    /// Configured log capacity has been reached.
+    #[error("witness log capacity reached")]
+    Full,
     /// OS entropy source failed.
     #[error("entropy failure: {0}")]
     Entropy(String),
@@ -89,7 +93,7 @@ impl From<redb::SetDurabilityError> for WitnessError {
 }
 
 struct WitnessState {
-    log: MerkleLog,
+    size: u64,
     latest_sth: Option<SignedTreeHead>,
 }
 
@@ -98,6 +102,7 @@ pub struct WitnessStore {
     db: Database,
     signer: SigningKey,
     state: Mutex<WitnessState>,
+    max_entries: u64,
 }
 
 impl core::fmt::Debug for WitnessStore {
@@ -136,6 +141,15 @@ impl WitnessStore {
     /// Opens or initializes the durable witness database and verifies persisted
     /// Merkle log integrity against the latest persisted `SignedTreeHead`.
     pub fn open(db_path: &Path, key_path: Option<&Path>) -> Result<Self, WitnessError> {
+        Self::open_bounded(db_path, key_path, u64::MAX)
+    }
+
+    /// Opens a log with a hard admission ceiling, preserving historical proofs when full.
+    pub fn open_bounded(
+        db_path: &Path,
+        key_path: Option<&Path>,
+        max_entries: u64,
+    ) -> Result<Self, WitnessError> {
         ensure_private_parent(db_path)?;
         reject_symlink(db_path)?;
 
@@ -170,10 +184,34 @@ impl WitnessStore {
             ));
         }
 
+        let size = log.len();
+        if size != 0 && latest_sth.is_none() {
+            return Err(WitnessError::Corrupt(
+                "nonempty log lacks a signed head".into(),
+            ));
+        }
+        // Recreate the derived index from verified leaves on first upgrade.
+        let write = db.begin_write()?;
+        {
+            use redb::ReadableTableMetadata as _;
+            let mut table = write.open_table(index::NODES)?;
+            if table.is_empty()? {
+                for (offset, digest) in log.leaves().iter().enumerate() {
+                    index::append(&mut table, offset as u64, *digest)?;
+                }
+            }
+            if index::root(&table, 0, size)? != log.root() {
+                return Err(WitnessError::Corrupt(
+                    "Merkle index disagrees with durable log".into(),
+                ));
+            }
+        }
+        write.commit()?;
         Ok(Self {
             db,
             signer,
-            state: Mutex::new(WitnessState { log, latest_sth }),
+            max_entries,
+            state: Mutex::new(WitnessState { size, latest_sth }),
         })
     }
 
@@ -187,8 +225,24 @@ impl WitnessStore {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .log
-            .len()
+            .size
+    }
+
+    /// Reads the durable log length and verifies it matches the serving state.
+    pub fn ready_size(&self) -> Result<u64, WitnessError> {
+        use redb::ReadableTableMetadata as _;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| WitnessError::Corrupt("witness state poisoned".into()))?;
+        let size = self.db.begin_read()?.open_table(LEAVES)?.len()?;
+        if size != state.size {
+            return Err(WitnessError::Corrupt("durable log size mismatch".into()));
+        }
+        if size >= self.max_entries {
+            return Err(WitnessError::Full);
+        }
+        Ok(size)
     }
 
     /// Returns the latest signed tree head (signing the empty root if the log
@@ -198,7 +252,7 @@ impl WitnessStore {
         if let Some(sth) = guard.latest_sth {
             return Ok(sth);
         }
-        let sth = guard.log.sign(&self.signer, now);
+        let sth = MerkleLog::new().sign(&self.signer, now);
         persist_sth(&self.db, &sth)?;
         guard.latest_sth = Some(sth);
         Ok(sth)
@@ -215,7 +269,7 @@ impl WitnessStore {
         now: Timestamp,
     ) -> Result<WitnessCheckpoint, WitnessError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let current_size = guard.log.len();
+        let current_size = guard.size;
         if let Some(old_size) = prior_tree_size
             && old_size > current_size
         {
@@ -225,27 +279,38 @@ impl WitnessStore {
             });
         }
 
+        if current_size >= self.max_entries {
+            return Err(WitnessError::Full);
+        }
         let leaf_bytes = WitnessCheckpoint::leaf_bytes(manifest_generation, manifest_digest);
         let leaf_digest = leaf_hash(&leaf_bytes);
 
-        // Compute the successor state on a cloned log before committing so a
-        // storage error never leaves in-memory state ahead of disk.
-        let mut next_log = guard.log.clone();
-        let leaf_index = next_log.append(&leaf_bytes);
-        let tree_head = next_log.sign(&self.signer, now);
-
-        let inclusion_proof = next_log
-            .inclusion_proof(leaf_index)
-            .ok_or_else(|| WitnessError::Corrupt("failed to build inclusion proof".into()))?;
-        let consistency_proof = match prior_tree_size {
-            None => Vec::new(),
-            Some(old_size) => next_log
-                .consistency_proof(old_size)
-                .ok_or_else(|| WitnessError::Corrupt("failed to build consistency proof".into()))?,
-        };
-
+        let leaf_index = current_size;
+        let size = current_size.checked_add(1).ok_or(WitnessError::Full)?;
         let mut write = self.db.begin_write()?;
         write.set_durability(Durability::Immediate)?;
+        let (tree_head, inclusion_proof, consistency_proof) = {
+            let mut nodes = write.open_table(index::NODES)?;
+            let inclusion = index::append(&mut nodes, leaf_index, leaf_digest)?;
+            let root = index::root(&nodes, 0, size)?;
+            let witness = self.signer.verifying_key();
+            let signature = self.signer.sign(
+                fubix_proto::labels::WITNESS_TREE_HEAD,
+                &SignedTreeHead::signing_bytes(witness, size, root, now),
+            );
+            let head = SignedTreeHead {
+                witness,
+                tree_size: size,
+                root,
+                signed_at: now,
+                signature,
+            };
+            (
+                head,
+                inclusion,
+                index::consistency(&nodes, prior_tree_size.unwrap_or(0), size)?,
+            )
+        };
         {
             let mut leaves = write.open_table(LEAVES)?;
             leaves.insert(leaf_index, leaf_digest.as_bytes().as_slice())?;
@@ -255,7 +320,7 @@ impl WitnessStore {
         }
         write.commit()?;
 
-        guard.log = next_log;
+        guard.size = size;
         guard.latest_sth = Some(tree_head);
 
         Ok(WitnessCheckpoint {
@@ -268,6 +333,27 @@ impl WitnessStore {
         })
     }
 
+    /// Reads a bounded historical path from one committed index snapshot.
+    pub fn historical_path(
+        &self,
+        range: fubix_proto::witness::ConsistencyRange,
+    ) -> Result<fubix_proto::witness::ConsistencyPath, WitnessError> {
+        use redb::ReadableTableMetadata as _;
+        let read = self.db.begin_read()?;
+        let current = read.open_table(LEAVES)?.len()?;
+        if range.old > range.new || range.new > current {
+            return Err(WitnessError::InvalidRange {
+                requested: range.old.max(range.new),
+                current,
+            });
+        }
+        Ok(fubix_proto::witness::ConsistencyPath(index::consistency(
+            &read.open_table(index::NODES)?,
+            range.old,
+            range.new,
+        )?))
+    }
+
     /// Computes a consistency proof from `old_size` to the current tree head.
     pub fn consistency(
         &self,
@@ -275,7 +361,7 @@ impl WitnessStore {
         now: Timestamp,
     ) -> Result<ConsistencyResponse, WitnessError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = guard.log.len();
+        let current = guard.size;
         if old_size > current {
             return Err(WitnessError::InvalidRange {
                 requested: old_size,
@@ -285,18 +371,13 @@ impl WitnessStore {
         let tree_head = if let Some(sth) = guard.latest_sth {
             sth
         } else {
-            let sth = guard.log.sign(&self.signer, now);
+            let sth = MerkleLog::new().sign(&self.signer, now);
             persist_sth(&self.db, &sth)?;
             guard.latest_sth = Some(sth);
             sth
         };
-        let proof = guard
-            .log
-            .consistency_proof(old_size)
-            .ok_or(WitnessError::InvalidRange {
-                requested: old_size,
-                current,
-            })?;
+        let read = self.db.begin_read()?;
+        let proof = index::consistency(&read.open_table(index::NODES)?, old_size, current)?;
         Ok(ConsistencyResponse { tree_head, proof })
     }
 }

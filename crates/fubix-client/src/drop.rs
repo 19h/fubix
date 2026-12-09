@@ -198,6 +198,10 @@ pub struct Drop<'a> {
 /// deliberately stricter untrusted import path.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedObservation {
+    pub(crate) verified_ranges: Vec<(
+        fubix_proto::witness::SignedTreeHead,
+        fubix_proto::witness::SignedTreeHead,
+    )>,
     pub(crate) capability: Capability,
     pub(crate) head: HeadState,
     pub(crate) manifest: Digest,
@@ -205,7 +209,59 @@ pub struct AuthenticatedObservation {
     pub(crate) observed_at: Timestamp,
 }
 
+fn witnessed_checkpoint(
+    head: &HeadState,
+    manifests: &BTreeMap<u64, (Digest, Digest)>,
+    observed_at: Timestamp,
+    policy: &fubix_proto::witness::WitnessPolicy,
+) -> Option<Checkpoint> {
+    let receipts = &head.witnesses;
+    let generation = receipts.first()?.manifest_generation;
+    let (manifest, authorities) = manifests.get(&generation)?;
+    if Some(*manifest) != head.witness_anchor {
+        return None;
+    }
+    let roots: Vec<_> = receipts
+        .iter()
+        .filter(|r| {
+            policy.pinned().contains(&r.tree_head.witness)
+                && r.verifies_target(generation, *manifest, r.tree_head.witness)
+        })
+        .map(|r| r.tree_head)
+        .collect();
+    if roots
+        .iter()
+        .map(|root| root.witness)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        < usize::from(policy.quorum())
+    {
+        return None;
+    }
+    Some(Checkpoint {
+        generation,
+        manifest_digest: *manifest,
+        authority_commitment: *authorities,
+        observed_at,
+        absolute_max_expiry: head.absolute_max_expiry,
+        witness_tree_heads: roots,
+    })
+}
+
 impl AuthenticatedObservation {
+    /// Returns the authenticated ancestor witnessed under the supplied operator policy.
+    pub fn witnessed_checkpoint(
+        &self,
+        policy: &fubix_proto::witness::WitnessPolicy,
+    ) -> Option<Checkpoint> {
+        witnessed_checkpoint(
+            &self.head,
+            &self.authorization_manifests,
+            self.observed_at,
+            policy,
+        )
+    }
+
     /// Exact durable checkpoint represented by this authenticated observation.
     pub fn checkpoint(&self) -> Checkpoint {
         checkpoint_for(&self.head, self.manifest, self.observed_at)
@@ -276,6 +332,11 @@ pub struct RepairAnchors {
 }
 
 impl<'a> RepairDrop<'a> {
+    /// Installs the journal before the repair writes its replacement Head.
+    pub fn set_mutation_journal(&mut self, journal: Arc<dyn MutationJournal>) {
+        self.drop.set_mutation_journal(journal);
+    }
+
     /// The authenticated Head whose selected history will be quarantined.
     pub const fn head(&self) -> &HeadState {
         &self.drop.head
@@ -456,6 +517,30 @@ impl<'a> Drop<'a> {
         Ok(handle)
     }
 
+    /// Opens damaged history for repair using configured witness pins and a retained local observation.
+    pub async fn open_for_pinned_repair(
+        session: &'a Session,
+        capability: Capability,
+        persona: PersonaKeys,
+        local: Checkpoint,
+        policy: &fubix_proto::witness::WitnessPolicy,
+    ) -> Result<RepairDrop<'a>> {
+        let mut handle =
+            Self::open_for_admin_unchecked(session, capability, persona, Rights::CONTROLLER)
+                .await?;
+        let witnessed = handle.drop.witnessed_checkpoint(policy).ok_or_else(|| {
+            ClientError::Verification("required witnessed ancestor is unavailable".into())
+        })?;
+        let anchors = RepairAnchors {
+            local,
+            witnessed,
+            trusted_devices: Vec::new(),
+        };
+        handle.drop.repair_evidence(&anchors).await?;
+        handle.anchors = Some(anchors);
+        Ok(handle)
+    }
+
     /// Opens a deletion path without accepting or traversing semantic history.
     /// Every retained checkpoint still has to be an exact ancestor of the
     /// authenticated current Head.
@@ -469,7 +554,9 @@ impl<'a> Drop<'a> {
             Self::open_for_admin_unchecked(session, capability, persona, Rights::DELETE).await?;
         let manifest = handle.drop.head_manifest()?;
         for checkpoint in &checkpoints {
-            crate::shelf::Shelf::verify_checkpoint_floor(handle.drop.head(), manifest, checkpoint)?;
+            session
+                .verify_checkpoint_floor(handle.drop.head(), manifest, checkpoint)
+                .await?;
             handle.drop.authenticates_checkpoint(checkpoint)?;
         }
         Ok(DeletionDrop { drop: handle.drop })
@@ -589,7 +676,9 @@ impl<'a> Drop<'a> {
                 .head_manifest
                 .ok_or(ClientError::Tampered)?
                 .commitment();
-            crate::shelf::Shelf::verify_checkpoint_floor(&head, manifest, previous)?;
+            session
+                .verify_checkpoint_floor(&head, manifest, previous)
+                .await?;
         }
         let options = DropOptions {
             version: head.version,
@@ -740,7 +829,9 @@ impl<'a> Drop<'a> {
             .head_manifest
             .ok_or(ClientError::Tampered)?
             .commitment();
-        crate::shelf::Shelf::verify_checkpoint_floor(&head, served_manifest, &retained)?;
+        self.session
+            .verify_checkpoint_floor(&head, served_manifest, &retained)
+            .await?;
         let chain = self
             .authenticate_authorization_chain(&head, &head_sealed, core::slice::from_ref(&retained))
             .await?;
@@ -809,6 +900,7 @@ impl<'a> Drop<'a> {
     /// later durable Shelf update.
     pub fn authenticated_observation(&self) -> Result<AuthenticatedObservation> {
         Ok(AuthenticatedObservation {
+            verified_ranges: self.session.verified_ranges(),
             capability: self.capability.clone(),
             head: self.head.clone(),
             manifest: self.head_manifest()?,
@@ -1235,7 +1327,9 @@ impl<'a> Drop<'a> {
             .chain(trusted_devices.iter())
             .chain(core::iter::once(&anchors.witnessed))
         {
-            crate::shelf::Shelf::verify_checkpoint_floor(&self.head, predecessor, checkpoint)?;
+            self.session
+                .verify_checkpoint_floor(&self.head, predecessor, checkpoint)
+                .await?;
         }
         let checkpoints: Vec<_> = core::iter::once(&anchors.local)
             .chain(trusted_devices.iter())
@@ -1599,6 +1693,19 @@ impl<'a> Drop<'a> {
         let next = self.head.advance(|state| state.expiry = clamped);
         let accepted = self.commit(Operation::HeadExpiry, next).await?;
         Ok(accepted)
+    }
+
+    /// Finds the witnessed predecessor in the authenticated authorization chain.
+    pub fn witnessed_checkpoint(
+        &self,
+        policy: &fubix_proto::witness::WitnessPolicy,
+    ) -> Option<Checkpoint> {
+        witnessed_checkpoint(
+            &self.head,
+            &self.authorization_manifests,
+            self.session.now(),
+            policy,
+        )
     }
 
     /// Installs independently signed witness receipts for the exact current

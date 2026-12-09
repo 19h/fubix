@@ -57,6 +57,8 @@ use crate::record::{Burial, Outcome};
 /// that reconstructs an access log.
 #[derive(Debug, Default)]
 pub struct Counters {
+    // Committed objects/bytes plus positive deltas reserved by in-flight shard commits.
+    reserved_usage: std::sync::Mutex<(u64, u64)>,
     /// Fetches served.
     pub fetches: AtomicU64,
     /// Fetches that found a live object.
@@ -288,6 +290,8 @@ pub(crate) struct Shard {
 /// How a shard's writer is configured.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShardConfig {
+    pub(crate) max_objects: Option<u64>,
+    pub(crate) max_bytes: Option<u64>,
     pub(crate) queue_depth: usize,
     pub(crate) max_batch: usize,
     pub(crate) durable: bool,
@@ -346,6 +350,17 @@ impl Shard {
             let read_txn = database.begin_read()?;
             engine::live_usage(&read_txn)?
         };
+        let txn = database.begin_write()?;
+        engine::set_live_bytes(&txn, initial_bytes)?;
+        txn.commit()?;
+        {
+            let mut usage = counters
+                .reserved_usage
+                .lock()
+                .map_err(|_| StoreError::WriterUnavailable)?;
+            usage.0 += initial_objects;
+            usage.1 += initial_bytes;
+        }
         let live_objects = Arc::new(AtomicU64::new(initial_objects));
         let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
 
@@ -797,7 +812,11 @@ fn run_writer(
     while let Some(first) = queue.blocking_recv() {
         let mut batch = Vec::with_capacity(config.max_batch);
         batch.push(first);
-        while batch.len() < config.max_batch {
+        // Isolate capacity refusals from cleanup and other independent requests.
+        while config.max_objects.is_none()
+            && config.max_bytes.is_none()
+            && batch.len() < config.max_batch
+        {
             match queue.try_recv() {
                 Ok(job) => batch.push(job),
                 Err(_) => break,
@@ -810,6 +829,7 @@ fn run_writer(
                 Counters::bump(&counters.commits);
                 Counters::add(&counters.batched_jobs, batched);
             }
+            Err(StoreError::StorageFull) => (),
             Err(error) => {
                 // A commit failure is a storage fault, not a client error. The
                 // batch is reported failed in full; nothing partial is released.
@@ -890,7 +910,12 @@ fn apply_batch(
 
     let mut pending = Vec::with_capacity(batch.len());
     let mut batch_metrics = BatchMetrics::default();
-    let mut bytes_added = 0i64;
+    let enforce_capacity = batch.iter().any(|job| {
+        matches!(
+            job,
+            Job::Create(..) | Job::CreateAuthorizedChild(..) | Job::Cas(..)
+        )
+    });
     let mut failure: Option<StoreError> = None;
 
     for job in batch {
@@ -902,31 +927,21 @@ fn apply_batch(
         }
 
         let applied: core::result::Result<Pending, (Pending, StoreError)> = match job {
-            Job::Create(command, reply) => {
-                let len = i64::try_from(command.payload.len()).unwrap_or(i64::MAX);
-                match engine::create(&txn, &command) {
-                    Ok(outcome) => {
-                        batch_metrics.record(&outcome);
-                        if outcome.is_accepted() {
-                            bytes_added = bytes_added.saturating_add(len);
-                        }
-                        Ok(Pending::Outcome(reply, outcome))
-                    }
-                    Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
+            Job::Create(command, reply) => match engine::create(&txn, &command) {
+                Ok(outcome) => {
+                    batch_metrics.record(&outcome);
+                    Ok(Pending::Outcome(reply, outcome))
                 }
-            }
+                Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
+            },
             Job::AuthorizeChild(command, reply) => match engine::authorize_child(&txn, &command) {
                 Ok(permit) => Ok(Pending::Permit(reply, permit.map(Box::new))),
                 Err(error) => Err((Pending::Permit(reply, None), error)),
             },
             Job::CreateAuthorizedChild(command, permit, reply) => {
-                let len = i64::try_from(command.payload.len()).unwrap_or(i64::MAX);
                 match engine::create_authorized_child(&txn, &command, &permit) {
                     Ok(outcome) => {
                         batch_metrics.record(&outcome);
-                        if outcome.is_accepted() {
-                            bytes_added = bytes_added.saturating_add(len);
-                        }
                         Ok(Pending::Outcome(reply, outcome))
                     }
                     Err(error) => Err((Pending::Outcome(reply, Outcome::Unavailable), error)),
@@ -1094,10 +1109,13 @@ fn apply_batch(
                 Ok(execution) => Ok(Pending::PurgeExecution(reply, execution)),
                 Err(error) => Err((Pending::PurgeExecution(reply, None), error)),
             },
-            Job::Check { repair, reply } => match engine::check(&txn, repair) {
-                Ok(report) => Ok(Pending::Check(reply, report)),
-                Err(error) => Err((Pending::Check(reply, ConsistencyReport::default()), error)),
-            },
+            Job::Check { repair, reply } => {
+                batch_metrics.usage_dirty |= repair;
+                match engine::check(&txn, repair) {
+                    Ok(report) => Ok(Pending::Check(reply, report)),
+                    Err(error) => Err((Pending::Check(reply, ConsistencyReport::default()), error)),
+                }
+            }
             Job::Flush(reply) => Ok(Pending::Flush(reply)),
         };
 
@@ -1118,36 +1136,71 @@ fn apply_batch(
         return Err(error);
     }
 
-    // Read exact O(1) live object count right before commit.
-    let post_objects = txn
-        .open_table(engine::META)
-        .ok()
-        .and_then(|table| table.len().ok());
-
-    match txn.commit() {
-        Ok(()) => {
-            // Update counters strictly AFTER durable commit succeeds.
-            batch_metrics.commit_to(counters);
-            if let Some(count) = post_objects {
-                live_objects.store(count, Ordering::Relaxed);
-            }
-            if batch_metrics.usage_dirty {
-                if bytes_added > 0 && batch_metrics.collected == 0 {
-                    live_bytes.fetch_add(bytes_added.cast_unsigned(), Ordering::Relaxed);
-                } else if let Ok(read_txn) = database.begin_read()
-                    && let Ok((objects, bytes)) = engine::live_usage(&read_txn)
+    // Reserve growth before commit. Credit shrinkage only after durability.
+    // A disconnected requester cannot abandon the shard writer's reservation.
+    let commit = (|| -> Result<()> {
+        if !batch_metrics.usage_dirty {
+            txn.commit()?;
+            return Ok(());
+        }
+        let objects = txn.open_table(engine::META)?.len()?;
+        let bytes = engine::live_bytes(&txn)?;
+        if config.max_objects.is_some() || config.max_bytes.is_some() {
+            let previous_objects = live_objects.load(Ordering::Relaxed);
+            let previous_bytes = live_bytes.load(Ordering::Relaxed);
+            let growth = (
+                objects.saturating_sub(previous_objects),
+                bytes.saturating_sub(previous_bytes),
+            );
+            {
+                let mut total = counters
+                    .reserved_usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let next_objects = total
+                    .0
+                    .checked_add(growth.0)
+                    .ok_or(StoreError::StorageFull)?;
+                let next_bytes = total
+                    .1
+                    .checked_add(growth.1)
+                    .ok_or(StoreError::StorageFull)?;
+                if enforce_capacity
+                    && ((growth.0 > 0 && config.max_objects.is_some_and(|max| next_objects > max))
+                        || (growth.1 > 0 && config.max_bytes.is_some_and(|max| next_bytes > max)))
                 {
-                    live_objects.store(objects, Ordering::Relaxed);
-                    live_bytes.store(bytes, Ordering::Relaxed);
+                    return Err(StoreError::StorageFull);
                 }
+                *total = (next_objects, next_bytes);
             }
+            let result = txn.commit();
+            let mut total = counters
+                .reserved_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = result {
+                total.0 -= growth.0;
+                total.1 -= growth.1;
+                return Err(error.into());
+            }
+            total.0 -= previous_objects.saturating_sub(objects);
+            total.1 -= previous_bytes.saturating_sub(bytes);
+        } else {
+            txn.commit()?;
+        }
+        live_objects.store(objects, Ordering::Relaxed);
+        live_bytes.store(bytes, Ordering::Relaxed);
+        Ok(())
+    })();
+    match commit {
+        Ok(()) => {
+            batch_metrics.commit_to(counters);
             for item in pending {
                 item.release();
             }
             Ok(())
         }
         Err(error) => {
-            let error = StoreError::from(error);
             for item in pending {
                 item.fail(&error);
             }

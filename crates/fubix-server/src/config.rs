@@ -167,7 +167,8 @@ impl Config {
                 "ops.listen must bind to a loopback address only",
             ));
         }
-        if !self.listen.ip().is_loopback() {
+        if !self.listen.ip().is_loopback() || self.tls.terminated_by_proxy || self.tls.onion_service
+        {
             let budgets_ready = self.admission.require_admission
                 && self.storage.max_total_bytes.is_some_and(|v| v > 0)
                 && self

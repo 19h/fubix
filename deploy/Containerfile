@@ -1,25 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage rootless container for fubixd, fubix-witnessd, and the static web shell.
-# Build from the repository root:
-#   docker build -f deploy/Containerfile -t fubix:v0.10.0 .
-
-FROM rust:1.90.0-bookworm AS builder
-
-WORKDIR /usr/src/fubix
-RUN rustup target add wasm32-unknown-unknown
-
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-COPY web ./web
-COPY release ./release
-COPY scripts ./scripts
-
-ENV CARGO_INCREMENTAL=0
-ENV RUSTFLAGS="--remap-path-prefix=/usr/src/fubix=/usr/src/fubix --remap-path-prefix=/usr/local/cargo=/usr/local/cargo -C link-arg=-Wl,--build-id=none"
-
-RUN cargo build --locked --release -p fubix-server -p fubix-witness -p fubix-cli
-RUN ./scripts/build-web.sh
-
+# Use a verified Linux release snapshot as the Docker build context.
+# docker build -f deploy/Containerfile -t fubix:0.10.1 /path/to/verified-snapshot
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
@@ -30,17 +11,9 @@ RUN apt-get update \
     && install -d -o fubix -g fubix -m 0700 /var/lib/fubix /var/lib/fubix/data /var/lib/fubix/witness \
     && install -d -o root -g root -m 0755 /etc/fubix /usr/share/fubix/web
 
-COPY --from=builder /usr/src/fubix/target/release/fubixd /usr/local/bin/fubixd
-COPY --from=builder /usr/src/fubix/target/release/fubix-witnessd /usr/local/bin/fubix-witnessd
-COPY --from=builder /usr/src/fubix/target/release/fubix /usr/local/bin/fubix
-COPY --from=builder /usr/src/fubix/web/index.html \
-    /usr/src/fubix/web/app.css \
-    /usr/src/fubix/web/app.js \
-    /usr/src/fubix/web/storage.js \
-    /usr/src/fubix/web/worker.js \
-    /usr/src/fubix/web/favicon.svg \
-    /usr/src/fubix/web/fubix_web.wasm \
-    /usr/share/fubix/web/
+COPY --chmod=0555 fubix fubixd fubix-witnessd /usr/local/bin/
+COPY web/ /usr/share/fubix/web/
+RUN chmod 0555 /usr/share/fubix/web && chmod 0444 /usr/share/fubix/web/*
 
 USER 10001:10001
 WORKDIR /var/lib/fubix

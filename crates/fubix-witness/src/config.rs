@@ -27,6 +27,9 @@ pub struct WitnessConfig {
     /// Per-request timeout in seconds.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// Maximum committed log entries before admission stops.
+    #[serde(default = "default_max_entries")]
+    pub max_entries: u64,
     /// Emit structured JSON logs when true.
     #[serde(default)]
     pub json_logs: bool,
@@ -34,6 +37,10 @@ pub struct WitnessConfig {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8790))
+}
+
+const fn default_max_entries() -> u64 {
+    2_000_000
 }
 
 fn default_database() -> PathBuf {
@@ -56,6 +63,7 @@ impl Default for WitnessConfig {
             key_file: None,
             max_in_flight: default_max_in_flight(),
             request_timeout_secs: default_request_timeout_secs(),
+            max_entries: default_max_entries(),
             json_logs: false,
         }
     }
@@ -74,6 +82,9 @@ impl WitnessConfig {
 
     /// Validates configuration invariants.
     pub fn validate(&self) -> Result<(), String> {
+        if self.max_entries == 0 {
+            return Err("max_entries must be positive".into());
+        }
         if self.max_in_flight == 0 {
             return Err("max_in_flight must be greater than zero".into());
         }

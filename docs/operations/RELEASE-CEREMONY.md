@@ -11,8 +11,9 @@ signatures, and monotonic anti-downgrade state verification.
 - Pinned Rust toolchain (`rust-toolchain.toml` — `1.90.0` + `wasm32-unknown-unknown`).
 - Docker (for Linux/amd64 digest-pinned deterministic WASM verification via
   `./scripts/verify-web-build.sh`).
+- Install `cargo-cyclonedx` version `0.5.9` using `cargo install cargo-cyclonedx --version 0.5.9 --locked`.
 - At least `M` independent release signers holding offline Ed25519 private keys
-  registered in `release/policy.json` (recommended: `2`-of-`3` or `3`-of-`5`
+  registered in an independently distributed operator policy JSON (recommended: `2`-of-`3` or `3`-of-`5`
   across distinct operators and air-gapped hardware).
 
 ## 2. Pre-Release Verification Gate
@@ -56,9 +57,10 @@ python3 scripts/test-cli-compaction.py
    ./scripts/reproducible-build.sh dist
    ```
 3. Verify the staged directory contains:
-   - `fubix`, `fubixd`
+   - `fubix`, `fubixd`, `fubix-witnessd`
    - `web/app.css`, `web/app.js`, `web/favicon.svg`, `web/fubix_web.wasm`,
      `web/index.html`, `web/storage.js`, `web/worker.js`, `web/security-headers.txt`
+   - `web/source.zip`, `fubix-firefox.zip`, `fubix-chrome.zip`, and the CLI, server, witness and web CycloneDX reports
    - `release-manifest.json` (canonical sorted ASCII JSON, `manifest_version: 2`,
      `protocol_version: 10`, binding `source_revision`, `source_tree`,
      `source_repository`, `build_workflow_sha256`, `rustc`, `linker`,
@@ -66,7 +68,7 @@ python3 scripts/test-cli-compaction.py
      every staged asset).
 4. Export the portable clean source archive (AGPL-3.0 §13 corresponding source):
    ```sh
-   ./scripts/export-source.sh dist-source.zip
+   ./scripts/export-source.sh --zip dist-source.zip
    ```
 
 ## 4. Multi-Operator Offline Signing
@@ -77,10 +79,12 @@ offline machine:
 
 ```sh
 # On Operator 1's offline machine:
-./scripts/sign-release.sh dist <operator-1-id> /path/to/operator-1.private.pem
+./scripts/sign-release.sh sign /path/to/operator-1.private.pem dist operator-1
+./scripts/sign-release.sh verify /path/to/operator-1.public.pem dist operator-1
 
 # On Operator 2's offline machine:
-./scripts/sign-release.sh dist <operator-2-id> /path/to/operator-2.private.pem
+./scripts/sign-release.sh sign /path/to/operator-2.private.pem dist operator-2
+./scripts/sign-release.sh verify /path/to/operator-2.public.pem dist operator-2
 ```
 
 Each invocation emits `dist/release-manifest.<operator-id>.sig` (strictly
@@ -94,7 +98,7 @@ files, and monotonic SemVer anti-downgrade state:
 ```sh
 ./scripts/verify-trusted-release.py \
   dist \
-  release/policy.json \
+  /path/to/trusted-policy.json \
   ~/.config/fubix/release-state.json
 ```
 
@@ -104,3 +108,25 @@ files, and monotonic SemVer anti-downgrade state:
 - any staged asset hash, size, symlink, or extra unmanifested file diverges;
 - `package_version` is older than the previously verified release stored in
   `release-state.json`.
+
+
+## 6. Browser extension distribution
+
+Submit the staged Firefox and Chrome ZIPs through independently controlled
+publisher accounts. Record the platform extension IDs, publisher accounts and
+signed package hashes with the release. Obtain the actual XPI or CRX3 delivered
+by the store. Have the browser verify its vendor signature and expected ID,
+then compare its payload with the corresponding ZIP from the verified release
+snapshot before announcing the version.
+
+```sh
+python3 scripts/verify-extension.py verified/fubix-firefox.zip downloaded.xpi
+python3 scripts/verify-extension.py verified/fubix-chrome.zip downloaded.crx
+```
+
+Repeat for each update. Review store-added metadata differences before adapting
+the comparison. Publish the exact deployed source from `web/source.zip`.
+
+For Firefox, review the content transmission disclosure against the submitted
+build. The extension sends encrypted user-provided documents to the chosen
+service and commitments to the witnesses. See the [Mozilla consent taxonomy](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/).

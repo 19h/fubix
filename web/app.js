@@ -27,6 +27,8 @@ import {
   withExclusiveWriter,
 } from "./storage.js";
 
+const extensionClient = ["chrome-extension:", "moz-extension:"].includes(location.protocol);
+const serviceOrigin = extensionClient ? localStorage.getItem("serviceOrigin") : location.origin;
 const WORKER_URL = "./worker.js";
 const LEGACY_PLAINTEXT_KEY = "fubix.recovery.v2";
 const FRAGMENT_PREFIX = "v10/";
@@ -63,7 +65,7 @@ class EngineClient {
     this.worker = null;
     this.nextId = 1;
     this.pending = new Map();
-    this.origin = location.origin;
+    this.origin = serviceOrigin;
   }
 
   ensureWorker() {
@@ -135,7 +137,8 @@ class EngineClient {
   }
 
   async init() {
-    return this.call("init", { origin: this.origin, nowSecs: now() });
+    const witnessOperators = extensionClient ? JSON.parse(localStorage.getItem("witnessOperators")) : null;
+    return this.call("init", { origin: this.origin, witnessOperators, nowSecs: now() });
   }
 }
 
@@ -202,12 +205,17 @@ async function handleDurableRequest(op, body) {
 }
 
 async function runOp(op, args = {}, { requireLease = true } = {}) {
-  return engine.call("runOp", {
-    nowSecs: now(),
-    op,
-    args,
-    requireLease,
-  });
+  const execute = (op, args) => engine.call("runOp", { nowSecs: now(), op, args, requireLease });
+  const reply = await execute(op, args);
+  if (extensionClient && reply.drop?.tier === "control" &&
+      ["create", "edit", "grantInstall", "compactHistory"].includes(op)) {
+    try {
+      return await execute("witness", {link: reply.drop.link});
+    } catch (error) {
+      reply.drop.witnessError = String(error.message ?? error);
+    }
+  }
+  return reply;
 }
 
 function base64urlEncode(bytes) {
@@ -422,65 +430,471 @@ function trustBanner() {
 
 /* --------------------------------------------------------------- markdown */
 
+const MAX_MD_BLOCK_DEPTH = 8;
+const MAX_MD_INLINE_DEPTH = 6;
+const MD_ESCAPABLE = new Set([
+  "\\", "`", "*", "_", "{", "}", "[", "]", "(", ")", "#", "+", "-", ".", "!", "|", "~", ">", "<",
+]);
+
 /**
- * Strict DOM-only Markdown renderer (§19.3). Builds DOM nodes directly for a
- * small fixed subset of Markdown, never constructs HTML, blocks remote images,
- * and uses an O(N) linear inline scanner to prevent backtracking ReDoS.
+ * Strict DOM-only Markdown renderer (§19.3). Builds DOM nodes directly for
+ * CommonMark + GFM tables/task-lists/strikethrough, never constructs HTML
+ * strings, blocks remote images, and uses linear non-backtracking scanners
+ * with bounded nesting depth to prevent ReDoS or stack exhaustion.
  */
 function renderMarkdown(source, into) {
-  const lines = source.split("\n");
+  const normalized = String(source ?? "").replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  renderMarkdownBlocks(lines, into, 0);
+}
+
+function matchFenceOpen(line) {
+  const m = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^`~]*?)[ \t]*$/.exec(line);
+  if (!m) return null;
+  const marker = m[1];
+  const info = m[2].trim();
+  if (marker[0] === "`" && info.includes("`")) return null;
+  const lang = info.split(/\s+/)[0] || "";
+  return { char: marker[0], len: marker.length, lang };
+}
+
+function isFenceClose(line, fence) {
+  const trimmed = line.replace(/^[ ]{0,3}/, "");
+  if (!trimmed.startsWith(fence.char.repeat(fence.len))) return false;
+  let i = 0;
+  while (i < trimmed.length && trimmed[i] === fence.char) i += 1;
+  while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i += 1;
+  return i === trimmed.length;
+}
+
+function isHorizontalRule(line) {
+  const trimmed = line.replace(/^[ ]{0,3}/, "").trimEnd();
+  if (trimmed.length < 3) return false;
+  const ch = trimmed[0];
+  if (ch !== "-" && ch !== "*" && ch !== "_") return false;
+  let count = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const c = trimmed[i];
+    if (c === ch) count += 1;
+    else if (c !== " " && c !== "\t") return false;
+  }
+  return count >= 3;
+}
+
+function matchHeading(line) {
+  const m = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/.exec(line);
+  if (!m) return null;
+  const rawText = (m[2] || "").replace(/[ \t]+#+[ \t]*$/, "").trim();
+  return { level: m[1].length, text: rawText };
+}
+
+function matchListItem(line) {
+  const m = /^([ ]*)([-*+]|(\d{1,9})[.)])[ \t]+(.*)$/.exec(line);
+  if (!m) return null;
+  const indent = m[1].length;
+  const ordered = Boolean(m[3]);
+  const start = ordered ? Number.parseInt(m[3], 10) : 1;
+  const contentIndent = indent + m[2].length + 1;
+  return { indent, ordered, start, contentIndent, text: m[4] };
+}
+
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !isEscapedAt(s, s.length - 1)) s = s.slice(0, -1);
+  const cells = [];
+  let current = "";
+  let inCode = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "\\" && inCode === 0 && i + 1 < s.length && s[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < s.length && s[i + run] === "`") run += 1;
+      if (inCode === 0) inCode = run;
+      else if (inCode === run) inCode = 0;
+      current += s.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    if (ch === "|" && inCode === 0) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isEscapedAt(str, pos) {
+  let slashes = 0;
+  for (let i = pos - 1; i >= 0 && str[i] === "\\"; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+function parseTableDelimiter(line) {
+  if (!line || !line.includes("-")) return null;
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !/^:?-{1,}:?$/.test(trimmed)) return null;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    if (!/^:?-{1,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) aligns.push("center");
+    else if (right) aligns.push("right");
+    else if (left) aligns.push("left");
+    else aligns.push(null);
+  }
+  return aligns;
+}
+
+function isTableStart(lines, index) {
+  if (index + 1 >= lines.length) return false;
+  const headerLine = lines[index];
+  if (!headerLine || !headerLine.includes("|")) return false;
+  const aligns = parseTableDelimiter(lines[index + 1]);
+  if (!aligns) return false;
+  const headers = splitTableRow(headerLine);
+  return headers.length === aligns.length && headers.length > 0;
+}
+
+function isBlockStart(lines, index) {
+  const line = lines[index];
+  if (line === undefined) return true;
+  if (line.trim() === "") return true;
+  if (matchFenceOpen(line)) return true;
+  if (matchHeading(line)) return true;
+  if (isHorizontalRule(line)) return true;
+  if (/^[ ]{0,3}>/.test(line)) return true;
+  if (matchListItem(line)) return true;
+  if (isTableStart(lines, index)) return true;
+  return false;
+}
+
+function renderMarkdownBlocks(lines, into, depth) {
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
-    if (line.startsWith("```")) {
-      const block = [];
-      index += 1;
-      while (index < lines.length && !lines[index].startsWith("```")) {
-        block.push(lines[index]);
-        index += 1;
-      }
-      index += 1;
-      const pre = el("pre");
-      pre.appendChild(el("code", null, block.join("\n")));
-      into.appendChild(pre);
-      continue;
-    }
-    const heading = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (heading) {
-      into.appendChild(el(`h${heading[1].length}`, null, heading[2]));
-      index += 1;
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const list = el("ul");
-      while (index < lines.length && /^\s*[-*]\s+/.test(lines[index])) {
-        const item = el("li");
-        inline(lines[index].replace(/^\s*[-*]\s+/, ""), item);
-        list.appendChild(item);
-        index += 1;
-      }
-      into.appendChild(list);
-      continue;
-    }
+
     if (line.trim() === "") {
       index += 1;
       continue;
     }
+
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      const block = [];
+      index += 1;
+      while (index < lines.length && !isFenceClose(lines[index], fence)) {
+        block.push(lines[index]);
+        index += 1;
+      }
+      if (index < lines.length) index += 1;
+      const wrap = el("div", "md-codeblock");
+      if (fence.lang) {
+        wrap.appendChild(el("div", "md-code-lang", fence.lang));
+      }
+      const pre = el("pre");
+      pre.appendChild(el("code", null, block.join("\n")));
+      wrap.appendChild(pre);
+      into.appendChild(wrap);
+      continue;
+    }
+
+    const heading = matchHeading(line);
+    if (heading) {
+      const h = el(`h${heading.level}`);
+      inline(heading.text, h, 0);
+      into.appendChild(h);
+      index += 1;
+      continue;
+    }
+
+    if (isHorizontalRule(line)) {
+      into.appendChild(el("hr"));
+      index += 1;
+      continue;
+    }
+
+    if (isTableStart(lines, index)) {
+      const headers = splitTableRow(lines[index]);
+      const aligns = parseTableDelimiter(lines[index + 1]);
+      index += 2;
+
+      const wrap = el("div", "md-table-wrap");
+      const table = el("table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (let c = 0; c < aligns.length; c += 1) {
+        const th = el("th", aligns[c] ? `align-${aligns[c]}` : null);
+        inline(headers[c] || "", th, 0);
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = el("tbody");
+      while (index < lines.length) {
+        const rowLine = lines[index];
+        if (rowLine.trim() === "" || !rowLine.includes("|")) break;
+        if (matchFenceOpen(rowLine) || matchHeading(rowLine) || /^[ ]{0,3}>/.test(rowLine)) break;
+        const cells = splitTableRow(rowLine);
+        const tr = el("tr");
+        for (let c = 0; c < aligns.length; c += 1) {
+          const td = el("td", aligns[c] ? `align-${aligns[c]}` : null);
+          inline(cells[c] || "", td, 0);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        index += 1;
+      }
+      if (tbody.childNodes.length > 0) table.appendChild(tbody);
+      wrap.appendChild(table);
+      into.appendChild(wrap);
+      continue;
+    }
+
+    if (/^[ ]{0,3}>/.test(line) && depth < MAX_MD_BLOCK_DEPTH) {
+      const quoted = [];
+      while (index < lines.length && /^[ ]{0,3}>/.test(lines[index])) {
+        quoted.push(lines[index].replace(/^[ ]{0,3}> ?/, ""));
+        index += 1;
+      }
+      const bq = el("blockquote");
+      renderMarkdownBlocks(quoted, bq, depth + 1);
+      into.appendChild(bq);
+      continue;
+    }
+
+    const firstItem = matchListItem(line);
+    if (firstItem && depth < MAX_MD_BLOCK_DEPTH) {
+      const list = el(firstItem.ordered ? "ol" : "ul");
+      if (firstItem.ordered && firstItem.start !== 1) {
+        list.start = firstItem.start;
+      }
+      const baseIndent = firstItem.indent;
+      const ordered = firstItem.ordered;
+
+      while (index < lines.length) {
+        const item = matchListItem(lines[index]);
+        if (!item || item.indent !== baseIndent || item.ordered !== ordered) break;
+
+        const li = el("li");
+        let firstLineText = item.text;
+        const taskMatch = /^\[([ xX])\][ \t]+(.*)$/.exec(firstLineText);
+        if (taskMatch) {
+          li.className = "md-task-item";
+          const checkbox = document.createElement("input");
+          checkbox.type = "checkbox";
+          checkbox.disabled = true;
+          checkbox.checked = taskMatch[1].toLowerCase() === "x";
+          checkbox.className = "md-task-box";
+          checkbox.setAttribute("aria-label", checkbox.checked ? "completed task" : "incomplete task");
+          li.appendChild(checkbox);
+          firstLineText = taskMatch[2];
+        }
+
+        const itemLines = [firstLineText];
+        index += 1;
+
+        while (index < lines.length) {
+          const nextLine = lines[index];
+          if (nextLine.trim() === "") {
+            // Look ahead: stay inside this list item only if followed by indented content
+            let look = index + 1;
+            while (look < lines.length && lines[look].trim() === "") look += 1;
+            if (look < lines.length) {
+              const leadSpaces = /^([ ]*)/.exec(lines[look])[1].length;
+              if (leadSpaces > baseIndent) {
+                itemLines.push("");
+                index += 1;
+                continue;
+              }
+            }
+            break;
+          }
+          const nextItem = matchListItem(nextLine);
+          if (nextItem && nextItem.indent <= baseIndent) break;
+          const leadSpaces = /^([ ]*)/.exec(nextLine)[1].length;
+          if (leadSpaces > baseIndent) {
+            const strip = Math.min(leadSpaces, item.contentIndent);
+            itemLines.push(nextLine.slice(strip));
+            index += 1;
+            continue;
+          }
+          if (isBlockStart(lines, index)) break;
+          itemLines.push(nextLine.trim());
+          index += 1;
+        }
+
+        // If item contains nested lists/blocks or blank lines, render block children cleanly
+        const hasNestedBlock =
+          itemLines.length > 1 &&
+          itemLines.slice(1).some((l, k) => l === "" || isBlockStart(itemLines, k + 1));
+        if (hasNestedBlock) {
+          const leadParagraph = [];
+          let subIdx = 0;
+          while (subIdx < itemLines.length && itemLines[subIdx] !== "" && (subIdx === 0 || !isBlockStart(itemLines, subIdx))) {
+            leadParagraph.push(itemLines[subIdx]);
+            subIdx += 1;
+          }
+          if (leadParagraph.length > 0) {
+            const span = el("span", "md-li-lead");
+            inlineLines(leadParagraph, span);
+            li.appendChild(span);
+          }
+          if (subIdx < itemLines.length) {
+            renderMarkdownBlocks(itemLines.slice(subIdx), li, depth + 1);
+          }
+        } else {
+          inlineLines(itemLines, li);
+        }
+
+        list.appendChild(li);
+      }
+
+      into.appendChild(list);
+      continue;
+    }
+
     const paragraph = el("p");
-    const buffer = [];
-    while (index < lines.length && lines[index].trim() !== "" && !lines[index].startsWith("```")) {
+    const buffer = [line];
+    index += 1;
+    while (index < lines.length && !isBlockStart(lines, index)) {
       buffer.push(lines[index]);
       index += 1;
     }
-    inline(buffer.join(" "), paragraph);
+    inlineLines(buffer, paragraph);
     into.appendChild(paragraph);
   }
 }
 
-/** O(N) linear scanner for inline code and safe http(s) links. */
-function inline(source, into) {
+function inlineLines(lines, into) {
+  for (let i = 0; i < lines.length; i += 1) {
+    let part = lines[i];
+    const hasNext = i + 1 < lines.length;
+    const hardBreak = hasNext && (part.endsWith("  ") || (part.endsWith("\\") && !isEscapedAt(part, part.length - 1)));
+    if (hardBreak) {
+      part = part.endsWith("\\") ? part.slice(0, -1) : part.replace(/[ ]+$/, "");
+      inline(part, into, 0);
+      into.appendChild(el("br"));
+    } else {
+      inline(part, into, 0);
+      if (hasNext) into.appendChild(document.createTextNode(" "));
+    }
+  }
+}
+
+function isWordChar(ch) {
+  return Boolean(ch) && /[A-Za-z0-9]/.test(ch);
+}
+
+function findInlineClose(source, start, delim, requireWordBoundary, noBacktickRun) {
+  const len = delim.length;
+  let i = start;
+  while (i <= source.length - len) {
+    const ch = source[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < source.length && source[i + run] === "`") run += 1;
+      if (!noBacktickRun.has(run)) {
+        const close = findBacktickClose(source, i + run, run);
+        if (close !== -1) {
+          i = close + run;
+          continue;
+        }
+        noBacktickRun.add(run);
+      }
+      i += run;
+      continue;
+    }
+    if (source.startsWith(delim, i)) {
+      const prev = source[i - 1];
+      const next = source[i + len];
+      const prevNotSpace = prev && !/\s/.test(prev);
+      const boundaryOk = !requireWordBoundary || !isWordChar(next);
+      // Avoid matching inside a longer run of the same delimiter character
+      const exactRun = next !== delim[0];
+      if (prevNotSpace && boundaryOk && exactRun && i > start) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findBacktickClose(source, start, runLen) {
+  let i = start;
+  while (i < source.length) {
+    if (source[i] === "`") {
+      let count = 1;
+      while (i + count < source.length && source[i + count] === "`") count += 1;
+      if (count === runLen) return i;
+      i += count;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function buildBracketMap(source, noBacktickRun) {
+  if (!source.includes("[") || !source.includes("]")) return null;
+  const map = new Map();
+  const stack = [];
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < source.length && source[i + run] === "`") run += 1;
+      if (!noBacktickRun.has(run)) {
+        const close = findBacktickClose(source, i + run, run);
+        if (close !== -1) {
+          i = close + run;
+          continue;
+        }
+        noBacktickRun.add(run);
+      }
+      i += run;
+      continue;
+    }
+    if (ch === "[") {
+      stack.push(i);
+    } else if (ch === "]" && stack.length > 0) {
+      map.set(stack.pop(), i);
+    }
+    i += 1;
+  }
+  return map;
+}
+
+/** O(N) linear scanner for inline code, emphasis, strikethrough, escapes, and safe http(s) links. */
+function inline(source, into, depth = 0) {
   let plainStart = 0;
   let i = 0;
+  const noDelim = new Set();
+  const noBacktickRun = new Set();
+  const bracketMap = buildBracketMap(source, noBacktickRun);
+  let noCloseAngle = false;
 
   const flushPlain = (end) => {
     if (end > plainStart) {
@@ -490,39 +904,79 @@ function inline(source, into) {
 
   while (i < source.length) {
     const ch = source[i];
+
+    // Backslash escape
+    if (ch === "\\" && i + 1 < source.length && MD_ESCAPABLE.has(source[i + 1])) {
+      flushPlain(i);
+      into.appendChild(document.createTextNode(source[i + 1]));
+      i += 2;
+      plainStart = i;
+      continue;
+    }
+
+    // Inline code spans (supports single and multi-backtick fences)
     if (ch === "`") {
-      const close = source.indexOf("`", i + 1);
-      if (close > i + 1) {
-        flushPlain(i);
-        into.appendChild(el("code", null, source.slice(i + 1, close)));
-        i = close + 1;
-        plainStart = i;
-        continue;
+      let run = 1;
+      while (i + run < source.length && source[i + run] === "`") run += 1;
+      if (!noBacktickRun.has(run)) {
+        const close = findBacktickClose(source, i + run, run);
+        if (close !== -1) {
+          let codeText = source.slice(i + run, close);
+          if (codeText.length >= 2 && codeText.startsWith(" ") && codeText.endsWith(" ") && codeText.trim() !== "") {
+            codeText = codeText.slice(1, -1);
+          }
+          flushPlain(i);
+          into.appendChild(el("code", null, codeText));
+          i = close + run;
+          plainStart = i;
+          continue;
+        }
+        noBacktickRun.add(run);
+      }
+      i += run;
+      continue;
+    }
+
+    // Remote image syntax ![alt](url) — strictly blocked (no network fetches / tracking pixels)
+    if (ch === "!" && source[i + 1] === "[" && bracketMap) {
+      const closeBracket = bracketMap.get(i + 1) ?? -1;
+      if (closeBracket > i + 1 && source[closeBracket + 1] === "(") {
+        const closeParen = source.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 2) {
+          const alt = source.slice(i + 2, closeBracket).trim();
+          flushPlain(i);
+          into.appendChild(
+            el("span", "md-blocked-img", alt ? `[image blocked: ${alt}]` : "[image blocked]"),
+          );
+          i = closeParen + 1;
+          plainStart = i;
+          continue;
+        }
       }
       i += 1;
       continue;
     }
-    if (ch === "[") {
-      const closeBracket = source.indexOf("]", i + 1);
-      if (
-        closeBracket > i + 1 &&
-        source[closeBracket + 1] === "(" &&
-        source.indexOf("[", i + 1) === -1 ||
-        (closeBracket > i + 1 &&
-          source[closeBracket + 1] === "(" &&
-          source.indexOf("[", i + 1) > closeBracket)
-      ) {
+
+    // Safe http(s) links [label](url)
+    if (ch === "[" && bracketMap) {
+      const closeBracket = bracketMap.get(i) ?? -1;
+      if (closeBracket > i + 1 && source[closeBracket + 1] === "(") {
         const closeParen = source.indexOf(")", closeBracket + 2);
         if (closeParen > closeBracket + 2) {
           const label = source.slice(i + 1, closeBracket);
-          const rawUrl = source.slice(closeBracket + 2, closeParen);
+          const rawUrl = source.slice(closeBracket + 2, closeParen).trim();
           const parsed = parseSafeHttpUrl(rawUrl);
           if (parsed && !/\s/.test(rawUrl)) {
             flushPlain(i);
-            const anchor = el("a", null, label);
+            const anchor = el("a");
             anchor.href = parsed.href;
             anchor.rel = "noopener noreferrer nofollow";
             anchor.target = "_blank";
+            if (depth < MAX_MD_INLINE_DEPTH) {
+              inline(label, anchor, depth + 1);
+            } else {
+              anchor.textContent = label;
+            }
             into.appendChild(anchor);
             const spoofedHost = detectSpoofedLinkHost(label, parsed);
             if (spoofedHost) {
@@ -537,6 +991,91 @@ function inline(source, into) {
       i += 1;
       continue;
     }
+
+    // Safe http(s) autolinks <https://...>
+    if (ch === "<" && !noCloseAngle) {
+      const closeAngle = source.indexOf(">", i + 1);
+      if (closeAngle === -1) {
+        noCloseAngle = true;
+      } else if (closeAngle > i + 1) {
+        const candidate = source.slice(i + 1, closeAngle);
+        const parsed = parseSafeHttpUrl(candidate);
+        if (parsed && !/\s/.test(candidate)) {
+          flushPlain(i);
+          const anchor = el("a", null, candidate);
+          anchor.href = parsed.href;
+          anchor.rel = "noopener noreferrer nofollow";
+          anchor.target = "_blank";
+          into.appendChild(anchor);
+          i = closeAngle + 1;
+          plainStart = i;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // Strikethrough ~~...~~
+    if (
+      depth < MAX_MD_INLINE_DEPTH &&
+      ch === "~" &&
+      source[i + 1] === "~" &&
+      source[i + 2] &&
+      !/\s/.test(source[i + 2]) &&
+      !noDelim.has("~~")
+    ) {
+      const close = findInlineClose(source, i + 2, "~~", false, noBacktickRun);
+      if (close !== -1) {
+        flushPlain(i);
+        const del = el("del");
+        inline(source.slice(i + 2, close), del, depth + 1);
+        into.appendChild(del);
+        i = close + 2;
+        plainStart = i;
+        continue;
+      }
+      noDelim.add("~~");
+    }
+
+    // Emphasis: *** / ** / * and ___ / __ / _ (with intraword guard for underscores)
+    if (depth < MAX_MD_INLINE_DEPTH && (ch === "*" || ch === "_")) {
+      const isUnderscore = ch === "_";
+      const prev = source[i - 1];
+      if (!isUnderscore || !isWordChar(prev)) {
+        let run = 1;
+        while (run < 3 && source[i + run] === ch) run += 1;
+        const next = source[i + run];
+        const delim = ch.repeat(run);
+        if (next && !/\s/.test(next) && !noDelim.has(delim)) {
+          const close = findInlineClose(source, i + run, delim, isUnderscore, noBacktickRun);
+          if (close !== -1) {
+            flushPlain(i);
+            const inner = source.slice(i + run, close);
+            if (run === 3) {
+              const strong = el("strong");
+              const em = el("em");
+              inline(inner, em, depth + 1);
+              strong.appendChild(em);
+              into.appendChild(strong);
+            } else if (run === 2) {
+              const strong = el("strong");
+              inline(inner, strong, depth + 1);
+              into.appendChild(strong);
+            } else {
+              const em = el("em");
+              inline(inner, em, depth + 1);
+              into.appendChild(em);
+            }
+            i = close + run;
+            plainStart = i;
+            continue;
+          }
+          noDelim.add(delim);
+        }
+      }
+    }
+
     i += 1;
   }
   flushPlain(source.length);
@@ -1131,6 +1670,11 @@ function dropView() {
   summary.appendChild(el("span", null, `generation ${drop.generation}`));
   summary.appendChild(el("span", null, `${remaining(drop.expiry)} left`));
   summary.appendChild(el("span", null, drop.rights));
+  if (extensionClient) {
+    summary.appendChild(el("span", null, drop.witnessedGeneration
+      ? `witnessed generation ${drop.witnessedGeneration}` : "awaiting witness quorum"));
+    if (drop.witnessError) summary.appendChild(el("span", "warn", "Write saved. Witness sync needs attention."));
+  }
   heading.appendChild(summary);
   head.appendChild(heading);
 
@@ -1438,7 +1982,7 @@ function shelfView() {
 
 function shelfEntry(entry) {
   const row = el("div", "shelf-row");
-  const href = `${location.origin}/#${entry.link}`;
+  const href = `${serviceOrigin}/#${entry.link}`;
   const locator = el("button", "scope shelf-link", entry.scope.slice(0, 10));
   locator.type = "button";
   locator.title = entry.scope;
@@ -1535,6 +2079,14 @@ function securitySheet(drop) {
       rows.appendChild(node);
     }
     body.appendChild(rows);
+    if (extensionClient && drop.tier === "control") {
+      if (drop.witnessError) note(body, drop.witnessError, "warn");
+      button(body, "[ sync witnesses ]", () => guard(async () => {
+        const reply = await runOp("witness", {link: drop.link});
+        adopt(reply.drop);
+        securitySheet(reply.drop);
+      }));
+    }
     note(body, drop.security.honesty, "warn security-honesty");
   }, "warn");
 }
@@ -1555,6 +2107,9 @@ function licenseSheet() {
       "warn",
     );
     const buttons = el("div", "buttons");
+    const source = el("a", "action", "Download corresponding source");
+    source.href = new URL("/source.zip", engine.origin).href;
+    buttons.appendChild(source);
     button(buttons, "[ close ]", closeSheet);
     body.appendChild(buttons);
   });
@@ -2347,7 +2902,7 @@ function genericHonestySheet() {
     for (const [label, value, detail] of [
       ["content", "encrypted in this browser", "The service receives ciphertext, not file plaintext."],
       ["metadata", "visible to the service", "Connection timing and padded object sizes remain visible."],
-      ["client", "trusted on every load", "This origin supplies the code that handles capability keys."],
+      extensionClient ? ["client", "installed extension", "Your browser loads the installed client package."] : ["client", "trusted on every load", "This origin supplies the code that handles capability keys."],
     ]) {
       const row = el("div", "row");
       row.appendChild(el("span", "row-label", label));
@@ -2370,7 +2925,7 @@ function takeFragment() {
   const raw = location.hash.replace(/^#/, "");
   if (!raw.startsWith(FRAGMENT_PREFIX)) return null;
   history.replaceState(null, "", `${location.pathname}#/drop`);
-  return `${location.origin}/#${raw}`;
+  return `${serviceOrigin}/#${raw}`;
 }
 
 function route() {
@@ -2385,6 +2940,13 @@ function route() {
 }
 
 async function boot() {
+  if (extensionClient && (!serviceOrigin || !localStorage.getItem("witnessOperators"))) {
+    location.replace("connect.html");
+    return;
+  }
+  if (extensionClient) {
+    byId("client-origin").textContent = "installed extension";
+  }
   let initial;
   try {
     initial = await engine.init();
@@ -2395,7 +2957,7 @@ async function boot() {
     return;
   }
 
-  byId("honesty-text").textContent = initial.honesty ?? "";
+  byId("honesty-text").textContent = extensionClient ? "Your installed extension handles capability keys. The service receives encrypted content." : initial.honesty ?? "";
   state.identity = initial.identity;
   state.shelf = initial.shelf;
 

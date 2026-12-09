@@ -34,6 +34,8 @@ pub enum ClientIntegrity {
     /// in particular is *not* an origin-independent root of trust (`R-CLIENT-03`,
     /// §5.2.4): the worker's own update fetch does not route through the worker.
     BrowserOrigin,
+    /// An installed browser extension whose signing provenance is checked externally.
+    InstalledExtension,
     /// An installed, signed bundle.
     ///
     /// Better code integrity where the platform supports it, and platform-
@@ -54,6 +56,9 @@ impl ClientIntegrity {
             Self::BrowserOrigin => {
                 "the application origin serves this code on every load and is trusted to do so; \
                  an origin that is compelled or compromised can serve code that exports your keys"
+            }
+            Self::InstalledExtension => {
+                "this client runs from the installed extension package; verify its signer and release contents independently"
             }
             Self::SignedBundle => {
                 "an installed signed bundle; better code integrity where the platform supports \
@@ -168,8 +173,8 @@ impl WitnessState {
                  one operator can still withhold service or equivocate until gossip exposes it"
             }
             Self::IndependentQuorum { .. } => {
-                "independent witness quorum: rollback or split views require compromising the \
-                 configured threshold; disagreement or outage is shown as a failure, not success"
+                "the pinned logs include this manifest. Retained checkpoints detect rollback; \
+                 comparing signed roots across devices can expose disagreement between witness views"
             }
         }
     }
@@ -252,6 +257,7 @@ impl SecurityState {
                 label: "client",
                 value: match self.client_integrity {
                     ClientIntegrity::BrowserOrigin => "served by the application origin".into(),
+                    ClientIntegrity::InstalledExtension => "installed browser extension".into(),
                     ClientIntegrity::SignedBundle => "installed signed bundle".into(),
                     ClientIntegrity::NativeUnverified => {
                         "native client; provenance unverified".into()
@@ -328,6 +334,9 @@ impl SecurityState {
     /// that no amount of cryptography repairs.
     pub const fn honesty_statement(&self) -> &'static str {
         match self.client_integrity {
+            ClientIntegrity::InstalledExtension => {
+                "The installed extension supplies the client code. Verify its publisher and release contents. The storage service sees connection times, object sizes, and shared Drop anchors. Recipients can retain copies."
+            }
             ClientIntegrity::SignedNative => {
                 "This client is a signed binary you can verify. The service still sees when you \
                  connect, how large your objects are, and which ciphertexts share a Drop anchor; \

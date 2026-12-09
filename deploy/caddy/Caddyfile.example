@@ -8,7 +8,6 @@
 #   - Preserve fubixd's CSP, COEP, COOP, CORP, Referrer-Policy, and HSTS headers.
 
 {
-	auto_https on
 	servers {
 		protocols h1 h2
 		timeouts {
@@ -35,6 +34,9 @@ drop.example {
 	reverse_proxy 127.0.0.1:8788 {
 		flush_interval -1
 		header_up -X-Forwarded-For
+		header_down Strict-Transport-Security "max-age=63072000"
+		# Add HTTPS upgrading only to the onion backend's shell CSP.
+		header_down Content-Security-Policy "worker-src 'self'; require-trusted-types-for" "worker-src 'self'; upgrade-insecure-requests; require-trusted-types-for"
 		header_up -X-Real-IP
 	}
 }

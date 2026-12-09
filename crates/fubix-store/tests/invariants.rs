@@ -660,6 +660,19 @@ async fn create_head(
     now: Timestamp,
     nonce: u8,
 ) -> Outcome {
+    store
+        .create(head_command(locator, owner, expiry, now, nonce))
+        .await
+        .unwrap()
+}
+
+fn head_command(
+    locator: Locator,
+    owner: &SigningKey,
+    expiry: Timestamp,
+    now: Timestamp,
+    nonce: u8,
+) -> CreateCommand {
     let authorities = vec![authority(
         ROOT_GRANT_ID,
         owner,
@@ -691,30 +704,27 @@ async fn create_head(
         owner,
     ));
     let body = sealed.to_canonical();
-    store
-        .create(CreateCommand {
+    CreateCommand {
+        locator,
+        kind: ObjectKind::Head,
+        payload: body.clone(),
+        // The root grant is written to last as long as the Drop possibly
+        // can; the Drop's own expiry is what actually bounds it.
+        authorities: authorities.clone(),
+        request: request_with_authorities(
+            owner,
+            Operation::Create,
             locator,
-            kind: ObjectKind::Head,
-            payload: body.clone(),
-            // The root grant is written to last as long as the Drop possibly
-            // can; the Drop's own expiry is what actually bounds it.
-            authorities: authorities.clone(),
-            request: request_with_authorities(
-                owner,
-                Operation::Create,
-                locator,
-                0,
-                nonce,
-                expiry,
-                ROOT_GRANT_ID,
-                &body,
-                Some(&authorities),
-            ),
-            now,
-            control_anchor: None,
-        })
-        .await
-        .unwrap()
+            0,
+            nonce,
+            expiry,
+            ROOT_GRANT_ID,
+            &body,
+            Some(&authorities),
+        ),
+        now,
+        control_anchor: None,
+    }
 }
 
 #[tokio::test]
@@ -3129,4 +3139,46 @@ fn a_killed_process_loses_nothing_it_reported_durable() {
             "the store was inconsistent after a crash: {report:?}"
         );
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn caps_hold_across_shards_and_reopen() {
+    let owner = key(1);
+    let expiry = at(Duration::from_days(10));
+    let command = |index| head_command(Locator::from_bytes([index; 32]), &owner, expiry, T0, index);
+    let size = command(0).payload.len() as u64;
+    for (objects, bytes) in [(Some(3), None), (None, Some(size * 3))] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = StoreConfig::new(directory.path());
+        config.shards = 4;
+        config.max_total_objects = objects;
+        config.max_total_bytes = bytes;
+        let store = Arc::new(Store::open(&config).unwrap());
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..24 {
+            let store = store.clone();
+            let command = command(index);
+            tasks.spawn(async move { store.create(command).await });
+        }
+        let mut accepted = 0;
+        while let Some(result) = tasks.join_next().await {
+            match result.unwrap() {
+                Ok(outcome) => {
+                    assert!(outcome.is_accepted());
+                    accepted += 1;
+                }
+                Err(fubix_store::StoreError::StorageFull) => (),
+                Err(error) => panic!("unexpected failure: {error}"),
+            }
+        }
+        assert_eq!(accepted, 3);
+        drop(store);
+        let reopened = Store::open(&config).unwrap();
+        assert_eq!(reopened.usage().live_objects, 3);
+        assert_eq!(reopened.usage().live_bytes, size * 3);
+        assert!(matches!(
+            reopened.create(command(30)).await,
+            Err(fubix_store::StoreError::StorageFull)
+        ));
+    }
 }

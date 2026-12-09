@@ -15,52 +15,7 @@ pub const ENDPOINT_LIVEZ: &str = "/livez";
 /// Readiness probe.
 pub const ENDPOINT_READYZ: &str = "/readyz";
 
-/// Request to append one opaque Head manifest commitment to the witness log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubmitRequest {
-    /// Generation of the signed aggregate Head manifest.
-    pub manifest_generation: u64,
-    /// Commitment digest of the signed aggregate Head manifest.
-    pub manifest_digest: Digest,
-    /// Optional prior tree size pinned by the caller; when present, the witness
-    /// returns a consistency proof from `prior_tree_size` to the new tree head.
-    pub prior_tree_size: Option<u64>,
-}
-
-impl Encode for SubmitRequest {
-    fn encode(&self, writer: &mut Writer) {
-        let mut map = writer.map(3);
-        map.key(1).uint(self.manifest_generation);
-        self.manifest_digest.encode(map.key(2));
-        match self.prior_tree_size {
-            None => map.key(3).null(),
-            Some(size) => {
-                map.key(3).uint(size);
-            }
-        }
-        map.finish();
-    }
-}
-
-impl Decode for SubmitRequest {
-    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
-        let mut map = reader.map()?;
-        let manifest_generation = map.key(1)?.uint()?;
-        let manifest_digest = Digest::decode(map.key(2)?)?;
-        let prior_tree_size = map.key(3)?.option(Reader::uint)?;
-        map.end()?;
-        if manifest_generation == 0 {
-            return Err(codec::CodecError::Invalid(
-                "manifest_generation must be non-zero",
-            ));
-        }
-        Ok(Self {
-            manifest_generation,
-            manifest_digest,
-            prior_tree_size,
-        })
-    }
-}
+pub use fubix_proto::witness::SubmitRequest;
 
 /// Request for a consistency proof from `old_size` to the witness's latest head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

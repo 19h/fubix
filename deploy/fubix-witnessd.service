@@ -13,6 +13,7 @@ TimeoutStopSec=20s
 
 # Operate under a completely separate account and host/trust domain from fubixd.
 DynamicUser=yes
+LoadCredential=witness.key:/etc/fubix-witness/witness.key
 StateDirectory=fubix-witness
 StateDirectoryMode=0700
 ConfigurationDirectory=fubix-witness

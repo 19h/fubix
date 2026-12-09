@@ -1,7 +1,7 @@
 # fubix
 
 fubix is a capability-addressed encrypted Drop service implementing protocol
-v10.2 (`0.10.0`). Protocol v10 integrates the v9/v10 adversarial reviews and is
+v10.2 (`0.10.1`). Protocol v10 integrates the v9/v10 adversarial reviews and is
 wire, link, ciphertext, cryptographic-domain, endpoint, local-state, and
 populated-store incompatible with every pre-v10 version.
 
@@ -95,6 +95,7 @@ never by relabelling a Control Link.
 | `crates/fubix-witness` | Standalone append-only `redb`-backed Merkle consistency witness daemon (`fubix-witnessd`) implementing RFC 9162 inclusion and consistency proofs. |
 | `crates/fubix-cli` | Native CLI client (`fubix`) with config file, `--json`, binary extract/output, nested delegation, Shelf backup/recovery, and `fubix witness` commands. |
 | `crates/fubix-web`, `web/` | The same Rust client compiled to WebAssembly (`fubix_web.wasm`), hosted off-thread in `web/worker.js` with a zero-dependency same-origin browser shell. |
+| `extension/` | Installed Firefox and Chrome clients with locally configured service and witness origins. The release manifest covers each browser ZIP. |
 | `fuzz/` | Standalone `cargo-fuzz` harness package (`wire_decode`, `object_decode`, `crypto_envelopes`). |
 | `deploy/` | Rootless `Containerfile`, hardened systemd units (`fubixd.service`, `fubix-witnessd.service`), production config, Caddy/nginx/Tor examples, and Prometheus alert rules. |
 | `docs/operations/` | Day-2 operations [RUNBOOK.md](docs/operations/RUNBOOK.md), [RELEASE-CEREMONY.md](docs/operations/RELEASE-CEREMONY.md), and [PROTOCOL-v11-ROADMAP.md](docs/PROTOCOL-v11-ROADMAP.md). |
@@ -128,7 +129,7 @@ FUBIX_SOURCE_REPOSITORY="$(git config --get remote.origin.url)" \
 The WebAssembly verifier compares two fresh locked builds with the checked-in
 engine using a digest-pinned Linux/amd64 Rust builder in Docker at a fixed source
 path. After an intentional browser engine change, `./scripts/verify-web-build.sh --update`
-replaces the checked-in bytes only after the two builds agree. `build-web.sh --locked`
+replaces the checked-in bytes only after the two builds agree. `build-web.sh`
 remains a local development build; its bytes may differ across hosts. The browser
 runner starts a loopback service with temporary databases and a temporary Chromium
 profile. The SHA-pinned CI workflow generates CycloneDX SBOMs, attests the
@@ -141,7 +142,8 @@ TLA+, and ProVerif models, and exercises offline release-policy regressions.
 - independently published matching rebuild evidence and offline multi-operator release-key custody;
 - two independently operated `fubix-witnessd` deployments and out-of-band distribution of their trust pins;
 - independently published TLC and ProVerif runs over the supplied models (bounded local runs are included);
-- deployment-specific TLS/reverse-proxy, logging, backup/retention, and incident policy review;
+- browser-store signing, publisher identity verification, and comparison of the delivered packages with the signed release;
+- deployment-specific capacity measurements, TLS and onion ingress, no-backup configuration, monitoring and incident drills;
 - live Tor/onion/OHTTP or separated-operator hosting infrastructure;
 - privacy-preserving paid admission (e.g., Privacy Pass), if required for public clearnet deployments.
 

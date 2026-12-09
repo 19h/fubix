@@ -148,6 +148,41 @@ function callDurable(op, body = null) {
   });
 }
 
+let serviceOrigin = self.location.origin;
+const witnessUrls = new Map();
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+async function readFrame(response) {
+  if (!response.body) throw new Error("missing response body");
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES) {
+      throw new Error("oversized response");
+    }
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) throw new Error("oversized response");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel();
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
 async function performHttpRequest(path, body, signal) {
   const timeout = typeof AbortSignal.timeout === "function"
     ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
@@ -159,7 +194,12 @@ async function performHttpRequest(path, body, signal) {
     combined = timeout;
   }
   try {
-    const response = await fetch(path, {
+    let url = witnessUrls.get(path);
+    if (!url) {
+      url = new URL(path, serviceOrigin);
+      if (url.origin !== serviceOrigin || !url.pathname.startsWith("/v10/")) throw new Error("invalid API destination");
+    }
+    const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
       body,
@@ -170,7 +210,7 @@ async function performHttpRequest(path, body, signal) {
       signal: combined,
     });
     if (!response.ok) return { status: response.status, body: new Uint8Array(0) };
-    return { status: 1, body: new Uint8Array(await response.arrayBuffer()) };
+    return { status: 1, body: await readFrame(response) };
   } catch {
     return { status: 2, body: new Uint8Array(0) };
   }
@@ -232,6 +272,8 @@ function startOperation(op, args) {
       if (handle === 0) wasm.fubix_doc_free(doc);
       return handle;
     }
+    case "witness":
+      return withText(args.link, (p, n) => wasm.fubix_op_witness(engineHandle, p, n) >>> 0, true);
     case "open":
       return withText(
         args.link,
@@ -334,6 +376,7 @@ async function runOperation({ nowSecs, op, args, requireLease = true }) {
 async function handleCall(method, params) {
   switch (method) {
     case "init": {
+      serviceOrigin = params.origin;
       if (!wasm) await instantiateWasm();
       if (engineHandle !== 0) {
         wasm.fubix_engine_free(engineHandle);
@@ -345,6 +388,26 @@ async function handleCall(method, params) {
       if (engineHandle === 0) {
         const message = takeText(wasm.fubix_take_error()) ?? "the engine would not start";
         throw new Error(message);
+      }
+      witnessUrls.clear();
+      if (["chrome-extension:", "moz-extension:"].includes(self.location.protocol)) {
+        const operators = params.witnessOperators;
+        if (!Array.isArray(operators) || operators.length !== 2) throw new Error("Two witness pins required.");
+        const hosts = new Set([new URL(serviceOrigin).hostname]);
+        const keys = [];
+        for (const {origin, pubkey} of operators) {
+          const endpoint = new URL(origin);
+          if (endpoint.protocol !== "https:" || endpoint.origin !== origin || hosts.has(endpoint.hostname) ||
+              !/^[0-9a-f]{64}$/.test(pubkey)) throw new Error("Invalid witness configuration.");
+          hosts.add(endpoint.hostname);
+          witnessUrls.set("fubix-witness:" + pubkey, new URL("/v10/witness/submit", origin));
+          witnessUrls.set("fubix-witness-range:" + pubkey, new URL("/v10/witness/range", origin));
+          keys.push(...pubkey.match(/../g).map(pair => parseInt(pair, 16)));
+        }
+        if (witnessUrls.size !== 4 || !withBytes(Uint8Array.from(keys),
+            (p, n) => wasm.fubix_set_witnesses(engineHandle, p, n))) throw new Error("Invalid witness pins.");
+      } else if (serviceOrigin !== self.location.origin) {
+        throw new Error("Unexpected service origin.");
       }
       const honesty = takeJson(wasm.fubix_honesty_statement());
       const identity = takeJson(wasm.fubix_identity_json(engineHandle));

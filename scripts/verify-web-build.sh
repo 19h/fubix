@@ -23,7 +23,7 @@ for build in first second; do
       rustup target add --toolchain 1.90.0 wasm32-unknown-unknown
       cd /usr/src/fubix
       CARGO_TARGET_DIR=/tmp/fubix-target CARGO_INCREMENTAL=0 \
-        FUBIX_REPRO_FLAGS="" bash scripts/build-web.sh --locked
+        FUBIX_REPRO_FLAGS="" bash scripts/build-web.sh
     '
 done
 cmp "$scratch/first.wasm" "$scratch/second.wasm"

@@ -40,6 +40,7 @@ export FUBIX_BUILD_WORKFLOW_SHA256
 FUBIX_BUILD_WORKFLOW_SHA256="$(python3 -c 'import hashlib, pathlib; print(hashlib.sha256(pathlib.Path(".github/workflows/security.yml").read_bytes()).hexdigest())')"
 
 mkdir -p "$output/web"
+./scripts/export-source.sh --zip "$output/web/source.zip"
 target_root="${CARGO_TARGET_DIR:-$root/target}"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 export CARGO_INCREMENTAL=0
@@ -53,7 +54,7 @@ export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=${root}=/usr/src/fubix -ffile-p
 export FUBIX_REPRO_FLAGS="$native_flags"
 export RUSTFLAGS="$native_flags"
 
-cargo build --locked --release -p fubix-cli -p fubix-server
+cargo build --locked --release -p fubix-cli -p fubix-server -p fubix-witness
 if [[ "${FUBIX_SKIP_DOCKER_WEB_VERIFY:-0}" == "1" ]]; then
   FUBIX_REPRO_FLAGS="" \
     FUBIX_WEB_OUTPUT="$output/web/fubix_web.wasm" \
@@ -63,15 +64,18 @@ else
   cp web/fubix_web.wasm "$output/web/fubix_web.wasm"
 fi
 
+cp "$target_root/release/fubix-witnessd" "$output/fubix-witnessd"
 cp "$target_root/release/fubix" "$output/fubix"
 cp "$target_root/release/fubixd" "$output/fubixd"
 if [[ "$(uname -s)" == Darwin ]]; then
-  python3 scripts/normalize-macho.py "$output/fubix" "$output/fubixd"
+  python3 scripts/normalize-macho.py "$output/fubix-witnessd" "$output/fubix" "$output/fubixd"
 fi
 for asset in app.css app.js favicon.svg index.html storage.js worker.js; do
   cp "web/$asset" "$output/web/$asset"
 done
 cp release/security-headers.txt "$output/web/security-headers.txt"
+
+python3 scripts/package-extensions.py "$output"
 
 export FUBIX_PACKAGE_VERSION
 FUBIX_PACKAGE_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
@@ -88,4 +92,5 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   } >> "$GITHUB_ENV"
 fi
 
+python3 scripts/release-sboms.py "$output"
 ./scripts/write-release-manifest.py "$output"

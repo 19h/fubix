@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Open fubix</title><link rel="stylesheet" href="app.css"></head>
+<body><main><h1>Open fubix</h1>
+<form id="connect"><label>Service HTTPS address or capability link
+<input id="address" type="password" autocomplete="off" required autofocus></label>
+<p>Enter the HTTPS origins and Ed25519 public keys obtained directly from two independent witness operators.</p>
+<fieldset><legend>First witness</legend>
+<label>HTTPS origin <input id="origin0" type="url" required></label>
+<label>Public key <input id="key0" pattern="[a-fA-F0-9]{64}" required></label></fieldset>
+<fieldset><legend>Second witness</legend>
+<label>HTTPS origin <input id="origin1" type="url" required></label>
+<label>Public key <input id="key1" pattern="[a-fA-F0-9]{64}" required></label></fieldset>
+<p>Documents are encrypted locally and sent to the service. Witnesses receive manifest commitments and see your connection. Capability links and recovery keys stay in the client.</p>
+<button>Open locally</button></form>
+<p id="message" role="status"></p></main><script type="module" src="connect.js"></script></body></html>

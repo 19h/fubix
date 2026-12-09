@@ -221,6 +221,7 @@ fn apply_shell_response_headers(
 fn content_type(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
     Some(match extension.as_bytes() {
+        b"zip" if path == Path::new("source.zip") => "application/zip",
         b"html" => "text/html; charset=utf-8",
         b"css" => "text/css; charset=utf-8",
         b"js" => "text/javascript; charset=utf-8",

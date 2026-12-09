@@ -20,7 +20,6 @@ clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "time"] }
 thiserror.workspace = true
 zeroize.workspace = true
-humantime.workspace = true
 rpassword.workspace = true
 dirs.workspace = true
 serde.workspace = true

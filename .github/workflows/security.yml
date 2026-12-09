@@ -97,17 +97,8 @@ jobs:
         run: |
           ./scripts/stage-release.sh dist
 
-      - name: Generate reproducible CycloneDX SBOMs and re-verify release tree
-        run: |
-          cargo cyclonedx --manifest-path Cargo.toml --format json --spec-version 1.5 --target x86_64-unknown-linux-gnu --all-features --describe binaries -q
-          mv crates/fubix-cli/fubix_bin.cdx.json dist/fubix-cli-sbom.json
-          mv crates/fubix-server/fubixd_bin.cdx.json dist/fubix-server-sbom.json
-          find crates -maxdepth 2 -type f -name '*.cdx.json' -delete
-          cargo cyclonedx --manifest-path Cargo.toml --format json --spec-version 1.5 --target wasm32-unknown-unknown --all-features --describe binaries -q
-          mv crates/fubix-web/fubix_web_cdylib-rlib.cdx.json dist/fubix-web-sbom.json
-          find crates -maxdepth 2 -type f -name '*.cdx.json' -delete
-          ./scripts/write-release-manifest.py dist
-          ./scripts/verify-release.py dist
+      - name: Verify the complete release
+        run: ./scripts/verify-release.py dist
 
       - name: Run live end-to-end browser tests against staged server
         run: |
@@ -145,6 +136,13 @@ jobs:
           subject-path: dist/fubixd
           sbom-path: dist/fubix-server-sbom.json
 
+      - name: Attest witness SBOM
+        if: github.event_name == 'push'
+        uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4.2.0
+        with:
+          subject-path: dist/fubix-witnessd
+          sbom-path: dist/fubix-witness-sbom.json
+
       - name: Attest browser engine SBOM
         if: github.event_name == 'push'
         uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4.2.0
@@ -164,6 +162,19 @@ jobs:
           name: fubix-v10-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+
+  parser-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          rustup toolchain install nightly-2026-08-11 --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+          for target in wire_decode object_decode crypto_envelopes; do
+            cargo +nightly-2026-08-11 fuzz run "$target" -- -runs=1000
+          done
+          git diff --exit-code -- fuzz/Cargo.lock
 
   cross-platform-test:
     name: test (${{ matrix.os }})
@@ -211,6 +222,9 @@ jobs:
           echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
           echo "FUBIX_SOURCE_REVISION=${GITHUB_SHA}" >> "$GITHUB_ENV"
 
+      - name: Install release SBOM generator
+        run: cargo install cargo-cyclonedx --version 0.5.9 --locked
+
       - name: Build in isolated target and CARGO_HOME directories
         working-directory: build-${{ matrix.builder }}
         run: |
@@ -230,7 +244,7 @@ jobs:
           if-no-files-found: error
 
   compare-independent-rebuilds:
-    needs: independent-rebuild
+    needs: [independent-rebuild, verify-build-and-attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -249,8 +263,15 @@ jobs:
           name: fubix-v10-rebuild-two
           path: rebuilds/two
 
+      - name: Download candidate
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: fubix-v10-${{ github.sha }}
+          path: candidate
+
       - name: Require byte-identical complete release trees
         run: |
           ./scripts/verify-release.py rebuilds/one
           ./scripts/verify-release.py rebuilds/two
           diff -r --no-dereference rebuilds/one rebuilds/two
+          diff -r --no-dereference candidate rebuilds/one

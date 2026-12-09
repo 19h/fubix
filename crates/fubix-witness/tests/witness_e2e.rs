@@ -195,3 +195,48 @@ async fn two_independent_witnesses_satisfy_hardened_quorum_and_survive_restart()
     .await;
     assert_eq!(bad_range, StatusCode::BAD_REQUEST);
 }
+
+#[test]
+fn indexed_proofs_match_reference_through_restart_and_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("witness.redb");
+    let mut store = WitnessStore::open_bounded(&path, None, 41).unwrap();
+    let mut reference = MerkleLog::new();
+    for generation in 1u8..=41 {
+        let manifest = Digest::from_bytes([generation; 32]);
+        let now = Timestamp::from_secs(u64::from(generation));
+        let index = reference.append(&WitnessCheckpoint::leaf_bytes(
+            u64::from(generation),
+            manifest,
+        ));
+        let receipt = store
+            .submit(u64::from(generation), manifest, Some(index), now)
+            .unwrap();
+        assert_eq!(receipt.tree_head.root, reference.root());
+        assert_eq!(
+            receipt.inclusion_proof,
+            reference.inclusion_proof(index).unwrap()
+        );
+        for old in 0..=reference.len() {
+            assert_eq!(
+                store.consistency(old, now).unwrap().proof,
+                reference.consistency_proof(old).unwrap()
+            );
+        }
+        if generation == 19 {
+            drop(store);
+            store = WitnessStore::open_bounded(&path, None, 41).unwrap();
+            assert_eq!(store.ready_size().unwrap(), 19);
+        }
+    }
+    assert!(matches!(
+        store.ready_size(),
+        Err(fubix_witness::store::WitnessError::Full)
+    ));
+    assert!(
+        store
+            .submit(42, Digest::default(), None, Timestamp::EPOCH)
+            .is_err()
+    );
+    assert_eq!(store.tree_size(), 41);
+}

@@ -28,7 +28,7 @@ revision="$(git rev-parse --verify HEAD)"
 # top-level data directory is not silently promoted into a source release.
 allow=(
   .cargo .github .gitattributes .gitignore CHANGELOG.md CONTRIBUTING.md Cargo.lock Cargo.toml
-  LICENSE README.md SECURITY.md crates deny.toml deploy docs formal fuzz
+  LICENSE README.md SECURITY.md crates deny.toml deploy docs extension formal fuzz
   release rust-toolchain.toml scripts web
 )
 selected=()
@@ -89,7 +89,7 @@ with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".fubix-source-", suf
     subprocess.run(
         ["git", "-c", "core.attributesFile=/dev/null", "archive", "--format=zip",
          "--prefix=fubix/", sys.argv[2], "--", *sys.argv[3:]],
-        stdout=archive, check=True,
+        stdout=archive, check=True, env={**os.environ, "TZ": "UTC"},
     )
     with zipfile.ZipFile(archive.name) as completed:
         if completed.testzip() is not None:

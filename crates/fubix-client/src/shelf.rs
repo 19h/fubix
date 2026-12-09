@@ -313,7 +313,12 @@ impl Shelf {
             .get(&scope)
             .and_then(|entry| entry.checkpoint.as_ref())
         {
-            Self::verify_checkpoint_floor(&observation.head, observation.manifest, previous)?;
+            Self::verify_floor_with_ranges(
+                &observation.head,
+                observation.manifest,
+                previous,
+                &observation.verified_ranges,
+            )?;
             observation.authenticates_checkpoint(previous)?;
         }
         self.record_verified(
@@ -390,6 +395,18 @@ impl Shelf {
         manifest: Digest,
         previous: &Checkpoint,
     ) -> Result<()> {
+        Self::verify_floor_with_ranges(head, manifest, previous, &[])
+    }
+
+    pub(crate) fn verify_floor_with_ranges(
+        head: &HeadState,
+        manifest: Digest,
+        previous: &Checkpoint,
+        verified: &[(
+            fubix_proto::witness::SignedTreeHead,
+            fubix_proto::witness::SignedTreeHead,
+        )],
+    ) -> Result<()> {
         if head.absolute_max_expiry != previous.absolute_max_expiry {
             return Err(ClientError::Tampered);
         }
@@ -422,6 +439,16 @@ impl Shelf {
                     "the service removed a previously pinned witness operator".into(),
                 ));
             };
+            if (receipt.tree_head == *prior_tree_head
+                || verified.contains(&(*prior_tree_head, receipt.tree_head)))
+                && receipt.verifies_target(
+                    receipt.manifest_generation,
+                    anchor,
+                    prior_tree_head.witness,
+                )
+            {
+                continue;
+            }
             if !receipt.verify_for(
                 receipt.manifest_generation,
                 anchor,

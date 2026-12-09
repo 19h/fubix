@@ -541,3 +541,97 @@ async fn end_to_end_nested_delegation_status_and_revoke_workflow() {
 
     handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_witnesses_advance_after_writes_and_retry_is_idempotent() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    let (origin, _server_dir, server) = start_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = String::new();
+    let mut operators = Vec::new();
+    for index in 0..2 {
+        let path = dir.path().join(format!("log-{index}"));
+        let store = Arc::new(fubix_witness::store::WitnessStore::open(&path, None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = data_encoding::HEXLOWER.encode(&store.verifying_key().to_bytes());
+        writeln!(
+            config,
+            "[[witnesses]]\nurl = \"http://{addr}\"\npubkey = \"{key}\""
+        )
+        .unwrap();
+        let app = fubix_witness::server::router(store.clone(), 4);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        operators.push((store, task));
+    }
+    let file = dir.path().join("client.toml");
+    std::fs::write(&file, config).unwrap();
+    let key = dir.path().join("private/key");
+    let state = dir.path().join("private/state.redb");
+    let cli = |args: &[&str]| {
+        let mut flags = vec!["--config", file.to_str().unwrap(), "--json"];
+        flags.extend_from_slice(args);
+        let output = run_cli(&origin, &key, &state, &flags);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    cli(&["init", "--unsafe-plaintext"]);
+    let document = dir.path().join("document");
+    std::fs::write(&document, "original").unwrap();
+    let created = cli(&["new", document.to_str().unwrap()]);
+    let result: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let link = result["link"].as_str().unwrap();
+    let status =
+        || -> serde_json::Value { serde_json::from_slice(&cli(&["status", link]).stdout).unwrap() };
+    let offline_state = dir.path().join("private/offline.redb");
+    let offline_reader = || {
+        let output = run_cli(
+            &origin,
+            &key,
+            &offline_state,
+            &["--config", file.to_str().unwrap(), "--json", "status", link],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(offline_reader()["witnessed_generation"], 2);
+    let initial = status();
+    assert_eq!(
+        initial["witnessed_generation"],
+        2,
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert_eq!(initial["generation"], 3);
+    cli(&["witness", "sync", link]);
+    assert!(operators.iter().all(|(store, _)| store.tree_size() == 1));
+    std::fs::write(&document, "new content").unwrap();
+    let edit = cli(&["edit", link, document.to_str().unwrap()]);
+    assert_eq!(
+        status()["witnessed_generation"],
+        4,
+        "{}",
+        String::from_utf8_lossy(&edit.stderr)
+    );
+    std::fs::write(&document, "second edit while reader is offline").unwrap();
+    cli(&["edit", link, document.to_str().unwrap()]);
+    assert_eq!(offline_reader()["witnessed_generation"], 6);
+    operators[1].1.abort();
+    std::fs::write(&document, "write during outage").unwrap();
+    let edit = cli(&["edit", link, document.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&edit.stderr).contains("Write saved"));
+    let pending = status();
+    assert_eq!(pending["generation"], 8);
+    assert_eq!(pending["witnessed_generation"], 6);
+    operators[0].1.abort();
+    server.abort();
+}

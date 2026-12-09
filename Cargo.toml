@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-or-later"
@@ -22,11 +22,11 @@ authors = ["fubix contributors"]
 # persisted state are deliberately rejected rather than silently reinterpreted.
 
 [workspace.dependencies]
-fubix-proto = { path = "crates/fubix-proto", version = "0.10.0" }
-fubix-store = { path = "crates/fubix-store", version = "0.10.0" }
-fubix-client = { path = "crates/fubix-client", version = "0.10.0" }
-fubix-server = { path = "crates/fubix-server", version = "0.10.0" }
-fubix-witness = { path = "crates/fubix-witness", version = "0.10.0" }
+fubix-proto = { path = "crates/fubix-proto", version = "0.10.1" }
+fubix-store = { path = "crates/fubix-store", version = "0.10.1" }
+fubix-client = { path = "crates/fubix-client", version = "0.10.1" }
+fubix-server = { path = "crates/fubix-server", version = "0.10.1" }
+fubix-witness = { path = "crates/fubix-witness", version = "0.10.1" }
 
 # --- cryptography -----------------------------------------------------------
 blake3 = { version = "1.8", default-features = false, features = ["std", "zeroize"] }
@@ -77,7 +77,6 @@ serde = { version = "1.0", default-features = false, features = ["std", "derive"
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 toml = { version = "1.1", default-features = false, features = ["parse", "display", "serde"] }
 clap = { version = "4.6", default-features = false }
-humantime = "2.4"
 rpassword = "7.5"
 dirs = "6.0"
 libc = "0.2"

@@ -30,12 +30,18 @@ const WITNESS_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 #[derive(Debug, Clone)]
 pub struct WitnessApp {
     store: Arc<WitnessStore>,
+    workers: Arc<tokio::sync::Semaphore>,
 }
 
 impl WitnessApp {
     /// Creates application state backed by `store`.
-    pub const fn new(store: Arc<WitnessStore>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<WitnessStore>) -> Self {
+        Self {
+            store,
+            workers: Arc::new(tokio::sync::Semaphore::new(
+                WitnessConfig::default().max_in_flight,
+            )),
+        }
     }
 
     /// Accesses the underlying durable witness store.
@@ -46,13 +52,17 @@ impl WitnessApp {
 
 /// Builds the witness HTTP router with strict security headers and bounded limits.
 pub fn router(store: Arc<WitnessStore>, max_in_flight: usize) -> Router {
-    let app = WitnessApp::new(store);
+    let app = WitnessApp {
+        store,
+        workers: Arc::new(tokio::sync::Semaphore::new(max_in_flight.max(1))),
+    };
     Router::new()
         .route(ENDPOINT_LIVEZ, get(livez))
         .route(ENDPOINT_READYZ, get(readyz))
         .route(ENDPOINT_STH, get(sth))
         .route(ENDPOINT_SUBMIT, post(submit))
         .route(ENDPOINT_CONSISTENCY, post(consistency))
+        .route(fubix_proto::witness::RANGE_ENDPOINT, post(historical_path))
         .with_state(app)
         .layer(RequestBodyLimitLayer::new(MAX_WITNESS_REQUEST_BYTES))
         .layer(ConcurrencyLimitLayer::new(max_in_flight.max(1)))
@@ -72,7 +82,12 @@ pub async fn serve(
         tree_size = store.tree_size(),
         "fubix-witnessd listening"
     );
-    let app = router(store, config.max_in_flight);
+    let app = router(store, config.max_in_flight).layer(
+        tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            config.request_timeout(),
+        ),
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -134,9 +149,21 @@ async fn livez() -> Response {
 }
 
 async fn readyz(State(app): State<WitnessApp>) -> Response {
+    let Ok(permit) = Arc::clone(&app.workers).try_acquire_owned() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness busy");
+    };
+    let store = Arc::clone(&app.store);
+    let Ok(Ok(size)) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.ready_size()
+    })
+    .await
+    else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness unavailable");
+    };
     let body = serde_json::json!({
         "ready": true,
-        "tree_size": app.store.tree_size(),
+        "tree_size": size,
         "witness_key": hex_key(&app.store.verifying_key().to_bytes()),
     })
     .to_string();
@@ -144,9 +171,16 @@ async fn readyz(State(app): State<WitnessApp>) -> Response {
 }
 
 async fn sth(State(app): State<WitnessApp>) -> Response {
+    let Ok(permit) = Arc::clone(&app.workers).try_acquire_owned() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness busy");
+    };
     let store = Arc::clone(&app.store);
     let now = current_timestamp();
-    let result = tokio::task::spawn_blocking(move || store.signed_tree_head(now)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.signed_tree_head(now)
+    })
+    .await;
     match result {
         Ok(Ok(tree_head)) => cbor_ok(tree_head.to_canonical()),
         Ok(Err(error)) => {
@@ -161,9 +195,13 @@ async fn submit(State(app): State<WitnessApp>, body: Bytes) -> Response {
     let Ok(request) = SubmitRequest::from_canonical(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "malformed submit request");
     };
+    let Ok(permit) = Arc::clone(&app.workers).try_acquire_owned() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness busy");
+    };
     let store = Arc::clone(&app.store);
     let now = current_timestamp();
     let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         store.submit(
             request.manifest_generation,
             request.manifest_digest,
@@ -174,6 +212,9 @@ async fn submit(State(app): State<WitnessApp>, body: Bytes) -> Response {
     .await;
 
     match result {
+        Ok(Err(WitnessError::Full)) => {
+            error_response(StatusCode::INSUFFICIENT_STORAGE, "witness log full")
+        }
         Ok(Ok(checkpoint)) => cbor_ok(checkpoint.to_canonical()),
         Ok(Err(WitnessError::InvalidRange { .. })) => {
             error_response(StatusCode::BAD_REQUEST, "prior_tree_size exceeds log size")
@@ -190,10 +231,16 @@ async fn consistency(State(app): State<WitnessApp>, body: Bytes) -> Response {
     let Ok(request) = ConsistencyRequest::from_canonical(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "malformed consistency request");
     };
+    let Ok(permit) = Arc::clone(&app.workers).try_acquire_owned() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness busy");
+    };
     let store = Arc::clone(&app.store);
     let now = current_timestamp();
-    let result =
-        tokio::task::spawn_blocking(move || store.consistency(request.old_size, now)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.consistency(request.old_size, now)
+    })
+    .await;
 
     match result {
         Ok(Ok(response)) => cbor_ok(response.to_canonical()),
@@ -205,5 +252,26 @@ async fn consistency(State(app): State<WitnessApp>, body: Bytes) -> Response {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "witness storage failure")
         }
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "witness worker failed"),
+    }
+}
+
+async fn historical_path(State(app): State<WitnessApp>, body: Bytes) -> Response {
+    let Ok(range) = fubix_proto::witness::ConsistencyRange::from_canonical(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "malformed log range");
+    };
+    let Ok(permit) = app.workers.try_acquire_owned() else {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "witness busy");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        app.store.historical_path(range)
+    })
+    .await
+    {
+        Ok(Ok(path)) => cbor_ok(path.to_canonical()),
+        Ok(Err(WitnessError::InvalidRange { .. })) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid log range")
+        }
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "witness storage failure"),
     }
 }

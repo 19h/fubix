@@ -30,7 +30,8 @@ min_free_disk_bytes = 2147483648
 [admission]
 require_admission = true
 # Leading zero bits on size-weighted BLAKE3 proof-of-work challenges.
-proof_of_work_difficulty = 20
+# At the largest v10 size class, difficulty reaches 18 with this base.
+proof_of_work_difficulty = 12
 challenge_window_secs = 600
 max_spent_pow_entries = 65536
 # Global sustained egress cap (e.g. 50 MiB/s) and burst allowance (100 MiB).

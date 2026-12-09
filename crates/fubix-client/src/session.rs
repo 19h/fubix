@@ -10,7 +10,9 @@
 //! receive a challenge, solve it, re-attempt — is mechanical, so it is handled
 //! here rather than in every caller.
 
-use std::sync::Arc;
+use fubix_proto::witness::{ConsistencyPath, ConsistencyRange, SignedTreeHead, verify_consistency};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fubix_proto::codec::{Decode, Encode};
@@ -110,6 +112,8 @@ pub const DEFAULT_ADMISSION_BUDGET: u64 = 1 << 22;
 #[derive(Debug, Clone)]
 pub struct Session {
     transport: Arc<dyn Transport>,
+    witnesses: BTreeMap<fubix_proto::VerifyingKey, (Arc<dyn Transport>, String)>,
+    verified_ranges: Arc<Mutex<VecDeque<(SignedTreeHead, SignedTreeHead)>>>,
     clock: Clock,
     admission_budget: u64,
 }
@@ -119,9 +123,91 @@ impl Session {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self {
             transport,
+            witnesses: BTreeMap::new(),
+            verified_ranges: Arc::default(),
             clock: Clock::System,
             admission_budget: DEFAULT_ADMISSION_BUDGET,
         }
+    }
+
+    /// Register the proof endpoint of an explicitly pinned operator.
+    pub fn add_witness_endpoint(
+        &mut self,
+        key: fubix_proto::VerifyingKey,
+        transport: Arc<dyn Transport>,
+        path: String,
+    ) {
+        self.witnesses.insert(key, (transport, path));
+    }
+
+    pub(crate) fn verified_ranges(&self) -> Vec<(SignedTreeHead, SignedTreeHead)> {
+        self.verified_ranges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) async fn verify_checkpoint_floor(
+        &self,
+        head: &fubix_proto::objects::HeadState,
+        manifest: Digest,
+        previous: &fubix_proto::objects::Checkpoint,
+    ) -> Result<()> {
+        use crate::shelf::Shelf;
+        let known = self.verified_ranges();
+        if Shelf::verify_floor_with_ranges(head, manifest, previous, &known).is_ok() {
+            return Ok(());
+        }
+        for prior in &previous.witness_tree_heads {
+            let Some(receipt) = head
+                .witnesses
+                .iter()
+                .find(|r| r.tree_head.witness == prior.witness)
+            else {
+                continue;
+            };
+            let next = receipt.tree_head;
+            if prior.tree_size >= next.tree_size
+                || known.contains(&(*prior, next))
+                || receipt.verify_for(
+                    receipt.manifest_generation,
+                    receipt.manifest_digest,
+                    prior.witness,
+                    Some(prior),
+                )
+            {
+                continue;
+            }
+            let Some((transport, path)) = self.witnesses.get(&prior.witness) else {
+                continue;
+            };
+            let range = ConsistencyRange {
+                old: prior.tree_size,
+                new: next.tree_size,
+            };
+            let bytes = transport.send(path, range.to_canonical()).await?;
+            let proof =
+                ConsistencyPath::from_canonical(&bytes).map_err(|_| ClientError::Tampered)?;
+            if !prior.verify()
+                || !next.verify()
+                || !verify_consistency(range.old, prior.root, range.new, next.root, &proof.0)
+            {
+                return Err(ClientError::Verification(
+                    "witness historical consistency proof failed".into(),
+                ));
+            }
+            let mut verified = self
+                .verified_ranges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if verified.len() >= 64 {
+                verified.pop_front();
+            }
+            verified.push_back((*prior, next));
+        }
+        Shelf::verify_floor_with_ranges(head, manifest, previous, &self.verified_ranges())
     }
 
     /// Replaces the clock, for tests.

@@ -71,7 +71,11 @@ async fn main() -> ExitCode {
 
     init_logging(config.json_logs);
 
-    let store = match WitnessStore::open(&config.database, config.key_file.as_deref()) {
+    let store = match WitnessStore::open_bounded(
+        &config.database,
+        config.key_file.as_deref(),
+        config.max_entries,
+    ) {
         Ok(store) => Arc::new(store),
         Err(error) => {
             eprintln!("error: {error}");

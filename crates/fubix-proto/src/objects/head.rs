@@ -515,7 +515,8 @@ pub struct WitnessCheckpoint {
 }
 
 impl WitnessCheckpoint {
-    fn verifies_target(
+    /// Verifies the pinned signer and inclusion of the exact manifest.
+    pub fn verifies_target(
         &self,
         manifest_generation: u64,
         manifest_digest: Digest,

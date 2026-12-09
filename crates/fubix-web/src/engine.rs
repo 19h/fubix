@@ -25,7 +25,7 @@ use fubix_client::{
     Session, ShelfProfile,
 };
 use fubix_proto::capability::Capability;
-use fubix_proto::codec::Decode;
+use fubix_proto::codec::{Decode, Encode};
 use fubix_proto::crypto::{SymmetricKey, hash};
 use fubix_proto::ids::DropScope;
 use fubix_proto::keys::{DropSecrets, PersistenceLevel, PersonaKeys, RecoveryKey};
@@ -33,6 +33,7 @@ use fubix_proto::objects::{AttributionMode, Document, Grant, HeadState, MediaKin
 use fubix_proto::recovery;
 use fubix_proto::sigil::Sigil;
 use fubix_proto::time::{Duration, MAX_LIFETIME, Timestamp};
+use fubix_proto::witness::{SubmitRequest, WitnessPolicy};
 
 use crate::driver::{
     CLEAR_DESTRUCTIVE, CLEAR_MUTATIONS, DURABLE_DESTRUCTIVE, DURABLE_MUTATIONS, DURABLE_SHELF,
@@ -89,9 +90,17 @@ pub struct DropSnapshot {
     durable_shelf: Option<Shelf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenAction {
+    Read,
+    Compact,
+    Witness,
+}
+
 /// The browser engine.
 pub struct Engine {
     origin: String,
+    witness_policy: Option<WitnessPolicy>,
     recovery: Option<RecoveryKey>,
     shelf: Shelf,
     last_document: Option<Document>,
@@ -116,6 +125,7 @@ impl Engine {
     pub fn new(origin: impl Into<String>, now: Timestamp) -> Self {
         Self {
             origin: origin.into(),
+            witness_policy: None,
             recovery: None,
             shelf: Shelf::ephemeral(),
             last_document: None,
@@ -372,7 +382,21 @@ impl Engine {
     }
 
     fn session_with(&self, transport: &Arc<StepTransport>) -> Session {
-        Session::new(Arc::clone(transport) as Arc<dyn Transport>).with_clock(Clock::Fixed(self.now))
+        let mut session = Session::new(Arc::clone(transport) as Arc<dyn Transport>)
+            .with_clock(Clock::Fixed(self.now));
+        if let Some(policy) = &self.witness_policy {
+            for pin in policy.pinned() {
+                session.add_witness_endpoint(
+                    *pin,
+                    Arc::clone(transport) as Arc<dyn Transport>,
+                    format!(
+                        "fubix-witness-range:{}",
+                        data_encoding::HEXLOWER.encode(&pin.to_bytes())
+                    ),
+                );
+            }
+        }
+        session
     }
 
     fn pending_for_scope(
@@ -460,18 +484,45 @@ impl Engine {
         }))
     }
 
+    /// Configure locally obtained pins for the installed client.
+    pub fn set_witnesses(&mut self, keys: &[u8]) -> Result<(), ClientError> {
+        if keys.len() != 64 {
+            return Err(ClientError::Verification(
+                "two witness keys required".into(),
+            ));
+        }
+        let pins = keys
+            .chunks_exact(32)
+            .map(|key| {
+                fubix_proto::VerifyingKey::from_bytes(
+                    &key.try_into().map_err(|_| ClientError::Tampered)?,
+                )
+                .map_err(|_| ClientError::Tampered)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.witness_policy =
+            Some(WitnessPolicy::hardened(pins, 2).map_err(|_| ClientError::Tampered)?);
+        Ok(())
+    }
+
+    /// Submit and durably record receipts for an observed Head.
+    pub fn sync_witnesses(&self, link: &str) -> Result<EngineOperation, ClientError> {
+        Capability::parse(link)?.require(fubix_proto::rights::Rights::CONTROLLER)?;
+        self.open_action(link, OpenAction::Witness)
+    }
+
     /// Opens a Drop from a link.
     pub fn open(&self, link: &str) -> Result<EngineOperation, ClientError> {
-        self.open_action(link, false)
+        self.open_action(link, OpenAction::Read)
     }
 
     /// Atomically retains the current document and removes prior content history.
     pub fn compact_history(&self, link: &str) -> Result<EngineOperation, ClientError> {
         Capability::parse(link)?.require(fubix_proto::rights::Rights::CONTROLLER)?;
-        self.open_action(link, true)
+        self.open_action(link, OpenAction::Compact)
     }
 
-    fn open_action(&self, link: &str, compact: bool) -> Result<EngineOperation, ClientError> {
+    fn open_action(&self, link: &str, action: OpenAction) -> Result<EngineOperation, ClientError> {
         let capability = Capability::parse(link)?;
         let scope = capability.scope;
         let persona = self.persona(scope)?;
@@ -483,7 +534,9 @@ impl Engine {
             .collect();
         let (pending, destructive) = self.pending_for_scope(scope)?;
         let transport = self.new_transport();
-        let journal = (compact || pending.is_some() || destructive.is_some())
+        let witness_policy = self.witness_policy.clone();
+        let network = Arc::clone(&transport);
+        let journal = (action != OpenAction::Read || pending.is_some() || destructive.is_some())
             .then(|| self.browser_mutation_journal_with(&transport))
             .transpose()?;
         let session = self.session_with(&transport);
@@ -527,12 +580,24 @@ impl Engine {
                 mutation_journal,
             )
             .await?;
-            if compact && !already_compacted {
+            if action == OpenAction::Compact && !already_compacted {
                 let durable = journal.as_ref().ok_or_else(|| {
                     ClientError::LocalState("compaction has no durability journal".into())
                 })?;
                 drop.set_mutation_journal(durable.clone());
                 drop.compact_history().await?;
+            }
+            if action == OpenAction::Witness {
+                let policy = witness_policy
+                    .as_ref()
+                    .ok_or_else(|| ClientError::Verification("configure witness pins".into()))?;
+                drop.set_mutation_journal(
+                    journal
+                        .as_ref()
+                        .ok_or_else(|| ClientError::LocalState("missing witness journal".into()))?
+                        .clone(),
+                );
+                sync_witnesses(&mut drop, policy, &network).await?;
             }
             let mut snapshot = snapshot(&drop)?;
             if let Some(journal) = journal {
@@ -893,6 +958,14 @@ impl Engine {
         }
         json.end_array();
 
+        let witnessed = self
+            .witness_policy
+            .as_ref()
+            .and_then(|policy| snapshot.authenticated.witnessed_checkpoint(policy));
+        json.field_number(
+            "witnessedGeneration",
+            witnessed.as_ref().map_or(0, |cp| cp.generation),
+        );
         json.key("security");
         self.render_security(json, snapshot);
         json.end_object();
@@ -904,18 +977,35 @@ impl Engine {
             &snapshot.head,
             fubix_client::NetworkProfile::Direct,
             self.shelf.profile(),
-            // §5.1.3 and `R-CLIENT-01`: a browser client trusts the origin that
-            // serves it, on every load. Nothing this engine does changes that,
-            // and claiming otherwise would be the one lie that matters.
-            ClientIntegrity::BrowserOrigin,
-            self.shelf
-                .get(snapshot.capability.scope)
-                .and_then(|entry| entry.checkpoint.clone())
-                .map_or(WitnessState::None, |checkpoint| {
-                    WitnessState::LocalCheckpoint {
-                        generation: checkpoint.generation,
-                        observed_at: checkpoint.observed_at,
-                    }
+            if self.witness_policy.is_some() {
+                ClientIntegrity::InstalledExtension
+            } else {
+                ClientIntegrity::BrowserOrigin
+            },
+            self.witness_policy
+                .as_ref()
+                .and_then(|policy| {
+                    let cp = snapshot.authenticated.witnessed_checkpoint(policy)?;
+                    Some(WitnessState::IndependentQuorum {
+                        tree_size: cp
+                            .witness_tree_heads
+                            .iter()
+                            .map(|head| head.tree_size)
+                            .min()?,
+                        operators: u8::try_from(policy.pinned().len()).ok()?,
+                        threshold: policy.quorum(),
+                    })
+                })
+                .unwrap_or_else(|| {
+                    self.shelf
+                        .get(snapshot.capability.scope)
+                        .and_then(|entry| entry.checkpoint.as_ref())
+                        .map_or(WitnessState::None, |checkpoint| {
+                            WitnessState::LocalCheckpoint {
+                                generation: checkpoint.generation,
+                                observed_at: checkpoint.observed_at,
+                            }
+                        })
                 }),
         );
         json.object().key("rows").array();
@@ -1392,6 +1482,47 @@ fn render_revision(json: &mut Json, view: &RevisionView) {
         .field_bool("merge", view.is_merge())
         .field_bool("hidden", view.hidden.is_some())
         .end_object();
+}
+
+async fn sync_witnesses(
+    drop: &mut Drop<'_>,
+    policy: &WitnessPolicy,
+    network: &StepTransport,
+) -> Result<(), ClientError> {
+    let generation = drop.head().generation;
+    if drop
+        .witnessed_checkpoint(policy)
+        .is_some_and(|cp| cp.generation.checked_add(1) == Some(generation))
+    {
+        return Ok(());
+    }
+    let manifest = drop.head_manifest()?;
+    let mut receipts = Vec::new();
+    for &pin in policy.pinned() {
+        let prior = drop
+            .head()
+            .witnesses
+            .iter()
+            .find(|r| r.tree_head.witness == pin)
+            .map(|r| &r.tree_head);
+        let request = SubmitRequest {
+            manifest_generation: generation,
+            manifest_digest: manifest,
+            prior_tree_size: prior.map(|h| h.tree_size),
+        };
+        let path = format!(
+            "fubix-witness:{}",
+            data_encoding::HEXLOWER.encode(&pin.to_bytes())
+        );
+        let raw = network.send(&path, request.to_canonical()).await?;
+        let receipt = fubix_proto::objects::WitnessCheckpoint::from_canonical(&raw)
+            .map_err(|_| ClientError::Tampered)?;
+        if !receipt.verify_for(generation, manifest, pin, prior) {
+            return Err(ClientError::Tampered);
+        }
+        receipts.push(receipt);
+    }
+    drop.record_witnesses(receipts).await
 }
 
 fn snapshot(drop: &Drop<'_>) -> Result<DropSnapshot, ClientError> {

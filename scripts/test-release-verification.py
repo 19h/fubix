@@ -17,6 +17,14 @@ ROOT = Path(__file__).resolve().parent.parent
 REQUIRED = (
     "fubix",
     "fubixd",
+    "fubix-witnessd",
+    "web/source.zip",
+    "fubix-cli-sbom.json",
+    "fubix-server-sbom.json",
+    "fubix-witness-sbom.json",
+    "fubix-web-sbom.json",
+    "fubix-firefox.zip",
+    "fubix-chrome.zip",
     "web/app.css",
     "web/app.js",
     "web/favicon.svg",
@@ -84,7 +92,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         }
         self.policy.write_text(json.dumps(policy), encoding="ascii")
 
-    def write_manifest(self, version: str = "0.10.0") -> None:
+    def write_manifest(self, version: str = "0.10.1") -> None:
         assets = []
         for relative in REQUIRED:
             path = self.dist / relative
@@ -167,6 +175,20 @@ class ReleaseVerificationTests(unittest.TestCase):
         second = self.verify()
         self.assertNotEqual(second.returncode, 0)
         self.assertIn("same-version", second.stdout)
+
+    def test_legacy_release_keeps_its_original_asset_requirements(self) -> None:
+        for relative in REQUIRED:
+            if relative in ("fubix-witnessd", "web/source.zip") or relative.endswith(("-sbom.json", ".zip")):
+                (self.dist / relative).unlink()
+        self.write_manifest("0.10.0")
+        self.sign()
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.write_manifest("0.10.1")
+        self.sign()
+        result = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing required assets", result.stdout)
 
     def test_incomplete_release_tree_is_rejected(self) -> None:
         (self.dist / "fubixd").unlink()

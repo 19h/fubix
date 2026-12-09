@@ -14,3 +14,7 @@ __MACOSX/
 __pycache__/
 *.pyc
 *.pyo
+
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

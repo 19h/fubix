@@ -720,6 +720,40 @@ pub unsafe extern "C" fn fubix_op_open(engine: u32, link: *const u8, len: usize)
     start(engine, |engine| engine.open(link))
 }
 
+/// Sets two locally pinned Ed25519 witness public keys.
+///
+/// # Safety
+/// The pointer must address the stated number of readable bytes.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading pinned keys")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_set_witnesses(engine: u32, keys: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller supplies the input slice under the export contract.
+    let Some(keys) = (unsafe { input(keys, len) }) else {
+        return 0;
+    };
+    ENGINES.with_borrow_mut(|engines| {
+        u32::from(
+            engines
+                .get_mut(engine)
+                .is_some_and(|engine| engine.set_witnesses(keys).is_ok()),
+        )
+    })
+}
+
+/// Begins witnessing the current Drop.
+///
+/// # Safety
+/// The link must be readable for the stated length.
+#[expect(unsafe_code, reason = "WebAssembly C-ABI export reading host UTF-8")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fubix_op_witness(engine: u32, link: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller supplies the input slice under the export contract.
+    let Some(link) = (unsafe { input_str(link, len) }) else {
+        return 0;
+    };
+    start(engine, |engine| engine.sync_witnesses(link))
+}
+
 /// Starts appending a revision.
 ///
 /// # Safety

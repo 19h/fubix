@@ -35,7 +35,6 @@ clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "ansi", "json"] }
 thiserror.workspace = true
-humantime.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

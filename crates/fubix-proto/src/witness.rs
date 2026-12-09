@@ -47,6 +47,57 @@ pub const MAX_PROOF_LEN: usize = 128;
 /// Maximum number of independently pinned witness operators in one policy.
 pub const MAX_WITNESS_KEYS: usize = 8;
 
+/// Read-only proof endpoint for clients that missed multiple log advances.
+pub const RANGE_ENDPOINT: &str = "/v10/witness/range";
+
+/// Two previously observed signed log sizes.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsistencyRange {
+    /// Size of the retained log.
+    pub old: u64,
+    /// Size in the newer signed receipt.
+    pub new: u64,
+}
+
+impl Encode for ConsistencyRange {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(2);
+        map.key(1).uint(self.old);
+        map.key(2).uint(self.new);
+        map.finish();
+    }
+}
+
+impl Decode for ConsistencyRange {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let old = map.key(1)?.uint()?;
+        let new = map.key(2)?.uint()?;
+        map.end()?;
+        Ok(Self { old, new })
+    }
+}
+
+/// Merkle path between two already signed roots.
+#[derive(Debug)]
+pub struct ConsistencyPath(pub Vec<Digest>);
+
+impl Encode for ConsistencyPath {
+    fn encode(&self, writer: &mut Writer) {
+        let mut nodes = writer.array(self.0.len());
+        for node in &self.0 {
+            node.encode(nodes.item());
+        }
+        nodes.finish();
+    }
+}
+
+impl Decode for ConsistencyPath {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        Ok(Self(reader.array(MAX_PROOF_LEN)?.collect(Digest::decode)?))
+    }
+}
+
 /// The hash of a leaf entry.
 ///
 /// Leaves and interior nodes use different domain labels, so a leaf hash can
@@ -65,6 +116,53 @@ pub fn node_hash(left: Digest, right: Digest) -> Digest {
 /// The root of an empty log.
 pub fn empty_root() -> Digest {
     hash::tagged(labels::WITNESS_NODE, &[])
+}
+
+/// Request to append one opaque Head manifest commitment to the witness log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitRequest {
+    /// Generation of the signed aggregate Head manifest.
+    pub manifest_generation: u64,
+    /// Commitment digest of the signed aggregate Head manifest.
+    pub manifest_digest: Digest,
+    /// Optional prior tree size pinned by the caller; when present, the witness
+    /// returns a consistency proof from `prior_tree_size` to the new tree head.
+    pub prior_tree_size: Option<u64>,
+}
+
+impl Encode for SubmitRequest {
+    fn encode(&self, writer: &mut Writer) {
+        let mut map = writer.map(3);
+        map.key(1).uint(self.manifest_generation);
+        self.manifest_digest.encode(map.key(2));
+        match self.prior_tree_size {
+            None => map.key(3).null(),
+            Some(size) => {
+                map.key(3).uint(size);
+            }
+        }
+        map.finish();
+    }
+}
+
+impl Decode for SubmitRequest {
+    fn decode(reader: &mut Reader<'_>) -> codec::Result<Self> {
+        let mut map = reader.map()?;
+        let manifest_generation = map.key(1)?.uint()?;
+        let manifest_digest = Digest::decode(map.key(2)?)?;
+        let prior_tree_size = map.key(3)?.option(Reader::uint)?;
+        map.end()?;
+        if manifest_generation == 0 {
+            return Err(codec::CodecError::Invalid(
+                "manifest_generation must be non-zero",
+            ));
+        }
+        Ok(Self {
+            manifest_generation,
+            manifest_digest,
+            prior_tree_size,
+        })
+    }
 }
 
 /// An append-only Merkle log.

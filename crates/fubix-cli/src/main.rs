@@ -20,6 +20,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod app;
+mod duration;
 mod envelope;
 mod error;
 mod keyfile;
@@ -300,6 +301,11 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum WitnessAction {
+    /// Record a quorum of independently pinned receipts for the current Head.
+    Sync {
+        /// Drop capability link or local Shelf reference.
+        link: Option<String>,
+    },
     /// Fetch and cryptographically verify the latest SignedTreeHead from a witness.
     Sth {
         /// Witness origin URL (e.g. `https://witness.example`).
@@ -320,8 +326,11 @@ enum WitnessAction {
         #[arg(long)]
         pubkey: Option<String>,
         /// Optional prior tree size pinned by this client for consistency chaining.
-        #[arg(long)]
+        #[arg(long, requires = "prior_head")]
         prior_size: Option<u64>,
+        /// Canonical signed tree head (hex) retained from a previous verified observation.
+        #[arg(long, requires = "pubkey")]
+        prior_head: Option<String>,
     },
     /// Verify RFC 9162 append-only consistency between an earlier pinned root and current head.
     Verify {
@@ -713,7 +722,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let capability =
                 context.resolve_capability(Some(&link), options.link_file.as_deref())?;
-            repair(
+            Box::pin(repair(
                 &context,
                 capability,
                 &files,
@@ -721,7 +730,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &name,
                 unanchored_destructive,
                 yes,
-            )
+            ))
             .await
         }
         Command::HistoricalImport {
@@ -1159,7 +1168,7 @@ async fn new(
     // The journal callback re-opens this file at the exact pre-CAS boundary.
     std::mem::drop(local);
 
-    let drop = Drop::create_journaled(
+    let mut drop = Drop::create_journaled(
         &context.session,
         secrets,
         persona,
@@ -1180,6 +1189,7 @@ async fn new(
     local.complete(&entry)?;
     std::mem::drop(local);
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
 
     if context.json {
         println!(
@@ -1488,6 +1498,7 @@ async fn edit(
     .await?;
     let hash = drop.edit(&document).await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     if context.json {
         println!(
             "{}",
@@ -1547,6 +1558,7 @@ async fn visibility(
     if hide {
         drop.hide(target, audience).await?;
         context.finish_mutations().await?;
+        witness_after_write(context, &mut drop).await;
         println!(
             "{}",
             context.style.warn(
@@ -1558,6 +1570,7 @@ async fn visibility(
     } else {
         drop.restore(target).await?;
         context.finish_mutations().await?;
+        witness_after_write(context, &mut drop).await;
         println!("Restored.");
     }
     Ok(())
@@ -1571,6 +1584,7 @@ async fn merge(context: &Context, capability: Capability) -> Result<()> {
     }
     let hash = drop.merge().await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     println!(
         "{}  {}",
         context
@@ -1585,6 +1599,7 @@ async fn rotate(context: &Context, capability: Capability) -> Result<()> {
     let mut drop = open_mutating_drop(context, capability).await?;
     let epoch = drop.rotate().await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     println!("Rotated to content epoch {epoch}.");
     println!(
         "{}",
@@ -1601,6 +1616,7 @@ async fn expiry(context: &Context, capability: Capability, ttl: &str) -> Result<
     let requested = context.now().saturating_add(parse_ttl(ttl)?);
     let granted = drop.set_expiry(requested).await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     println!(
         "Expires in {}.",
         render::humanize(granted.saturating_since(context.now()))
@@ -1642,6 +1658,8 @@ async fn purge(context: &Context, capability: Capability, yes: bool) -> Result<(
     let mut local = context.local()?;
     let mut shelf = context.load_shelf(&mut local)?;
     context.save_shelf(&mut local, &mut shelf).await?;
+    std::mem::drop(local);
+    witness_after_write(context, &mut drop).await;
     println!("Prior revision history removed from this service.");
     println!(
         "{}",
@@ -1758,24 +1776,51 @@ async fn repair(
     unanchored_destructive: bool,
     yes: bool,
 ) -> Result<()> {
-    if !unanchored_destructive || !yes {
+    if !yes {
         return Err(CliError::NotConfirmed(
-            "unanchored repair quarantines damaged history without cryptographic rollback safety; \
-             pass both --unanchored-destructive and --yes to proceed",
+            "repair quarantines history; pass --yes to confirm",
         ));
     }
     let journal = context.mutation_journal()?;
     let document = read_document(files, title, stdin_name).await?;
     let persona = context.persona(capability.scope)?;
-    let handle =
+    let mut handle = if unanchored_destructive {
         Drop::open_for_unanchored_destructive_recovery(&context.session, capability, persona)
-            .await?;
-    let mut repaired = handle.repair_unanchored_destructive(&document).await?;
-    repaired.set_mutation_journal(journal);
-    let mut local = context.local()?;
-    let mut shelf = context.load_shelf(&mut local)?;
-    shelf.observe_authenticated(&repaired, context.now())?;
-    context.save_shelf(&mut local, &mut shelf).await?;
+            .await?
+    } else {
+        let mut local = context.local()?;
+        if local
+            .pending_mutations()?
+            .iter()
+            .any(|op| op.scope == capability.scope)
+            || local
+                .pending_destructive()?
+                .iter()
+                .any(|op| op.scope == capability.scope)
+        {
+            return Err(CliError::Usage(
+                "reconcile pending operations before anchored repair".into(),
+            ));
+        }
+        let shelf = context.load_shelf(&mut local)?;
+        let checkpoint = shelf
+            .get(capability.scope)
+            .and_then(|entry| entry.checkpoint.clone())
+            .ok_or_else(|| CliError::Usage("anchored repair requires a local checkpoint".into()))?;
+        let policy = context.witness_policy.as_ref().ok_or_else(|| {
+            CliError::Usage("configure independent witness pins for anchored repair".into())
+        })?;
+        Drop::open_for_pinned_repair(&context.session, capability, persona, checkpoint, policy)
+            .await?
+    };
+    handle.set_mutation_journal(journal);
+    let mut repaired = if unanchored_destructive {
+        handle.repair_unanchored_destructive(&document).await?
+    } else {
+        handle.repair(&document).await?
+    };
+    context.finish_mutations().await?;
+    witness_after_write(context, &mut repaired).await;
     println!(
         "Repaired at generation {} (prior history quarantined).",
         repaired.head().generation
@@ -1800,6 +1845,7 @@ async fn historical_import(
     let document = read_document(files, title, stdin_name).await?;
     let hash = drop.historical_import(&document).await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     println!(
         "Imported snapshot {} at generation {}.",
         hash.to_hex().chars().take(10).collect::<String>(),
@@ -1846,7 +1892,22 @@ async fn share(context: &Context, capability: Capability, tier: ShareTier) -> Re
 
 async fn status(context: &Context, capability: Capability) -> Result<()> {
     let drop = open_drop(context, capability).await?;
-    let witness = if context.profile() == ShelfProfile::Ephemeral {
+    let checkpoint = context
+        .witness_policy
+        .as_ref()
+        .and_then(|policy| drop.witnessed_checkpoint(policy));
+    let witness = if let Some(cp) = checkpoint.as_ref() {
+        WitnessState::IndependentQuorum {
+            tree_size: cp
+                .witness_tree_heads
+                .iter()
+                .map(|h| h.tree_size)
+                .min()
+                .unwrap_or(0),
+            operators: u8::try_from(cp.witness_tree_heads.len()).unwrap_or(u8::MAX),
+            threshold: 2,
+        }
+    } else if context.profile() == ShelfProfile::Ephemeral {
         WitnessState::None
     } else {
         WitnessState::LocalCheckpoint {
@@ -1895,6 +1956,7 @@ async fn status(context: &Context, capability: Capability) -> Result<()> {
                 "key_epoch": drop.head().key_epoch,
                 "rows": rows,
                 "honesty_statement": state.honesty_statement(),
+                "witnessed_generation": checkpoint.as_ref().map(|cp| cp.generation),
                 "grants": grants,
             })
         );
@@ -1902,6 +1964,13 @@ async fn status(context: &Context, capability: Capability) -> Result<()> {
     }
 
     print!("{}", render::security(&state, context.style));
+    if let Some(cp) = checkpoint {
+        println!(
+            "Witnessed generation {} (current head {}).",
+            cp.generation,
+            drop.head().generation
+        );
+    }
 
     if !drop.head().grants.is_empty() {
         println!();
@@ -2501,6 +2570,7 @@ async fn grant_install(
         None => drop.install_grant(&grant).await?,
     }
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     if context.json {
         println!(
             "{}",
@@ -2586,6 +2656,7 @@ async fn revoke(context: &Context, capability: Capability, grant_query: &str) ->
     let grant_id = resolve_grant_id(&drop, grant_query)?;
     drop.revoke_grant(grant_id).await?;
     context.finish_mutations().await?;
+    witness_after_write(context, &mut drop).await;
     println!("Revoked Grant {}.", grant_id.to_base32());
     println!(
         "{}",
@@ -2596,6 +2667,80 @@ async fn revoke(context: &Context, capability: Capability, grant_query: &str) ->
         )
     );
     Ok(())
+}
+
+/// The original write is already durable when automatic witnessing starts.
+async fn witness_after_write(context: &Context, drop: &mut Drop<'_>) {
+    if let Some(policy) = &context.witness_policy
+        && drop
+            .capability()
+            .rights
+            .contains(fubix_proto::rights::Rights::CONTROLLER)
+        && let Err(error) = sync_pinned_witnesses(context, drop, policy).await
+    {
+        eprintln!(
+            "Write saved. Witness sync needs attention ({error}). Retry with fubix witness sync."
+        );
+    }
+}
+
+async fn sync_pinned_witnesses(
+    context: &Context,
+    drop: &mut Drop<'_>,
+    policy: &fubix_proto::witness::WitnessPolicy,
+) -> Result<u64> {
+    use fubix_client::transport::Transport as _;
+    use fubix_proto::codec::{Decode as _, Encode as _};
+    use fubix_proto::objects::WitnessCheckpoint;
+    use fubix_witness::wire::{ENDPOINT_SUBMIT, SubmitRequest};
+    let generation = drop.head().generation;
+    if drop
+        .witnessed_checkpoint(policy)
+        .is_some_and(|cp| cp.generation.checked_add(1) == Some(generation))
+    {
+        return Ok(generation - 1);
+    }
+    let manifest = drop.head_manifest()?;
+    let mut receipts = Vec::new();
+    for operator in &context.witnesses {
+        let key = policy
+            .pinned()
+            .iter()
+            .copied()
+            .find(|pin| {
+                data_encoding::HEXLOWER
+                    .encode(&pin.to_bytes())
+                    .eq_ignore_ascii_case(&operator.pubkey)
+            })
+            .ok_or_else(|| CliError::Usage("unconfigured witness public key".into()))?;
+        let prior = drop
+            .head()
+            .witnesses
+            .iter()
+            .find(|r| r.tree_head.witness == key)
+            .map(|r| &r.tree_head);
+        let request = SubmitRequest {
+            manifest_generation: generation,
+            manifest_digest: manifest,
+            prior_tree_size: prior.map(|h| h.tree_size),
+        };
+        let raw = context
+            .http_transport_for(&operator.url)?
+            .send(ENDPOINT_SUBMIT, request.to_canonical())
+            .await?;
+        let receipt = WitnessCheckpoint::from_canonical(&raw)
+            .map_err(|_| CliError::Usage("invalid witness response".into()))?;
+        if !receipt.verify_for(generation, manifest, key, prior) {
+            return Err(fubix_client::ClientError::Verification(
+                "invalid pinned witness receipt".into(),
+            )
+            .into());
+        }
+        receipts.push(receipt);
+    }
+    drop.record_witnesses(receipts).await?;
+    context.finish_mutations().await?;
+    Ok(generation)
 }
 
 #[expect(
@@ -2623,6 +2768,24 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
     }
 
     match action {
+        WitnessAction::Sync { link } => {
+            let policy = context.witness_policy.as_ref().ok_or_else(|| {
+                CliError::Usage("configure witness endpoints and pins first".into())
+            })?;
+            let capability =
+                context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
+            let mut drop = open_mutating_drop(context, capability).await?;
+            drop.capability()
+                .require(fubix_proto::rights::Rights::CONTROLLER)
+                .map_err(fubix_client::ClientError::from)?;
+            let generation = sync_pinned_witnesses(context, &mut drop, policy).await?;
+            if context.json {
+                println!("{}", json!({"witnessed":true, "generation":generation}));
+            } else {
+                println!("Witnessed generation {generation}.");
+            }
+            Ok(())
+        }
         WitnessAction::Sth { url, pubkey } => {
             let http = context.http_transport_for(&url)?;
             let raw = http
@@ -2658,6 +2821,7 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
                         "tree_size": sth.tree_size,
                         "root": root_hex,
                         "signed_at": sth.signed_at.as_secs(),
+                        "signed_head": data_encoding::HEXLOWER.encode(&sth.to_canonical()),
                         "verified": true,
                     })
                 );
@@ -2674,7 +2838,33 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
             link,
             pubkey,
             prior_size,
+            prior_head,
         } => {
+            let previous = prior_head
+                .map(|hex| {
+                    let bytes = data_encoding::HEXLOWER_PERMISSIVE
+                        .decode(hex.as_bytes())
+                        .map_err(|_| CliError::Usage("invalid prior head hex".into()))?;
+                    SignedTreeHead::from_canonical(&bytes)
+                        .map_err(|_| CliError::Usage("invalid prior signed tree head".into()))
+                })
+                .transpose()?;
+            let pinned = pubkey
+                .as_deref()
+                .map(|hex| {
+                    VerifyingKey::from_bytes(&parse_hex32(hex, "pubkey")?)
+                        .map_err(|_| CliError::Usage("invalid Ed25519 verifying key".into()))
+                })
+                .transpose()?;
+            if let Some(head) = &previous
+                && (!head.verify()
+                    || Some(head.witness) != pinned
+                    || prior_size.is_some_and(|size| size != head.tree_size))
+            {
+                return Err(CliError::Usage(
+                    "prior head does not match the pinned witness or size".into(),
+                ));
+            }
             let capability =
                 context.resolve_capability(link.as_deref(), options.link_file.as_deref())?;
             let drop = open_drop(context, capability).await?;
@@ -2683,7 +2873,7 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
             let request = SubmitRequest {
                 manifest_generation: generation,
                 manifest_digest: manifest,
-                prior_tree_size: prior_size,
+                prior_tree_size: previous.as_ref().map(|head| head.tree_size),
             };
             let http = context.http_transport_for(&url)?;
             let raw = http
@@ -2695,19 +2885,10 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
                     "witness returned malformed WitnessCheckpoint".into(),
                 ))
             })?;
-            let pinned = match pubkey {
-                Some(hex) => VerifyingKey::from_bytes(&parse_hex32(&hex, "pubkey")?)
-                    .map_err(|_| CliError::Usage("invalid Ed25519 verifying key".into()))?,
-                None => checkpoint.tree_head.witness,
-            };
-            if prior_size.is_none() && !checkpoint.verify_for(generation, manifest, pinned, None) {
+            let pinned = pinned.unwrap_or(checkpoint.tree_head.witness);
+            if !checkpoint.verify_for(generation, manifest, pinned, previous.as_ref()) {
                 return Err(CliError::Client(fubix_client::ClientError::Verification(
-                    "witness receipt failed inclusion or signature verification".into(),
-                )));
-            }
-            if checkpoint.tree_head.witness != pinned || !checkpoint.tree_head.verify() {
-                return Err(CliError::Client(fubix_client::ClientError::Verification(
-                    "witness receipt key or tree-head signature failed verification".into(),
+                    "witness receipt failed target, inclusion, or consistency verification".into(),
                 )));
             }
             let witness_hex =
@@ -2723,6 +2904,7 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
                         "tree_size": checkpoint.tree_head.tree_size,
                         "root": checkpoint.tree_head.root.to_hex(),
                         "signed_at": checkpoint.tree_head.signed_at.as_secs(),
+                        "signed_head": data_encoding::HEXLOWER.encode(&checkpoint.tree_head.to_canonical()),
                         "inclusion_proof_len": checkpoint.inclusion_proof.len(),
                         "consistency_proof_len": checkpoint.consistency_proof.len(),
                     })
@@ -2785,6 +2967,7 @@ async fn witness(context: &Context, options: &Options, action: WitnessAction) ->
                         "old_size": old_size,
                         "new_size": response.tree_head.tree_size,
                         "new_root": response.tree_head.root.to_hex(),
+                        "signed_head": data_encoding::HEXLOWER.encode(&response.tree_head.to_canonical()),
                         "proof_nodes": response.proof.len(),
                     })
                 );
@@ -3072,7 +3255,7 @@ fn media_kind(name: &str) -> MediaKind {
 
 /// Parses a lifetime, refusing anything the protocol cannot honour.
 fn parse_ttl(text: &str) -> Result<Duration> {
-    let parsed = humantime::parse_duration(text).map_err(|_| {
+    let parsed = crate::duration::parse(text).map_err(|()| {
         CliError::Usage(format!("`{text}` is not a duration, such as `7d` or `12h`"))
     })?;
     let seconds = parsed.as_secs();

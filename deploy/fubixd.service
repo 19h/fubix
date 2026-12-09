@@ -7,7 +7,6 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/fubixd --config /etc/fubix/fubixd.toml run
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=30s
