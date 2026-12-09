@@ -67,7 +67,7 @@ rustls-pki-types = { version = "1.15", default-features = false, features = ["st
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "webpki-roots", "socks", "http2", "charset", "stream"] }
 
 # --- storage ----------------------------------------------------------------
-redb = { version = "4.2", default-features = false }
+redb = { version = "5.0", default-features = false }
 
 # --- diagnostics / plumbing -------------------------------------------------
 thiserror = { version = "2.0", default-features = false }
