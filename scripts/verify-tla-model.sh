@@ -44,5 +44,5 @@ java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
   | tee "$temporary/full-output.txt"
 grep -E '^(Model checking completed\. No error has been found\.|[0-9]+ states generated,|The depth of the complete state graph search is)' \
   "$temporary/full-output.txt" > "$temporary/result-lines.txt"
-diff -u docs/fubix-v10-tla-model-output.txt "$temporary/result-lines.txt"
+diff -u docs/security-review/model-output/fubix-v10-tla-model-output.txt "$temporary/result-lines.txt"
 printf 'TLC %s: protocol v10 safety output matches the checked evidence\n' "$version"

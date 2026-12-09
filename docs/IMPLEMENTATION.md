@@ -3,13 +3,13 @@
 This document describes the source currently in this workspace. Earlier
 protocol and review artifacts remain historical evidence. The disposition of
 every v9 finding is recorded in
-[`FUBIX-v10-SECURITY-DISPOSITION.md`](FUBIX-v10-SECURITY-DISPOSITION.md); the
+[`security-review/FUBIX-v10-SECURITY-DISPOSITION.md`](security-review/FUBIX-v10-SECURITY-DISPOSITION.md); the
 v10.1 transaction-review disposition is
 [`security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md`](security-review/FUBIX-v10.1-TRANSACTION-DISPOSITION.md),
 the later purge-state-machine disposition is
 [`security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md`](security-review/FUBIX-v10.1-PURGE-REMEDIATION-DISPOSITION.md),
 the addressed-tree follow-up is
-[`FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md`](FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md),
+[`security-review/FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md`](security-review/FUBIX-v10.1-ADDRESSED-SECURITY-DISPOSITION.md),
 and the normative security transition is [`PROTOCOL-v10.md`](PROTOCOL-v10.md).
 
 ## Load-bearing invariants
