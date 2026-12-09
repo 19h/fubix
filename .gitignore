@@ -3,6 +3,7 @@
 /states/
 /fubix-data/
 /downloads/
+/fubixd.toml
 /fubixd.local.toml
 *.zip
 fubix-data/

@@ -1,7 +1,0 @@
-listen = "127.0.0.1:8788"
-
-[storage]
-path = "./fubix-data"
-
-[shell]
-directory = "./web"

@@ -15,10 +15,10 @@ verify_model() {
 
 verify_model \
     formal/fubix-v10-executable-model.py \
-    docs/fubix-v10-executable-model-output.txt
+    docs/security-review/model-output/fubix-v10-executable-model-output.txt
 verify_model \
     formal/fubix_v10_false_rejection_journal_model.py \
-    docs/fubix-v10-false-rejection-journal-checked-output.txt
+    docs/security-review/model-output/fubix-v10-false-rejection-journal-checked-output.txt
 
 for name in \
     protocol_v10_browser_durability_model \

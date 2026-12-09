@@ -1,62 +1,55 @@
-# fubix
+<p align="center">
+  <img width="64" height="64" src="./web/favicon.svg" alt="fubix" /><br>
+  <strong>fubix</strong><br>
+  <em>Capability-addressed, client-encrypted Drops—with no accounts and no server-held keys.</em>
+</p>
 
-fubix is a capability-addressed encrypted Drop service implementing protocol
-v10.2 (`0.10.1`). Protocol v10 integrates the v9/v10 adversarial reviews and is
-wire, link, ciphertext, cryptographic-domain, endpoint, local-state, and
-populated-store incompatible with every pre-v10 version.
+<p align="center">
+  <code>Protocol v10.2</code> &middot; <code>Rust 2024</code> &middot; <code>XChaCha20-Poly1305 (UtC)</code> &middot; <code>CLI + WASM + Extension</code> &middot; <code>AGPL-3.0-or-later</code>
+</p>
 
-Do not rely on this repository for high-consequence secrets until protocol v10
-has received an independent external audit, the formal models have been
-independently verified, and the intended release/witness deployment has been
-reviewed. Passing automated tests is not a substitute for an independent
-security assessment.
+---
 
-A Drop contains client-encrypted text, code, Markdown, or binary attachments
-(up to 4 MiB). The service is never given decryption keys, but it still observes
-connection timing and padded object sizes, and the browser origin can serve
-hostile code. There is no account or server-mediated reset. Recovery is possible
-only with the Recovery Key; losing it is permanent.
+**fubix** lets you create, edit, and share encrypted **Drops**—documents containing text, code, Markdown, or binary attachments up to 4 MiB—without creating an account or giving the server decryption keys.
 
-## Security boundaries
+Every Drop is encrypted on your device before it ever touches the network. Access is controlled by cryptographic capability links and countersigned Grants rather than usernames and passwords. You can use fubix from a native CLI (`fubix`), a zero-dependency browser shell powered by the same Rust client compiled to WebAssembly, or an installed Firefox/Chrome extension, backed by a sharded `redb` server (`fubixd`) and optional independent Merkle witnesses (`fubix-witnessd`).
 
-| Property | Current status |
-|---|---|
-| Content encryption | Key-committing XChaCha20-Poly1305 (`UtC`) with a fresh random nonce per seal (`zeroize` across all crypto crates); pre-v10 envelopes are rejected. |
-| Authorization | Every post-genesis Head mutation carries a persisted proof binding exact signed predecessor/successor manifests, both complete authority vectors, typed Grant/revocation evidence, the required right, semantic transition, and monotonic epochs. Store and client share one policy verifier and replay to the capability-pinned genesis key. |
-| Read sharing | A copied current-state Read Link carries one epoch key. An authenticated full-snapshot cutover opens live state without prior keys and receives no future epoch automatically. |
-| History | Public authenticated child semantics are the single topology authority; encrypted bodies cannot contradict them, and non-repair child relations must match the Head state observed at permit issue. Each semantic CAS consumes exact child/certificate permits, with one active transition reservation per child. |
-| Concurrent edits | A stale sequential writer rebases on the current tips; a genuine race preserves the losing revision as a reachable branch. All 32 reachable tips can be merged or rotated. |
-| Rollback & witnesses | Every retained checkpoint must match the exact manifest and policy at its generation in the served authorization ancestry; a merely newer alternate fork fails. Rollback-safe repair requires local and independently witnessed ancestors before signing. A standalone append-only Merkle witness daemon (`fubix-witnessd`) and `fubix witness` CLI subcommands ship for independent deployment. |
-| History compaction | `CompactHistory` atomically selects a parentless snapshot, records the complete server inventory and exact signed command, and freezes mutation before removal. Native, CLI, and browser paths journal the expected successor before transmission and anchor it with the terminal receipt. Authorization proofs survive for clean-client verification. New selective `Purge` stays disabled; legacy replay remains available. |
-| Deletion | Whole-Drop Delete atomically freezes the Head and records the service inventory before removing persisted and pending children. Per-target dispositions make retries exact; the Head is buried only with complete terminal accounting. |
-| Node receipts | Distinct durable shard keys sign batch authorization, committed dispositions, terminal receipts, and acknowledgments. Every recipient verifies pinned membership and exact bindings before progress. Storage schema 3 prevents reopening under older unsigned-boundary code. These are local shards in one service; signatures do not establish independent operators or erasure of undisclosed copies. |
-| Recovery | Recoverable Shelf scans are complete-or-error (skipping individual expired/deleted Drops while failing closed on tampering) and remain groupable by the service. |
-| Native client | One operating-system writer lease spans each command (`O_NOFOLLOW` + `0700`/`0600` permissions), with lazy read-only opens and a monotonic transactional Shelf revision rejecting stale saves. Deterministic manifest v2 binds clean source commit/tree/repository, workflow hash, toolchain, and every asset, verified via offline M-of-N Ed25519 threshold signatures. |
-| Browser client | Runs the Rust/WASM engine off the main thread in a dedicated Web Worker (`web/worker.js`) under strict CSP + Trusted Types (`require-trusted-types-for 'script'`, `worker-src 'self'`), with binary upload/download, DOM secret clearing on modal close, Web Locks + monotonic IndexedDB fencing, and transaction-complete acknowledgements. It still trusts the origin on every load; no browser setting removes that trust. |
-| Transport & TLS | `fubixd` supports native `rustls` (`ring`) TLS, reverse-proxy TLS with HSTS, and Tor v3 `.onion` mode (`onion_service = true`), plus loopback-only `/livez`, `/readyz`, and Prometheus `/metrics`. Direct clearnet connections still expose client IP addresses; use Tor (`socks5h://`) for source-address privacy. |
-| Attribution | Audit signs content with a Persona; Group Content Ambiguous is forgeable by any read-key holder; Content Unattributed makes no content-authorship claim. The service still sees the scoped Grant/API publisher in every mode. |
-| Admission & budgets | Size-weighted, object-bound, one-use BLAKE3 proof-of-work admission, global storage/object/free-disk-headroom caps, global egress token bucket, Slowloris header timeouts, and connection limits. Public listeners require explicit admission, storage, egress, and TLS/onion configuration. |
+> **Audit status:** fubix implements protocol v10.2 (`0.10.1`) and is backed by workspace tests, fuzzing, and bounded executable, TLA+, and ProVerif models. It has **not** yet received an independent third-party security audit. Do not rely on it for high-consequence secrets until the protocol, implementation, and deployment have been independently audited.
 
-The service also sees the clear control-anchor that groups a Drop's immutable
-children with its Head. This is an intentional v10 tradeoff: it removes stale
-per-child ACL copies and lets the service enforce current create, expiry, and
-destructive authority, but it does not provide within-Drop unlinkability. It also
-sees public semantic topology, current selected revision digests and their count,
-plus the parent/depth shape of the authority graph; it does not receive the keys
-that map revision digests to storage locators.
+---
+
+## How a Drop works
+
+If you are new to fubix, four concepts explain the whole system:
+
+1. **Drops & capability links** — Creating a Drop gives you a **Control Link** that stays in your client (in URL fragments for the browser, never sent to the server). From it you can:
+   - share a read-only **Read Link** carrying a single key epoch (rotating keys cuts off future revisions cleanly);
+   - delegate scoped editor access via a countersigned **Grant** (`invite` → `grant offer` → `countersign` → `grant install`), never by handing out your Control Link;
+   - merge concurrent edits, compact history (`purge`), or remove the Drop from the service (`remove`).
+2. **No accounts—Recovery Key & Shelf** — There is no login and no server-mediated password reset. Your client keeps an encrypted local **Shelf** of your Drops and checkpoints. Your **Recovery Key** (Argon2id-wrapped on disk by default) lets you recover your Shelf on another device. **Losing the Recovery Key is permanent.**
+3. **Verifiable authorization** — Every mutation carries a signed authorization proof replayed back to the Drop's capability-pinned genesis key. Both `fubixd` and every client run the exact same policy verifier (`fubix-proto`).
+4. **Independent witnesses (optional)** — Standalone append-only Merkle logs (`fubix-witnessd`), operated separately from `fubixd`, let clients detect server rollback or equivocation using RFC 9162 inclusion and consistency proofs.
+
+---
 
 ## Quick start
 
+### 1. Build and run a local server
+
+Requires the pinned Rust toolchain ([`rust-toolchain.toml`](rust-toolchain.toml), installed automatically by `rustup`).
+
 ```sh
 cargo build --locked --release
-./scripts/build-web.sh
 
 cat > fubixd.toml <<'EOF'
 listen = "127.0.0.1:8788"
+
 [storage]
 path = "./fubix-data"
+
 [shell]
 directory = "./web"
+
 [ops]
 listen = "127.0.0.1:9091"
 EOF
@@ -64,91 +57,111 @@ EOF
 ./target/release/fubixd --config fubixd.toml run
 ```
 
-In another shell:
+Open `http://127.0.0.1:8788/` in a browser to use the checked-in WebAssembly shell, or keep going with the native CLI below.
+
+> **Deploying to production?** See [`deploy/README.md`](deploy/README.md) and [`docs/operations/RUNBOOK.md`](docs/operations/RUNBOOK.md) for Docker (`Containerfile`), systemd units, reverse-proxy rules, Tor v3 `.onion`, and AGPL `/source.zip` packaging.
+
+### 2. Create, share, and remove a Drop from the CLI
+
+In a second terminal:
 
 ```sh
+export PATH="$PWD/target/release:$PATH"
 export FUBIX_ORIGIN=http://127.0.0.1:8788
+
+# Generate an Argon2id-wrapped Recovery Key on this device
 fubix init
-echo 'hello' | fubix new --ttl 7d
+
+# Create a Drop that expires in 7 days (prints your Control Link)
+echo 'hello from fubix' | fubix new --ttl 7d
+
+# Read, inspect security status, and derive a read-only link
 fubix open <control-link>
 fubix status <control-link>
 fubix share <control-link> --tier read
+
+# Compact history to the current snapshot, recover Shelf, or remove from the service
 fubix purge <control-link> --yes
 fubix shelf recover
 fubix remove <control-link> --yes
 ```
 
-`fubix init` wraps the Recovery Key with an Argon2id passphrase by default
-(refusing empty passphrases unless explicitly overridden; `--unsafe-plaintext` is
-an explicit escape hatch). Editor authority is created by the countersigned
-Grant workflow (`invite` -> `grant offer` -> `countersign` -> `grant install`),
-never by relabelling a Control Link.
+Pass `--socks socks5h://127.0.0.1:9050` to route CLI traffic over Tor without leaking DNS locally.
 
-## Components
+---
 
-| Path | Role |
-|---|---|
-| `crates/fubix-proto` | Canonical CBOR wire model, key-committing AEAD envelopes, capabilities, objects, Grants, recovery, node receipts, witness verification, and property tests. |
-| `crates/fubix-client` | Drop operations, history validation, conflict reconciliation, Shelf, local checkpoints, `redb` journaled store, and strict `rustls` / `socks5h://` HTTP transport. |
-| `crates/fubix-store` | Sharded transactional `redb` store (schema 3), current-anchor authorization, signed local node receipts, tombstones, disk-headroom guardrails, repair, and collection. |
-| `crates/fubix-server` | Generic padded endpoints, uniform pre-authorization failures, one-use PoW admission, global egress budget, native TLS / onion mode, loopback ops (`/livez`, `/readyz`, `/metrics`), and hardened shell headers. |
-| `crates/fubix-witness` | Standalone append-only `redb`-backed Merkle consistency witness daemon (`fubix-witnessd`) implementing RFC 9162 inclusion and consistency proofs. |
-| `crates/fubix-cli` | Native CLI client (`fubix`) with config file, `--json`, binary extract/output, nested delegation, Shelf backup/recovery, and `fubix witness` commands. |
-| `crates/fubix-web`, `web/` | The same Rust client compiled to WebAssembly (`fubix_web.wasm`), hosted off-thread in `web/worker.js` with a zero-dependency same-origin browser shell. |
-| `extension/` | Installed Firefox and Chrome clients with locally configured service and witness origins. The release manifest covers each browser ZIP. |
-| `fuzz/` | Standalone `cargo-fuzz` harness package (`wire_decode`, `object_decode`, `crypto_envelopes`). |
-| `deploy/` | Rootless `Containerfile`, hardened systemd units (`fubixd.service`, `fubix-witnessd.service`), production config, Caddy/nginx/Tor examples, and Prometheus alert rules. |
-| `docs/operations/` | Day-2 operations [RUNBOOK.md](docs/operations/RUNBOOK.md), [RELEASE-CEREMONY.md](docs/operations/RELEASE-CEREMONY.md), and [PROTOCOL-v11-ROADMAP.md](docs/PROTOCOL-v11-ROADMAP.md). |
+## What's in the box
+
+| Component | Path | What it is | Trust note |
+|---|---|---|---|
+| **Native CLI (`fubix`)** | [`crates/fubix-cli`](crates/fubix-cli/) | Command-line client with local `redb` Shelf, Argon2id key custody, OS writer leases, Grant delegation, and witness commands. | Does not fetch client code from the server; verify releases offline via signed manifests. |
+| **Browser shell** | [`web/`](web/) | Zero-dependency UI running `fubix_web.wasm` off the main thread in a Web Worker under strict CSP + Trusted Types, with DOM-only Markdown preview. | Convenient, but trusts the server origin on every page load. |
+| **Browser extensions** | [`extension/`](extension/) | Installable Firefox & Chrome packages bundling the local shell with explicit service and witness pins. | Avoids trusting a remote web server on every load. |
+| **Drop server (`fubixd`)** | [`crates/fubix-server`](crates/fubix-server/) | Sharded `redb` service with padded `/v10/*` endpoints, one-use BLAKE3 PoW admission, global storage/egress caps, native/proxy TLS, Tor `.onion` mode, and loopback `/livez` `/readyz` `/metrics`. | Sees ciphertext, padded sizes, and coarse metadata—never plaintext or content keys. |
+| **Witness (`fubix-witnessd`)** | [`crates/fubix-witness`](crates/fubix-witness/) | Standalone RFC 9162 Merkle consistency log daemon. | Must be run by an independent operator on a separate host from `fubixd`. |
+
+---
+
+## Security model at a glance
+
+**What fubix protects:**
+- **Content confidentiality & integrity:** Key-committing XChaCha20-Poly1305 (`UtC`) with fresh random nonces and `zeroize` across all crypto crates; pre-v10 formats are rejected outright.
+- **Authorization & delegation:** Every post-genesis Head change requires a persisted proof verified against the capability-pinned root key; editor access uses countersigned Grants with scoped quotas and revocable authority.
+- **Crash-safe client & server state:** Transactional write journals, monotonic Shelf/IndexedDB writer fencing, inventory-driven whole-Drop deletion, atomic history compaction, and signed local shard receipts (store schema 3).
+- **Abuse resistance without IP tracking:** Size-weighted, one-use BLAKE3 proof-of-work admission, global storage/object/free-disk-headroom caps, global egress budgets, and uniform failure latency floors.
+
+**What the server still sees (and what remains outside the code):**
+- **Metadata & topology:** The service sees a Drop's control anchor, padded object sizes, public revision topology, scoped authority graph shape, and connection timing. Direct clearnet connections expose client IPs—use Tor (`socks5h://` or `.onion`) for source-address privacy.
+- **Deletion limits:** Removing a Drop deletes it from the honest active service and returns a terminal receipt, but cannot prove erasure of undisclosed copies, backups, or copies already saved by recipients.
+- **Browser origin trust:** A hosted web shell trusts its origin on every load; use the verified CLI or installed extension when that matters.
+- **Outside this repo:** Independent third-party audit, multi-operator release-key custody, independently operated `fubix-witnessd` deployments, and operator infrastructure (no-backup storage, no-access-log proxies, Tor/onion ingress).
+
+For the full threat model and normative specification, see [`docs/PROTOCOL-v10.md`](docs/PROTOCOL-v10.md) and [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md).
+
+---
+
+## Documentation
+
+This root `README.md` is the main documentation entrypoint. Dive deeper into any area via its dedicated guide:
+
+### Architecture & protocol
+- [`crates/README.md`](crates/README.md) — Rust workspace layout, crate dependency graph, and build/lint commands.
+- [`docs/PROTOCOL-v10.md`](docs/PROTOCOL-v10.md) — Normative protocol v10 specification (wire format, crypto envelopes, capabilities, Grants, recovery, witnesses).
+- [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) — Load-bearing implementation invariants and deployment truth table.
+- [`docs/PROTOCOL-v11-ROADMAP.md`](docs/PROTOCOL-v11-ROADMAP.md) — Planned protocol v11 direction.
+
+### Clients
+- [`web/README.md`](web/README.md) — Browser shell architecture, Web Worker + WASM engine, IndexedDB fencing, Markdown renderer, and browser tests.
+- [`extension/README.md`](extension/README.md) — Firefox and Chrome extension packaging, witness pinning, and verification.
+
+### Deployment & operations
+- [`deploy/README.md`](deploy/README.md) — Containerfile, hardened systemd units, Caddy/nginx/Tor configs, Prometheus alerts, and operator invariants.
+- [`docs/operations/RUNBOOK.md`](docs/operations/RUNBOOK.md) — Day-2 operations: preflight checks, monitoring, disk/abuse incidents, graceful upgrades, Tor `.onion`, and running a witness.
+- [`docs/operations/RELEASE-CEREMONY.md`](docs/operations/RELEASE-CEREMONY.md) — Reproducible builds, manifest v2 attestation, and offline M-of-N threshold release signing.
+
+### Verification & security evidence
+- [`formal/README.md`](formal/README.md) — Executable Python models, TLA+/TLC, ProVerif, and `cargo-fuzz` targets.
+- [`scripts/README.md`](scripts/README.md) — Index of build, test, benchmark, source-export, SBOM, and release scripts.
+- [`docs/security-review/README.md`](docs/security-review/README.md) — Historical adversarial reviews, security dispositions, and checked-in formal model outputs.
+
+---
 
 ## Verification
+
+Common local checks:
 
 ```sh
 cargo fmt --all -- --check
 cargo test --locked --workspace --all-targets --all-features
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo clippy --locked --target wasm32-unknown-unknown -p fubix-web -p fubix-client -p fubix-proto --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 ./scripts/verify-executable-model.sh
-./scripts/verify-tla-model.sh
-./scripts/verify-proverif-model.sh
-cargo audit --deny warnings
-cargo deny --locked check
-./scripts/test-release-verification.py
-./scripts/test-source-export.py
-python3 scripts/test-macho-normalization.py
-python3 scripts/test-cli-compaction.py
-./scripts/verify-web-build.sh
-./scripts/test-browser.py # Set FUBIX_CHROME if Chromium is not on PATH.
-SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" \
-FUBIX_SOURCE_REVISION="$(git rev-parse HEAD)" \
-FUBIX_SOURCE_REPOSITORY="$(git config --get remote.origin.url)" \
-./scripts/reproducible-build.sh dist
 ```
 
-The WebAssembly verifier compares two fresh locked builds with the checked-in
-engine using a digest-pinned Linux/amd64 Rust builder in Docker at a fixed source
-path. After an intentional browser engine change, `./scripts/verify-web-build.sh --update`
-replaces the checked-in bytes only after the two builds agree. `build-web.sh`
-remains a local development build; its bytes may differ across hosts. The browser
-runner starts a loopback service with temporary databases and a temporary Chromium
-profile. The SHA-pinned CI workflow generates CycloneDX SBOMs, attests the
-canonical release manifest, rebuilds on two isolated runners, verifies executable,
-TLA+, and ProVerif models, and exercises offline release-policy regressions.
+See [`formal/README.md`](formal/README.md) for TLA+ (`verify-tla-model.sh`), ProVerif (`verify-proverif-model.sh`), and fuzzing, [`web/README.md`](web/README.md) for reproducible WASM and headless Chromium tests, and [`scripts/README.md`](scripts/README.md) for release verification and capacity benchmarking.
 
-## What remains outside the code
-
-- independent third-party protocol and implementation security audit;
-- independently published matching rebuild evidence and offline multi-operator release-key custody;
-- two independently operated `fubix-witnessd` deployments and out-of-band distribution of their trust pins;
-- independently published TLC and ProVerif runs over the supplied models (bounded local runs are included);
-- browser-store signing, publisher identity verification, and comparison of the delivered packages with the signed release;
-- deployment-specific capacity measurements, TLS and onion ingress, no-backup configuration, monitoring and incident drills;
-- live Tor/onion/OHTTP or separated-operator hosting infrastructure;
-- privacy-preserving paid admission (e.g., Privacy Pass), if required for public clearnet deployments.
+---
 
 ## License
 
-Licensed under the GNU Affero General Public License v3.0 or later
-([LICENSE](LICENSE), `AGPL-3.0-or-later`). See [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md)
-for the implementation map and [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
+Licensed under the **GNU Affero General Public License v3.0 or later** ([`LICENSE`](LICENSE), `AGPL-3.0-or-later`).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) to contribute, [`CHANGELOG.md`](CHANGELOG.md) for release history, and [`SECURITY.md`](SECURITY.md) for vulnerability reporting.

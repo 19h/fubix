@@ -57,5 +57,5 @@ else
   exit 1
 fi
 grep '^RESULT ' "$scratch/full-output.txt" > "$scratch/result-lines.txt"
-diff -u "$root/docs/fubix-v10-proverif-output.txt" "$scratch/result-lines.txt"
+diff -u "$root/docs/security-review/model-output/fubix-v10-proverif-output.txt" "$scratch/result-lines.txt"
 printf 'ProVerif 2.05: all v10 authorization correspondence queries are true\n'
